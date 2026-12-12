@@ -2,7 +2,39 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::{Function, Op, Script, SourceSpan, Value};
+use folio_profiles::TargetProfile;
+
+use crate::{Function, Op, STATE_METHODS, Script, SourceSpan, Value};
+
+/// The runtime counter that would overflow when linking or packing a script.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Capacity {
+    States,
+    Variables,
+    Properties,
+    GlobalFunctions,
+    EmptyStateMembers,
+    NamedStateMembers(String),
+    FrameSlots,
+    CallArguments,
+}
+
+impl std::fmt::Display for Capacity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::States => f.write_str("local states including the empty state"),
+            Self::Variables => f.write_str("local fields including Auto property storage"),
+            Self::Properties => f.write_str("local properties"),
+            Self::GlobalFunctions => f.write_str("global functions"),
+            Self::EmptyStateMembers => {
+                f.write_str("empty-state instance functions including GetState and GotoState")
+            },
+            Self::NamedStateMembers(name) => write!(f, "instance functions in state {name}"),
+            Self::FrameSlots => f.write_str("parameters and locals including temporaries"),
+            Self::CallArguments => f.write_str("call arguments after filling defaults"),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidationError {
@@ -22,7 +54,12 @@ pub enum ValidationErrorKind {
     NativeBody,
     InvalidProperty,
     InvalidState(String),
-    StateCapacity,
+    GlobalInState(String),
+    Capacity {
+        resource: Capacity,
+        actual: usize,
+        limit: usize,
+    },
     NonConstantInitializer,
 }
 
@@ -41,7 +78,14 @@ impl std::fmt::Display for ValidationErrorKind {
             Self::NativeBody => write!(f, "native MIR function contains executable operations"),
             Self::InvalidProperty => write!(f, "invalid MIR property accessor or backing storage"),
             Self::InvalidState(state) => write!(f, "undefined MIR state {state}"),
-            Self::StateCapacity => write!(f, "MIR local state table exceeds target capacity"),
+            Self::GlobalInState(state) => write!(f, "global function in named state {state}"),
+            Self::Capacity {
+                resource,
+                actual,
+                limit,
+            } => {
+                write!(f, "{actual} {resource} exceed the target limit of {limit}")
+            },
             Self::NonConstantInitializer => write!(f, "MIR field initializer is not constant"),
         }
     }
@@ -49,6 +93,26 @@ impl std::fmt::Display for ValidationErrorKind {
 
 fn error(errors: &mut Vec<ValidationError>, source: SourceSpan, kind: ValidationErrorKind) {
     errors.push(ValidationError { source, kind });
+}
+
+fn check_capacity(
+    errors: &mut Vec<ValidationError>,
+    source: SourceSpan,
+    resource: Capacity,
+    actual: usize,
+    limit: usize,
+) {
+    if actual > limit {
+        error(
+            errors,
+            source,
+            ValidationErrorKind::Capacity {
+                resource,
+                actual,
+                limit,
+            },
+        );
+    }
 }
 
 /// MIR names follow Papyrus's case-insensitive identity, independent of spelling.
@@ -74,6 +138,22 @@ fn unique(
 /// Returns every invalid storage, property, state, or control-flow fact.
 pub fn validate(script: &Script) -> Result<(), Vec<ValidationError>> {
     let mut errors = Vec::new();
+    let target = &script.target;
+    // Each locally owned variable contributes at most one initial value.
+    check_capacity(
+        &mut errors,
+        script.source,
+        Capacity::Variables,
+        script.variables.len(),
+        target.max_variables,
+    );
+    check_capacity(
+        &mut errors,
+        script.source,
+        Capacity::Properties,
+        script.properties.len(),
+        target.max_properties,
+    );
     let mut fields = BTreeSet::new();
     for variable in &script.variables {
         unique(&mut fields, &variable.name, variable.source, &mut errors);
@@ -97,43 +177,7 @@ pub fn validate(script: &Script) -> Result<(), Vec<ValidationError>> {
         );
         fields.insert(slot.name.to_ascii_lowercase());
     }
-    let mut states = BTreeSet::from([String::new()]);
-    for state in &script.state_names {
-        if !state.is_empty() {
-            unique(&mut states, state, script.source, &mut errors);
-        }
-    }
-    if states.len() > script.target.max_states as usize {
-        error(
-            &mut errors,
-            script.source,
-            ValidationErrorKind::StateCapacity,
-        );
-    }
-    if !states.contains(&script.auto_state.to_ascii_lowercase()) {
-        error(
-            &mut errors,
-            script.source,
-            ValidationErrorKind::InvalidState(script.auto_state.clone()),
-        );
-    }
-    let mut functions = BTreeSet::new();
-    for function in &script.functions {
-        unique(
-            &mut functions,
-            &format!("{}/{}", function.state, function.name),
-            function.source,
-            &mut errors,
-        );
-        if !states.contains(&function.state.to_ascii_lowercase()) {
-            error(
-                &mut errors,
-                function.source,
-                ValidationErrorKind::InvalidState(function.state.clone()),
-            );
-        }
-        validate_function(function, &fields, &mut errors);
-    }
+    validate_states(script, &fields, &mut errors);
     validate_properties(script, &fields, &mut errors);
     tracing::debug!(phase = "mir.validate", script = %script.name,
         target = script.target.id, functions = script.functions.len(),
@@ -142,6 +186,81 @@ pub fn validate(script: &Script) -> Result<(), Vec<ValidationError>> {
         Ok(())
     } else {
         Err(errors)
+    }
+}
+
+/// The VM splits the PEX empty state into global and instance tables.
+fn validate_states(script: &Script, fields: &BTreeSet<String>, errors: &mut Vec<ValidationError>) {
+    let target = &script.target;
+    let mut states = BTreeMap::from([(String::new(), STATE_METHODS.len())]);
+    for state in &script.state_names {
+        if states.insert(state.to_ascii_lowercase(), 0).is_some() {
+            error(
+                errors,
+                script.source,
+                ValidationErrorKind::DuplicateName(state.clone()),
+            );
+        }
+    }
+    check_capacity(
+        errors,
+        script.source,
+        Capacity::States,
+        states.len(),
+        target.max_states,
+    );
+    if !states.contains_key(&script.auto_state.to_ascii_lowercase()) {
+        error(
+            errors,
+            script.source,
+            ValidationErrorKind::InvalidState(script.auto_state.clone()),
+        );
+    }
+    let mut functions = BTreeSet::new();
+    let mut globals = 0;
+    for function in &script.functions {
+        unique(
+            &mut functions,
+            &format!("{}/{}", function.state, function.name),
+            function.source,
+            errors,
+        );
+        if function.is_global && !function.state.is_empty() {
+            error(
+                errors,
+                function.source,
+                ValidationErrorKind::GlobalInState(function.state.clone()),
+            );
+        } else if function.is_global {
+            globals += 1;
+        } else if let Some(count) = states.get_mut(&function.state.to_ascii_lowercase()) {
+            *count += 1;
+        } else {
+            error(
+                errors,
+                function.source,
+                ValidationErrorKind::InvalidState(function.state.clone()),
+            );
+        }
+        validate_function(function, target, fields, errors);
+    }
+    check_capacity(
+        errors,
+        script.source,
+        Capacity::GlobalFunctions,
+        globals,
+        target.max_global_functions,
+    );
+    for (name, count) in states {
+        let (resource, limit) = if name.is_empty() {
+            (Capacity::EmptyStateMembers, target.max_empty_state_members)
+        } else {
+            (
+                Capacity::NamedStateMembers(name),
+                target.max_named_state_members,
+            )
+        };
+        check_capacity(errors, script.source, resource, count, limit);
     }
 }
 
@@ -184,7 +303,7 @@ fn validate_properties(
             {
                 error(errors, getter.source, ValidationErrorKind::InvalidProperty);
             }
-            validate_function(getter, fields, errors);
+            validate_function(getter, &script.target, fields, errors);
         }
         if let Some(setter) = &property.setter {
             if setter.parameters.len() != 1
@@ -194,16 +313,24 @@ fn validate_properties(
             {
                 error(errors, setter.source, ValidationErrorKind::InvalidProperty);
             }
-            validate_function(setter, fields, errors);
+            validate_function(setter, &script.target, fields, errors);
         }
     }
 }
 
-fn validate_function(
+/// Parameter and local names share one frame and one descriptor count.
+fn frame_slots(
     function: &Function,
-    fields: &BTreeSet<String>,
+    target: &TargetProfile,
     errors: &mut Vec<ValidationError>,
-) {
+) -> BTreeSet<String> {
+    check_capacity(
+        errors,
+        function.source,
+        Capacity::FrameSlots,
+        function.parameters.len() + function.locals.len(),
+        target.max_frame_slots,
+    );
     let mut slots = BTreeSet::new();
     for local in function.parameters.iter().chain(&function.locals) {
         unique(&mut slots, &local.name, function.source, errors);
@@ -215,6 +342,16 @@ fn validate_function(
             );
         }
     }
+    slots
+}
+
+fn validate_function(
+    function: &Function,
+    target: &TargetProfile,
+    fields: &BTreeSet<String>,
+    errors: &mut Vec<ValidationError>,
+) {
+    let slots = frame_slots(function, target, errors);
     if function.is_native {
         if !function.instructions.is_empty() {
             error(errors, function.source, ValidationErrorKind::NativeBody);
@@ -234,6 +371,18 @@ fn validate_function(
         }
     }
     for instruction in &function.instructions {
+        if let Op::CallMethod { args, .. }
+        | Op::CallStatic { args, .. }
+        | Op::CallParent { args, .. } = &instruction.op
+        {
+            check_capacity(
+                errors,
+                instruction.source,
+                Capacity::CallArguments,
+                args.len(),
+                target.max_call_arguments,
+            );
+        }
         if let Op::Jump(target) | Op::JumpIf { target, .. } = instruction.op
             && !labels.contains_key(&target)
         {

@@ -3,6 +3,7 @@ use folio_source::{FileId, TextRange};
 
 use super::*;
 
+mod capacity;
 mod integers;
 mod member_expressions;
 

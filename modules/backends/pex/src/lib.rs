@@ -145,7 +145,7 @@ impl<'a> Emitter<'a> {
         }
         let mut states = vec![PexState {
             name: empty,
-            functions: self.state_runtime()?,
+            functions: self.state_runtime()?.into(),
         }];
         for function in self.script.functions.iter().filter(|f| f.state.is_empty()) {
             let (compiled, lines) = self.function(function)?;
@@ -398,13 +398,16 @@ impl<'a> Emitter<'a> {
         })
     }
 
-    fn state_runtime(&mut self) -> Result<Vec<PexFunction>, Diagnostic> {
+    fn state_runtime(
+        &mut self,
+    ) -> Result<[PexFunction; folio_mir::STATE_METHODS.len()], Diagnostic> {
         let source = self.script.source;
         let state = self.intern("::State", source)?;
         let none_type = self.intern("None", source)?;
         let string_type = self.intern("String", source)?;
-        let get_name = self.intern("GetState", source)?;
-        let goto_name = self.intern("GotoState", source)?;
+        let [get, goto] = folio_mir::STATE_METHODS;
+        let get_name = self.intern(get, source)?;
+        let goto_name = self.intern(goto, source)?;
         let get_doc = self.intern("Function that returns the current state", source)?;
         let goto_doc = self.intern(
             "Function that switches this object to the specified state",
@@ -478,7 +481,7 @@ impl<'a> Emitter<'a> {
             }],
             instructions: goto_instructions,
         };
-        Ok(vec![get, goto])
+        Ok([get, goto])
     }
 }
 

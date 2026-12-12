@@ -3,6 +3,9 @@
 use folio_profiles::TargetProfile;
 use folio_source::SourceSpan;
 
+/// Instance functions synthesized by the backend in every script's empty state.
+pub const STATE_METHODS: [&str; 2] = ["GetState", "GotoState"];
+
 /// A concrete value or named storage slot; names are allocated during lowering.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -208,4 +211,4 @@ pub enum Outcome {
 }
 
 mod validation;
-pub use validation::{ValidationError, ValidationErrorKind, reaches_end, validate};
+pub use validation::{Capacity, ValidationError, ValidationErrorKind, reaches_end, validate};

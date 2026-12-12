@@ -39,7 +39,17 @@ pub struct TargetProfile {
     pub pex_minor: u8,
     pub max_array_length: u32,
     /// Local state table capacity, including the implicit empty state.
-    pub max_states: u32,
+    pub max_states: usize,
+    /// Own storage and its initial values share the same per-class bound.
+    pub max_variables: usize,
+    pub max_properties: usize,
+    pub max_global_functions: usize,
+    pub max_empty_state_members: usize,
+    pub max_named_state_members: usize,
+    /// Parameters and locals, including compiler temporaries, in one descriptor table.
+    pub max_frame_slots: usize,
+    /// Actual arguments in a packed call after filling defaults.
+    pub max_call_arguments: usize,
     pub max_user_flag_bit: u8,
     pub supports_structs: bool,
     pub supports_guards: bool,
@@ -54,6 +64,13 @@ impl TargetProfile {
             pex_minor: 2,
             max_array_length: 128,
             max_states: 128,
+            max_variables: 1023,
+            max_properties: 1023,
+            max_global_functions: 511,
+            max_empty_state_members: 2047,
+            max_named_state_members: 511,
+            max_frame_slots: u16::MAX as usize,
+            max_call_arguments: 511,
             max_user_flag_bit: 31,
             supports_structs: false,
             supports_guards: false,

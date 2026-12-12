@@ -58,8 +58,9 @@ pub(super) fn lower_members(
             continue;
         };
         if matches!(member.kind, MemberKind::Function { .. })
-            && (member_name.eq_ignore_ascii_case("GetState")
-                || member_name.eq_ignore_ascii_case("GotoState"))
+            && folio_mir::STATE_METHODS
+                .iter()
+                .any(|name| member_name.eq_ignore_ascii_case(name))
         {
             errors.push(reject(
                 "target.reserved-state-method",

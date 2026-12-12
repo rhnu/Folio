@@ -3,9 +3,16 @@ use super::*;
 mod common;
 use common::{function, source};
 
+mod capacity;
+
 fn issues(function: &Function) -> Vec<ValidationError> {
     let mut errors = vec![];
-    validate_function(function, &BTreeSet::new(), &mut errors);
+    validate_function(
+        function,
+        &TargetProfile::skyrim_se(),
+        &BTreeSet::new(),
+        &mut errors,
+    );
     errors
 }
 

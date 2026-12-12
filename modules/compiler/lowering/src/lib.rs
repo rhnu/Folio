@@ -152,16 +152,6 @@ pub fn lower_script(
         decisions: Vec::new(),
     };
     script.external_slots = external_slots(source);
-    if source.states.len() + 1 > target.max_states as usize {
-        errors.push(reject(
-            "target.state-capacity",
-            format!(
-                "{} permits at most {} local states including the empty state",
-                target.id, target.max_states
-            ),
-            name.span,
-        ));
-    }
     if source.states.iter().filter(|state| state.auto).count() > 1 {
         errors.push(reject(
             "target.multiple-auto-states",
@@ -173,14 +163,8 @@ pub fn lower_script(
     lower_members(source, user_flags, &mut script, &mut errors);
     lower_bodies(source, target, user_flags, &mut script, &mut errors);
     lower_native_members(source, user_flags, &mut script, &mut errors);
-    if let Err(spans) = folio_mir::validate(&script) {
-        errors.extend(spans.into_iter().map(|error| {
-            reject(
-                "lowering.invalid-mir",
-                format!("invalid MIR: {:?}", error.kind),
-                error.source,
-            )
-        }));
+    if let Err(issues) = folio_mir::validate(&script) {
+        errors.extend(issues.iter().map(mir_diagnostic));
     }
     if errors.is_empty() {
         tracing::debug!(
@@ -194,6 +178,25 @@ pub fn lower_script(
         tracing::warn!(errors = errors.len(), "target legalization rejected script");
         Err(errors)
     }
+}
+
+/// Report target representation limits separately from malformed compiler output.
+fn mir_diagnostic(error: &folio_mir::ValidationError) -> Diagnostic {
+    use folio_mir::{Capacity, ValidationErrorKind};
+    let code = match &error.kind {
+        ValidationErrorKind::Capacity { resource, .. } => match resource {
+            Capacity::States => "target.state-capacity",
+            Capacity::Variables => "target.variable-capacity",
+            Capacity::Properties => "target.property-capacity",
+            Capacity::GlobalFunctions
+            | Capacity::EmptyStateMembers
+            | Capacity::NamedStateMembers(_) => "target.function-capacity",
+            Capacity::FrameSlots => "target.frame-capacity",
+            Capacity::CallArguments => "target.argument-capacity",
+        },
+        _ => "lowering.invalid-mir",
+    };
+    reject(code, error.kind.to_string(), error.source)
 }
 
 /// Project inherited variable identities without emitting parent storage.
