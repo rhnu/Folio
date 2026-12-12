@@ -1,8 +1,8 @@
 # Papyrus engine semantics
 
 This guide records engine behavior needed to reason about Papyrus programs and compiler changes.
-Its reference baselines are the Skyrim Creation Kit Wiki and the archived Fallout 4 CK documentation,
-with page revisions listed below.
+It draws on the Skyrim Creation Kit Wiki, the archived Fallout 4 CK documentation,
+and the linked CommonLibSSE-NG sources for the Skyrim VM.
 It does not claim that Folio has implemented or verified every rule recorded here.
 The [Papyrus guide](../papyrus.md) describes Folio's language boundary;
 [dialects and targets](dialects.md) separates the language and runtime profiles of different games.
@@ -22,6 +22,7 @@ Use these evidence categories when extending this guide:
 | --- | --- |
 | Reference requirement | A language or engine rule described by the CK reference, awaiting separate implementation evidence where applicable |
 | Engine constraint | Behavior involving VM scheduling, attachment, native bindings, plugin data, or saves |
+| Reverse-engineered implementation | A runtime layout or operation reconstructed for specific game builds, with a link to the source revision |
 | Historical tool limitation | Behavior attributed to a particular compiler/editor, without assuming that Folio must reproduce it |
 | Community observation | A warning, example, or reported defect that lacks a complete versioned reproduction |
 | Unresolved | Conflicting sources or missing details; do not invent an executable rule |
@@ -29,6 +30,68 @@ Use these evidence categories when extending this guide:
 The engine-method discussion covers language-wide operations and their interaction with execution.
 It is not an inventory of CK, SKSE, or other script APIs.
 Ordinary engine functions still need the declarations selected by the project.
+
+## Skyrim bytecode and linking
+
+The [PEX reader](../../modules/formats/pex/src/reader.rs) and [writer](../../modules/formats/pex/src/writer.rs)
+operate on Skyrim PEX 3.2 files. CommonLibSSE-NG's [unlinked object](https://github.com/alandtse/CommonLibSSE-NG/blob/98f770bff0b3ea4e3be5be4a12b2cf385c270554/include/RE/U/UnlinkedTypes.h#L120-L165)
+separates globals, empty-state members and named-state implementations. The
+[link context](https://github.com/alandtse/CommonLibSSE-NG/blob/98f770bff0b3ea4e3be5be4a12b2cf385c270554/include/RE/L/LinkContext.h#L19-L38) tracks resolved types and variable indices.
+A [script function](https://github.com/alandtse/CommonLibSSE-NG/blob/98f770bff0b3ea4e3be5be4a12b2cf385c270554/include/RE/S/ScriptFunction.h#L45-L60) holds a packed instruction stream.
+The [PEX opcodes](../../modules/formats/pex/src/opcode.rs) and [VM opcodes](https://github.com/alandtse/CommonLibSSE-NG/blob/98f770bff0b3ea4e3be5be4a12b2cf385c270554/include/RE/C/CodeTasklet.h#L33-L71)
+share values 0 through 35, from `NOP` to `ARRAY_RFINDELEMENT`. Their encodings differ.
+
+| Item | PEX file | Packed VM stream |
+| --- | --- | --- |
+| Opcode | One byte | Six bits |
+| Ordinary operand | Byte tag 0–5 for None, identifier, String, Int, Float or Bool | Three-bit tag, with 6 and 7 for local and member slot indices |
+| Identifier or String | String table index | Interned pointer shifted right two bits, stored in 62 bits |
+| Int, Float, Bool | 32, 32 and 8 bits respectively | ZigZag Int in 6, 15 or 34 bits, 32-bit Float, one-bit Bool |
+| Branch target | Signed instruction displacement from the current instruction | Absolute bit position in the function, with a stream-specific width |
+| Call argument count | Tagged nonnegative Int after the fixed operands | Nine bits immediately after the opcode |
+
+The [operand tags](https://github.com/alandtse/CommonLibSSE-NG/blob/98f770bff0b3ea4e3be5be4a12b2cf385c270554/include/RE/A/Argument.h#L11-L23) retain identifiers such as `self` and `::State`.
+The [operand writer](https://github.com/alandtse/CommonLibSSE-NG/blob/98f770bff0b3ea4e3be5be4a12b2cf385c270554/src/RE/A/Argument.cpp#L352-L388) uses stream-specific widths for slot indices
+and a [variable-width integer encoding](https://github.com/alandtse/CommonLibSSE-NG/blob/98f770bff0b3ea4e3be5be4a12b2cf385c270554/src/RE/A/Argument.cpp#L7-L51).
+Only the in-memory representation uses slot tags 6 and 7 or pointer values.
+
+The [packer](https://github.com/alandtse/CommonLibSSE-NG/blob/98f770bff0b3ea4e3be5be4a12b2cf385c270554/src/RE/I/InstructionStream.cpp#L131-L216) sizes the stream, writes instructions,
+then replaces each branch's `instruction index + displacement` with the target bit position.
+The [packed reader](https://github.com/alandtse/CommonLibSSE-NG/blob/98f770bff0b3ea4e3be5be4a12b2cf385c270554/src/RE/P/PackedInstructionStream.cpp#L88-L159) consumes that representation.
+The [call count](https://github.com/alandtse/CommonLibSSE-NG/blob/98f770bff0b3ea4e3be5be4a12b2cf385c270554/src/RE/I/InstructionStream.cpp#L18-L29) excludes three fixed operands for
+`CALLMETHOD` and `CALLSTATIC` or two for `CALLPARENT`. At 512 arguments the packer's `& 0x1FF`
+would encode a count of zero. This explains why an otherwise encodable PEX call can exceed the VM's capacity.
+
+### Runtime capacities
+
+These bounds follow from the widths in [ObjectTypeInfo](https://github.com/alandtse/CommonLibSSE-NG/blob/98f770bff0b3ea4e3be5be4a12b2cf385c270554/include/RE/O/ObjectTypeInfo.h#L207-L218),
+[NamedStateInfo](https://github.com/alandtse/CommonLibSSE-NG/blob/98f770bff0b3ea4e3be5be4a12b2cf385c270554/include/RE/O/ObjectTypeInfo.h#L99-L126), [VDescTable](https://github.com/alandtse/CommonLibSSE-NG/blob/98f770bff0b3ea4e3be5be4a12b2cf385c270554/include/RE/V/VDescTable.h#L17-L26)
+and the instruction packer. They describe representable counts. The original engine still implements
+[FinishLinking](https://github.com/alandtse/CommonLibSSE-NG/blob/98f770bff0b3ea4e3be5be4a12b2cf385c270554/src/RE/O/ObjectTypeInfo.cpp#L211-L215), so field widths alone cannot establish
+the loader's behavior at each boundary.
+
+| Count | Bits | Maximum | Scope |
+| --- | ---: | ---: | --- |
+| Variables, initial values, properties | 10 each | 1,023 each | Per class. A mutable Auto property also consumes a variable. Each variable has at most one initializer. |
+| Global functions | 9 | 511 | Per class, separate from instance members |
+| Empty-state instance members | 11 | 2,047 | Per class, including the generated `GetState` and `GotoState` |
+| Named states | 7 | 127 | Per class, plus the separate empty state |
+| Named-state members | 9 | 511 | Per named state |
+| Frame entries | 16 | 65,535 | Parameters plus locals, including temporaries, per function or accessor |
+| Call arguments | 9 | 511 | Per call, including supplied defaults. This field counts actual arguments. |
+
+Property accessors live on the property descriptor. For an Auto property,
+[PropertyTypeInfo](https://github.com/alandtse/CommonLibSSE-NG/blob/98f770bff0b3ea4e3be5be4a12b2cf385c270554/src/RE/P/PropertyTypeInfo.cpp#L9-L34) can construct a missing accessor
+from the backing variable index. These accessors consume no empty-state member entries.
+
+### Conversion to Bool
+
+CommonLibSSE-NG's [Variable::IsTruthyValue](https://github.com/alandtse/CommonLibSSE-NG/blob/98f770bff0b3ea4e3be5be4a12b2cf385c270554/src/RE/V/Variable.cpp#L213-L253)
+uses `fabs(value) >= 0.0001f` for Float values, including both signs at the
+[threshold](https://github.com/alandtse/CommonLibSSE-NG/blob/98f770bff0b3ea4e3be5be4a12b2cf385c270554/src/RE/V/Variable.cpp#L7). None is false. Int requires a nonzero value,
+String a nonempty value, Object a non-null reference and a typed array a non-null reference
+with positive length. Bool retains its value.
+The threshold applies to truth conversion only. Float comparison and array search require separate evidence.
 
 ## Script instances and execution chains
 
@@ -107,14 +170,19 @@ No runtime compatibility claim follows from that metadata.
 
 Each script instance has one current state.
 Members outside explicit state blocks belong to the empty state.
-An `Auto State` selects the initial state; initial-state selection must also account for inheritance.
-Absence of a local auto state alone does not establish that the instance starts in the empty state.
-The empty state is the fallback when no applicable auto state selects another initial state.
+[Object::Initialize](https://github.com/alandtse/CommonLibSSE-NG/blob/98f770bff0b3ea4e3be5be4a12b2cf385c270554/src/RE/O/Object.cpp#L76-L122) walks from the most derived script to its ancestors,
+selecting the first nonempty [initial state name](https://github.com/alandtse/CommonLibSSE-NG/blob/98f770bff0b3ea4e3be5be4a12b2cf385c270554/src/RE/O/ObjectTypeInfo.cpp#L191-L203).
+If no class supplies an `Auto State`, the instance starts in the empty state.
+Variable construction runs in the opposite order, from base to derived. Each class establishes
+its variable types before applying its initial values.
 Multiple scripts attached to one game object can have separate current states.
 
-A function or event in a named state must have a corresponding empty-state declaration
+A function or event in a named state requires an empty-state instance contract
 with the same return type and parameter types, including an applicable inherited declaration.
-The runtime signature is not a fresh overload local to the state.
+The implicit state callbacks are described below.
+[IFunction::SignaturesMatch](https://github.com/alandtse/CommonLibSSE-NG/blob/98f770bff0b3ea4e3be5be4a12b2cf385c270554/src/RE/I/IFunction.cpp#L13-L35) compares resolved return and parameter types,
+parameter count and static status. It ignores parameter names and defaults.
+This comparison alone does not establish the CK compiler's full override rules.
 An empty overriding body suppresses behavior; it does not request automatic fallback.
 
 ### Dispatch and inheritance

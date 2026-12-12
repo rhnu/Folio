@@ -220,7 +220,7 @@ Handle None with its type/expression context, not as a normal script class. The 
 | Conversion | Documented result |
 | --- | --- |
 | Int→Bool | Zero is false; other values true |
-| Float→Bool | Tests nonzero using an unspecified small epsilon |
+| Float→Bool | The [Skyrim VM truth conversion](papyrus/runtime.md#conversion-to-bool) tests `fabs(value) >= 0.0001f` |
 | String→Bool | Empty is false; nonempty true |
 | Object→Bool | None is false; other references true |
 | Array→Bool | True for length at least one; false for zero length |
@@ -496,7 +496,7 @@ The current [Folio target profile](architecture/compiler.md#target-lowering-and-
 
 A named state contains function/event implementations and ends with EndState. Auto may precede State. Implementations outside named states belong to the empty state.
 
-Each named-state function requires an identically named, typed, and parameterized empty-state declaration in the same script or a parent. A state supplies alternate implementations of a callable contract rather than unrelated overloads.
+Each named-state function requires an empty-state instance declaration in the same script or a parent. A Global function cannot supply that contract. The name, return type and ordered parameter types must match. Folio compares script type names case-insensitively, including array element types.
 
 A script has at most one Auto state. A child's selection overrides its parent's; otherwise the parent's selection applies. Initial Auto entry does not send OnBeginState.
 
@@ -595,7 +595,7 @@ The result is unresolved and unsafe. A compiler may diagnose it strictly, but ac
 | --- | --- | --- |
 | Conditional AutoReadOnly | Flag page limits Conditional to Auto; Property syntax also lists AutoReadOnly | Preserve dispute; seek compiler/engine evidence |
 | State fallback | Repeated parent-state step | Do not silently correct into a normative algorithm |
-| Float epsilon | No exact threshold/formula | Preserve engine operation; do not invent a constant |
+| Float comparison and array search | Exact thresholds and formulas remain unresolved | Preserve the engine operations independently of Bool conversion |
 | Float suffix | Statement example differs from literal grammar | Example does not extend grammar |
 | Subtraction spacing | `x-1` rejection despite general whitespace guidance | Old compiler parse compatibility behavior |
 | Unary plus | Missing from expression unary grammar | Later Folio hover/policy review needed |
@@ -630,13 +630,15 @@ This section describes existing implementation behavior, separately from referen
 - Literal defaults are checked even on unused declarations. Declaration constants require matching types, Int-to-Float widening, or None for object/array references. Runtime assignments, arguments, and returns support implicit String conversion; explicit object casts require an ancestry relationship.
 - Full properties require valid Get and/or Set accessors. Reads and writes require the respective accessor, and compound assignment requires both. Auto and AutoReadOnly are exclusive; AutoReadOnly requires a literal and emits a constant getter without mutable backing storage. Inherited properties cannot be redeclared.
 - Standard/custom flags are checked by declaration site and owner prerequisites; duplicate modifiers are errors. Conditional on Auto storage is written to the generated variable. Custom metadata follows its registered scopes and bit allocation.
-- Parent is restricted to instance-call receivers and emits CALLPARENT. Named-state methods require an empty-state contract locally or in ancestors, except implicit OnBeginState/OnEndState callbacks. OnInit requires an explicit empty-state declaration. The local target limit is 128 states including the empty state.
+- Parent is restricted to instance-call receivers and emits CALLPARENT. Named-state methods require an empty-state instance contract locally or in ancestors, except implicit OnBeginState/OnEndState callbacks. OnInit requires an explicit empty-state declaration. The [Skyrim VM limits](papyrus/runtime.md#runtime-capacities) allow 127 named states per script plus the empty state.
 - Find/RFind parameter names are `akElement` and `aiStartIndex`; GotoState uses `asNewState`. Semantic binding, signature help, and generated methods share these names.
 - Root-source analysis and PSC declaration extraction share declaration checks. Dependency body compilation is excluded; malformed declaration facts and nonliteral initializers are rejected rather than discarded.
 
 ### Explicit Folio policies
 
-Event documentation is accepted as an extension alongside documented script/property/function header documentation. State, variable, inline, and statement documentation is rejected. Identifiers use ASCII letters/digits/underscore. Expression unary plus and repeated unary/casts, `\r` string escapes, and reopened named states remain Folio extensions without established CK equivalence; reopened states merge their API declarations.
+Event documentation is accepted as an extension alongside documented script/property/function header documentation. State, variable, inline, and statement documentation is rejected. Identifiers use ASCII letters/digits/underscore. Expression unary plus and repeated unary/casts, `\r` string escapes, and reopened named states remain Folio extensions without established CK equivalence.
+
+Reopening a named state with any ASCII casing adds members to a single state. Its first declaration determines its spelling and position. An `Auto` marker on any block selects that state. Member names must still be unique within the merged state.
 
 Integer decoding accepts signed-range decimal literals and unsigned hexadecimal magnitudes through `0xFFFFFFFF`, interpreted as 32-bit two's-complement values. Thus `0x80000000` is -2147483648 and `0xFFFFFFFF` is -1; Int-to-Float widening uses that signed value. Values requiring more than 32 bits are rejected rather than truncated. Explicit minus retains signed-magnitude bounds (`-0x80000000` is accepted, `-0xFFFFFFFF` is rejected); this conservative boundary remains pending original compiler evidence. Runtime negation of nonliteral expressions is separate. Conditional AutoReadOnly and typed-function fallthrough are rejected conservatively. The complete mixed-operand matrix and other unresolved cases remain in the roadmap; these policies must not be presented as settled original-compiler rules.
 
