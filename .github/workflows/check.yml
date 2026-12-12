@@ -22,3 +22,27 @@ jobs:
       - uses: RhNu/Rusteward@main
       - name: Check Rust formatting and quality
         run: cargo dev check --locked
+
+  release-windows:
+    name: Publish Windows x64 executable
+    needs: check
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build the CLI and language server
+        run: cargo build --release --locked --package folio-cli --bin folio
+      - name: Publish folio.exe to the tag's release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view --json id -- "$GITHUB_REF_NAME" > /dev/null; then
+            gh release upload --clobber -- "$GITHUB_REF_NAME" target/release/folio.exe
+          else
+            gh release create --verify-tag --generate-notes -- "$GITHUB_REF_NAME" target/release/folio.exe
+          fi

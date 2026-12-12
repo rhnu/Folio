@@ -6,7 +6,9 @@ Folio is a toolchain for Papyrus projects. It reads `folio.toml`, loads local so
 
 ## Quick start
 
-With `folio` on your `PATH`, run:
+On Windows x64, download `folio.exe` from [GitHub Releases](https://github.com/RhNu/Folio/releases) and add its directory to `PATH`. The same executable provides the CLI and the language server (`folio lsp`).
+
+Create and build a project with these commands.
 
 ```powershell
 folio new MyMod
