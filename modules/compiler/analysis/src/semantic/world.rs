@@ -468,32 +468,33 @@ fn validate_source_contracts(world: &World, script: &ScriptInfo, result: &mut Fi
             let Some(at) = member.definition else {
                 continue;
             };
-            let contract =
-                lookup_callable_member(world, &script.name, &member.name).map(|(_, member)| member);
+            let contract = callable_members(world, &script.name, &member.name)
+                .find(|(_, candidate)| !candidate.global)
+                .map(|(_, member)| member);
             // Skyrim lifecycle handlers have an implicit parameterless event contract.
             let lifecycle = ["OnBeginState", "OnEndState"]
                 .iter()
                 .any(|name| member.name.eq_ignore_ascii_case(name));
             let valid = if let Some(contract) = contract {
                 member.kind == contract.kind
-                    && same_type(&member.ty, &contract.ty)
+                    && member.ty.same_type(&contract.ty)
                     && member.parameters.len() == contract.parameters.len()
                     && member
                         .parameters
                         .iter()
                         .zip(&contract.parameters)
-                        .all(|(actual, expected)| same_type(&actual.1, &expected.1))
+                        .all(|(actual, expected)| actual.1.same_type(&expected.1))
             } else {
                 lifecycle
                     && member.kind == MemberKind::Event
                     && member.ty == Type::Void
                     && member.parameters.is_empty()
             };
-            if !valid {
+            if member.global || !valid {
                 result.diagnostics.push(diagnostic(
                     "semantic.state-contract",
                     format!(
-                        "state {state} callable {} requires a matching empty-state declaration",
+                        "state {state} callable {} requires a matching instance declaration in the empty state",
                         member.name
                     ),
                     at,
@@ -539,28 +540,33 @@ pub(super) fn known_type(world: &World, ty: &Type) -> bool {
     }
 }
 
+/// Search the receiving script first and stop at missing or cyclic parents.
+fn lineage<'a>(world: &'a World, script: &str) -> impl Iterator<Item = &'a ScriptInfo> {
+    let mut current = Some(key(script));
+    let mut visited = BTreeSet::new();
+    std::iter::from_fn(move || {
+        let owner = world.scripts.get(&current.take()?)?;
+        if !visited.insert(&owner.name) {
+            return None;
+        }
+        current = owner.parent.as_deref().map(key);
+        Some(owner.as_ref())
+    })
+}
+
 pub(super) fn lookup_member<'a>(
     world: &'a World,
     script: &str,
     name: &str,
 ) -> Option<(&'a ScriptInfo, &'a MemberInfo)> {
-    let mut current = Some(key(script));
-    let mut visited = BTreeSet::new();
-    while let Some(script_key) = current {
-        if !visited.insert(script_key.clone()) {
-            break;
-        }
-        let owner = world.scripts.get(&script_key)?;
-        if let Some(member) = owner
+    let name = key(name);
+    lineage(world, script).find_map(|owner| {
+        let member = owner
             .variables
-            .get(&key(name))
-            .or_else(|| owner.members.get(&key(name)))
-        {
-            return Some((owner, member));
-        }
-        current = owner.parent.as_ref().map(|parent| key(parent));
-    }
-    None
+            .get(&name)
+            .or_else(|| owner.members.get(&name))?;
+        Some((owner, member))
+    })
 }
 
 /// Calls prefer a callable with the same name as a property in external declaration sources.
@@ -569,27 +575,26 @@ pub(super) fn lookup_callable_member<'a>(
     script: &str,
     name: &str,
 ) -> Option<(&'a ScriptInfo, &'a MemberInfo)> {
-    let mut current = Some(key(script));
-    let mut visited = BTreeSet::new();
-    while let Some(script_key) = current {
-        if !visited.insert(script_key.clone()) {
-            break;
-        }
-        let owner = world.scripts.get(&script_key)?;
-        if let Some(member) = owner
+    callable_members(world, script, name).next()
+}
+
+fn callable_members<'a>(
+    world: &'a World,
+    script: &str,
+    name: &str,
+) -> impl Iterator<Item = (&'a ScriptInfo, &'a MemberInfo)> {
+    let member_key = key(name);
+    lineage(world, script).filter_map(move |owner| {
+        let member = owner
             .callable_overloads
-            .get(&key(name))
-            .or_else(|| owner.members.get(&key(name)))
-            && matches!(
-                member.kind,
-                MemberKind::Function | MemberKind::Event | MemberKind::UnknownCallable
-            )
-        {
-            return Some((owner, member));
-        }
-        current = owner.parent.as_ref().map(|parent| key(parent));
-    }
-    None
+            .get(&member_key)
+            .or_else(|| owner.members.get(&member_key))?;
+        matches!(
+            member.kind,
+            MemberKind::Function | MemberKind::Event | MemberKind::UnknownCallable
+        )
+        .then_some((owner, member))
+    })
 }
 
 pub(super) fn lookup_state_member<'a>(
@@ -623,7 +628,7 @@ fn inherits(world: &World, subtype: &str, supertype: &str) -> bool {
 }
 
 pub(super) fn assignable(world: &World, actual: &Type, expected: &Type) -> bool {
-    if same_type(actual, expected)
+    if actual.same_type(expected)
         || matches!(actual, Type::Error)
         || matches!(expected, Type::Error)
     {
@@ -633,14 +638,6 @@ pub(super) fn assignable(world: &World, actual: &Type, expected: &Type) -> bool 
         (Type::Int, Type::Float) | (Type::None, Type::Script(_) | Type::Array(_)) => true,
         (Type::Script(child), Type::Script(parent)) => inherits(world, child, parent),
         _ => false,
-    }
-}
-
-fn same_type(actual: &Type, expected: &Type) -> bool {
-    match (actual, expected) {
-        (Type::Script(left), Type::Script(right)) => left.eq_ignore_ascii_case(right),
-        (Type::Array(left), Type::Array(right)) => same_type(left, right),
-        _ => actual == expected,
     }
 }
 

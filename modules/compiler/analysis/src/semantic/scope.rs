@@ -164,12 +164,15 @@ impl Scope<'_> {
                         | SyntaxKind::PercentEq
                 )
             });
-        if !matches!(
-            target.kind,
-            ExpressionKind::Reference(_)
-                | ExpressionKind::Member { .. }
-                | ExpressionKind::Index { .. }
-        ) {
+        let writable_target = match &target.kind {
+            ExpressionKind::Reference(_) | ExpressionKind::Index { .. } => true,
+            // Array members are intrinsically read-only; unresolved members already have errors.
+            ExpressionKind::Member { owner, .. } => {
+                !matches!(owner.ty, Type::Array(_)) || target.ty == Type::Error
+            },
+            _ => false,
+        };
+        if !writable_target {
             self.issue(
                 "semantic.not-assignable",
                 "assignment target is not writable",
@@ -346,7 +349,7 @@ impl Scope<'_> {
                 format!("expected {expected:?}, found {:?}", value.ty),
                 value.span,
             );
-        } else if value.ty != *expected && value.ty != Type::Error {
+        } else if value.ty != Type::Error && !value.ty.same_type(expected) {
             value.conversion = Some(expected.clone());
         }
     }

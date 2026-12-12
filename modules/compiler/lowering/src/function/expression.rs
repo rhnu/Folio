@@ -4,23 +4,10 @@ use super::{
     Type, UnaryOp, Value, binary_op, find_member, literal, type_name,
 };
 
-/// Direct field operands retain the existing lowering's conversion boundary.
-enum LoweredExpression {
-    Direct(Value),
-    Contextual(Value),
-}
-
 impl FunctionLowerer<'_> {
+    /// Lower the expression and apply its contextual conversion.
     pub(super) fn expr(&mut self, expr: &ExpressionFact) -> Option<Value> {
-        match self.expression_value(expr)? {
-            LoweredExpression::Direct(value) => Some(value),
-            LoweredExpression::Contextual(value) => self.convert_expression(expr, value),
-        }
-    }
-
-    /// Dispatch expression lowering before applying its contextual conversion.
-    fn expression_value(&mut self, expr: &ExpressionFact) -> Option<LoweredExpression> {
-        Some(LoweredExpression::Contextual(match &expr.kind {
+        let value = match &expr.kind {
             ExpressionKind::Missing => {
                 self.issue(
                     "lowering.invalid-expression",
@@ -72,9 +59,7 @@ impl FunctionLowerer<'_> {
                 self.emit(Op::Cast(dest.clone(), value), expr.span);
                 dest
             },
-            ExpressionKind::Member { owner, name } => {
-                return self.member_expression(expr, owner, name);
-            },
+            ExpressionKind::Member { owner, name } => self.member_expression(expr, owner, name)?,
             ExpressionKind::Index { owner, index } => {
                 let array = self.expr(owner)?;
                 let array = self.capture(array, &owner.ty, owner.span);
@@ -108,7 +93,8 @@ impl FunctionLowerer<'_> {
                 parameter_defaults,
                 *is_global,
             )?,
-        }))
+        };
+        self.convert_expression(expr, value)
     }
 
     /// Apply the conversion recorded by semantic analysis after evaluating the value.
@@ -320,62 +306,58 @@ impl FunctionLowerer<'_> {
         expr: &ExpressionFact,
         owner: &ExpressionFact,
         name: &folio_hir::NameRef,
-    ) -> Option<LoweredExpression> {
-        Some(LoweredExpression::Contextual({
-            if !matches!(owner.ty, Type::Array(_))
-                && let Some(member) = expr
-                    .binding
-                    .as_ref()
-                    .and_then(|binding| find_member(self.source, &binding.symbol))
-            {
-                match member.kind {
-                    MemberKind::Function { .. } => {
-                        self.issue(
-                            "lowering.function-value",
-                            "function is not a first-class value",
-                            expr.span,
-                        );
-                        return None;
-                    },
-                    MemberKind::Variable => {
-                        let own_receiver = matches!(&owner.kind, ExpressionKind::Reference(reference) if reference.text.eq_ignore_ascii_case("self") || reference.text.eq_ignore_ascii_case("parent"));
-                        if own_receiver {
-                            return Some(LoweredExpression::Direct(Value::Identifier(
-                                name.text.clone(),
-                            )));
-                        }
-                        self.issue(
-                            "target.foreign-variable",
-                            "script variable cannot be read through another instance",
-                            expr.span,
-                        );
-                        return None;
-                    },
-                    MemberKind::Property { .. } => {},
-                }
+    ) -> Option<Value> {
+        if !matches!(owner.ty, Type::Array(_))
+            && let Some(member) = expr
+                .binding
+                .as_ref()
+                .and_then(|binding| find_member(self.source, &binding.symbol))
+        {
+            match member.kind {
+                MemberKind::Function { .. } => {
+                    self.issue(
+                        "lowering.function-value",
+                        "function is not a first-class value",
+                        expr.span,
+                    );
+                    return None;
+                },
+                MemberKind::Variable => {
+                    let own_receiver = matches!(&owner.kind, ExpressionKind::Reference(reference) if reference.text.eq_ignore_ascii_case("self") || reference.text.eq_ignore_ascii_case("parent"));
+                    if own_receiver {
+                        return Some(Value::Identifier(name.text.clone()));
+                    }
+                    self.issue(
+                        "target.foreign-variable",
+                        "script variable cannot be read through another instance",
+                        expr.span,
+                    );
+                    return None;
+                },
+                MemberKind::Property { .. } => {},
             }
-            let receiver = self.expr(owner)?;
-            let dest = self.temp(&expr.ty);
-            if matches!(owner.ty, Type::Array(_)) && name.text.eq_ignore_ascii_case("length") {
-                self.emit(
-                    Op::ArrayLength {
-                        dest: dest.clone(),
-                        array: receiver,
-                    },
-                    expr.span,
-                );
-            } else {
-                self.emit(
-                    Op::PropertyGet {
-                        name: name.text.clone(),
-                        receiver,
-                        dest: dest.clone(),
-                    },
-                    expr.span,
-                );
-            }
-            dest
-        }))
+        }
+        let receiver = self.expr(owner)?;
+        let dest = self.temp(&expr.ty);
+        if matches!(owner.ty, Type::Array(_)) && name.text.eq_ignore_ascii_case("length") {
+            self.emit(
+                Op::ArrayLength {
+                    dest: dest.clone(),
+                    array: receiver,
+                },
+                expr.span,
+            );
+        } else {
+            self.emit(
+                Op::PropertyGet {
+                    name: name.text.clone(),
+                    receiver,
+                    dest: dest.clone(),
+                },
+                expr.span,
+            );
+        }
+        Some(dest)
     }
 
     /// Lower the array expression while retaining its source mapping.

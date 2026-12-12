@@ -221,16 +221,20 @@ fn validate_function_shapes(source: &folio_hir::Script, errors: &mut Vec<Diagnos
         .members
         .iter()
         .chain(&source.external_members)
-        .filter(|member| matches!(member.kind, MemberKind::Function { .. }))
+        .filter_map(|member| match member.kind {
+            MemberKind::Function { global, .. } => Some((member, global)),
+            _ => None,
+        })
         .collect::<Vec<_>>();
     for member in &source.members {
-        let MemberKind::Function { event, .. } = member.kind else {
+        let MemberKind::Function { event, global, .. } = member.kind else {
             continue;
         };
         let Some(name) = member_name(&member.symbol) else {
             continue;
         };
-        if matches!(member.symbol, Symbol::StateMember { .. })
+        let in_state = matches!(member.symbol, Symbol::StateMember { .. });
+        if in_state
             && (name.eq_ignore_ascii_case("OnBeginState")
                 || name.eq_ignore_ascii_case("OnEndState"))
             && (!event || member.ty != Type::Void || !member.parameters.is_empty())
@@ -241,10 +245,16 @@ fn validate_function_shapes(source: &folio_hir::Script, errors: &mut Vec<Diagnos
                 member.span,
             ));
         }
-        for other in &functions {
+        for &(other, other_global) in &functions {
             if member.symbol == other.symbol
                 || !member_name(&other.symbol)
                     .is_some_and(|other_name| other_name.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+            // Only instance functions participate in state dispatch.
+            if (in_state || matches!(other.symbol, Symbol::StateMember { .. }))
+                && (global || other_global)
             {
                 continue;
             }
@@ -264,13 +274,13 @@ fn validate_function_shapes(source: &folio_hir::Script, errors: &mut Vec<Diagnos
             {
                 continue;
             }
-            if member.ty != other.ty
+            if !member.ty.same_type(&other.ty)
                 || member.parameters.len() != other.parameters.len()
                 || member
                     .parameters
                     .iter()
                     .zip(&other.parameters)
-                    .any(|(left, right)| left.ty != right.ty)
+                    .any(|(left, right)| !left.ty.same_type(&right.ty))
             {
                 errors.push(reject(
                     "target.override-signature",

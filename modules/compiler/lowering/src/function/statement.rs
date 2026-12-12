@@ -236,7 +236,7 @@ impl FunctionLowerer<'_> {
                     _ => None,
                 }
             },
-            ExpressionKind::Member { owner, name } => {
+            ExpressionKind::Member { owner, name } if !matches!(owner.ty, Type::Array(_)) => {
                 let own_receiver = matches!(&owner.kind, ExpressionKind::Reference(reference) if reference.text.eq_ignore_ascii_case("self") || reference.text.eq_ignore_ascii_case("parent"));
                 if let Some(member) = target
                     .binding

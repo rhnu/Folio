@@ -63,7 +63,7 @@ pub(crate) fn validate_string_id(id: PexStringId, table_len: usize) -> Result<()
     Ok(())
 }
 
-pub(crate) fn string_id_eq(strings: &[String], id: PexStringId, expected: &str) -> bool {
+fn string_id_eq(strings: &[String], id: PexStringId, expected: &str) -> bool {
     strings
         .get(id.index() as usize)
         .is_some_and(|text| text == expected)

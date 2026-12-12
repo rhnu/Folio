@@ -84,5 +84,5 @@ pub use model::{
     PexVariable,
 };
 pub use opcode::{PexInstruction, PexOpcode, PexValue};
-pub(crate) use validation::{ensure_u16, escape_dump_text, string_id_eq, validate_for_write};
+pub(crate) use validation::{ensure_u16, escape_dump_text, validate_for_write};
 pub(crate) use writer::validate_property_model;

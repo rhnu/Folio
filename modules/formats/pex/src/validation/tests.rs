@@ -1,5 +1,5 @@
 use super::*;
-use crate::{PexOpcode, PexReadError};
+use crate::{PexOpcode, PexParameter, PexReadError};
 
 /// Hand-assembled PEX: one Test.Run function, with a Return None instruction.
 /// Debug records are independent of the production writer.
@@ -124,5 +124,98 @@ fn empty_line_maps_do_not_bypass_function_or_instruction_validation() {
     assert!(matches!(
         file.write_to_vec(),
         Err(PexWriteError::InvalidInstructionArity { .. })
+    ));
+}
+
+#[test]
+fn pex_preserves_calls_larger_than_the_packed_vm_count() {
+    let mut file = PexFile::read_from_slice(&carrier(&[], 3)).unwrap();
+    let method = file.intern("Handle").unwrap();
+    let call = PexInstruction::new_variadic(
+        PexOpcode::CallParent,
+        vec![PexValue::Identifier(method), PexValue::None],
+        vec![PexValue::Integer(1); 512],
+    )
+    .unwrap();
+    file.objects[0].states[0].functions[0]
+        .instructions
+        .insert(0, call);
+
+    let decoded = PexFile::read_from_slice(&file.write_to_vec().unwrap()).unwrap();
+    let instructions = &decoded.objects[0].states[0].functions[0].instructions;
+    assert_eq!(instructions[0].variadic_arguments.len(), 512);
+    assert_eq!(instructions[1].opcode, PexOpcode::Return);
+}
+
+#[test]
+fn property_accessors_compare_type_spellings_ignoring_ascii_case() {
+    let mut file = PexFile::default();
+    let property_name = file.intern("Items").unwrap();
+    let empty = file.intern("").unwrap();
+    let declared = file.intern("Example[]").unwrap();
+    let getter_type = file.intern("example[]").unwrap();
+    let setter_type = file.intern("EXAMPLE[]").unwrap();
+    let none = file.intern("nOnE").unwrap();
+    let other = file.intern("Other[]").unwrap();
+    let getter = PexFunction {
+        name: property_name,
+        return_type_name: getter_type,
+        documentation_string: empty,
+        user_flags: 0,
+        is_global: false,
+        is_native: false,
+        parameters: vec![],
+        locals: vec![],
+        instructions: vec![],
+    };
+    let mut property = PexProperty {
+        name: property_name,
+        type_name: declared,
+        documentation_string: empty,
+        user_flags: 0,
+        is_readable: true,
+        is_writable: true,
+        is_auto: false,
+        auto_var: None,
+        write_function: Some(PexFunction {
+            return_type_name: none,
+            parameters: vec![PexParameter {
+                name: file.intern("values").unwrap(),
+                type_name: setter_type,
+            }],
+            ..getter.clone()
+        }),
+        read_function: Some(getter),
+    };
+    let check = |property: &PexProperty| {
+        validate_property_for_write(property, file.strings.len(), &file.strings)
+    };
+    check(&property).unwrap();
+
+    property.read_function.as_mut().unwrap().return_type_name = other;
+    assert!(matches!(
+        check(&property),
+        Err(PexWriteError::InvalidAccessorSignature {
+            accessor: "getter",
+            ..
+        })
+    ));
+    property.read_function.as_mut().unwrap().return_type_name = getter_type;
+    property.write_function.as_mut().unwrap().parameters[0].type_name = other;
+    assert!(matches!(
+        check(&property),
+        Err(PexWriteError::InvalidAccessorSignature {
+            accessor: "setter",
+            ..
+        })
+    ));
+    property.write_function.as_mut().unwrap().parameters[0].type_name = setter_type;
+    property.write_function.as_mut().unwrap().return_type_name = other;
+    assert!(matches!(
+        check(&property),
+        Err(PexWriteError::InvalidAccessorSignature {
+            accessor: "setter",
+            ..
+        })
     ));
 }

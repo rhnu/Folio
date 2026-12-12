@@ -143,6 +143,23 @@ pub(super) fn collect_external_scripts(
     Ok(())
 }
 
+/// Reopened blocks contribute to one runtime state, keeping its first source location.
+fn collect_state(states: &mut Vec<StateFact>, name: &str, flags: &[String], span: SourceSpan) {
+    let auto = flags.iter().any(|flag| flag.eq_ignore_ascii_case("auto"));
+    if let Some(state) = states
+        .iter_mut()
+        .find(|state| state.name.eq_ignore_ascii_case(name))
+    {
+        state.auto |= auto;
+    } else {
+        states.push(StateFact {
+            name: name.to_owned(),
+            auto,
+            span,
+        });
+    }
+}
+
 /// Collect source members before the next analysis phase.
 pub(super) fn collect_source_members(
     view: &AnalysisView,
@@ -167,21 +184,21 @@ pub(super) fn collect_source_members(
             if cancelled() {
                 return Err(AnalysisCancelled);
             }
-            if matches!(
-                item.declaration,
-                Declaration::Script { .. } | Declaration::Import { .. } | Declaration::State { .. }
-            ) {
-                if let Declaration::State { name, flags } = &item.declaration {
-                    file_analysis.script.states.push(StateFact {
-                        name: name.clone(),
-                        auto: flags.iter().any(|flag| flag.eq_ignore_ascii_case("auto")),
-                        span: SourceSpan {
+            match &item.declaration {
+                Declaration::State { name, flags } => {
+                    collect_state(
+                        &mut file_analysis.script.states,
+                        name,
+                        flags,
+                        SourceSpan {
                             file,
                             range: item.range,
                         },
-                    });
-                }
-                continue;
+                    );
+                    continue;
+                },
+                Declaration::Script { .. } | Declaration::Import { .. } => continue,
+                _ => {},
             }
             let Some(node) = source_declaration_node(view, file, item.range) else {
                 continue;

@@ -50,6 +50,15 @@ impl Type {
             _ => Self::Script(text.to_owned()),
         }
     }
+
+    /// Compares Papyrus type identities while preserving their original spelling.
+    pub fn same_type(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Script(left), Self::Script(right)) => left.eq_ignore_ascii_case(right),
+            (Self::Array(left), Self::Array(right)) => left.same_type(right),
+            _ => self == other,
+        }
+    }
 }
 
 /// Stable semantic identity within one analysis view.

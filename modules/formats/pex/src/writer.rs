@@ -1,6 +1,6 @@
 use super::{
     BinaryWriter, PEX_MAGIC, PexDebugInfo, PexFile, PexFunction, PexInstruction, PexObject,
-    PexProperty, PexState, PexValue, PexVariable, PexWriteError, string_id_eq, validate_for_write,
+    PexProperty, PexState, PexStringId, PexValue, PexVariable, PexWriteError, validate_for_write,
 };
 
 impl PexFile {
@@ -229,7 +229,7 @@ pub(crate) fn validate_property_model(
         });
     }
     if let Some(function) = &property.read_function {
-        validate_getter_signature(property, function)?;
+        validate_getter_signature(property, function, strings)?;
     }
     if let Some(function) = &property.write_function {
         validate_setter_signature(property, function, strings)?;
@@ -241,8 +241,9 @@ pub(crate) fn validate_property_model(
 pub(crate) fn validate_getter_signature(
     property: &PexProperty,
     function: &PexFunction,
+    strings: &[String],
 ) -> Result<(), PexWriteError> {
-    if function.return_type_name != property.type_name {
+    if !same_type_name(strings, function.return_type_name, property.type_name) {
         return Err(PexWriteError::InvalidAccessorSignature {
             property: property.name,
             accessor: "getter",
@@ -264,7 +265,10 @@ pub(crate) fn validate_setter_signature(
     function: &PexFunction,
     strings: &[String],
 ) -> Result<(), PexWriteError> {
-    if !string_id_eq(strings, function.return_type_name, "None") {
+    if !strings
+        .get(usize::from(function.return_type_name.index()))
+        .is_some_and(|name| name.eq_ignore_ascii_case("None"))
+    {
         return Err(PexWriteError::InvalidAccessorSignature {
             property: property.name,
             accessor: "setter",
@@ -278,7 +282,11 @@ pub(crate) fn validate_setter_signature(
             reason: "setter must have exactly one parameter",
         });
     }
-    if function.parameters[0].type_name != property.type_name {
+    if !same_type_name(
+        strings,
+        function.parameters[0].type_name,
+        property.type_name,
+    ) {
         return Err(PexWriteError::InvalidAccessorSignature {
             property: property.name,
             accessor: "setter",
@@ -286,6 +294,13 @@ pub(crate) fn validate_setter_signature(
         });
     }
     Ok(())
+}
+
+fn same_type_name(strings: &[String], left: PexStringId, right: PexStringId) -> bool {
+    strings
+        .get(usize::from(left.index()))
+        .zip(strings.get(usize::from(right.index())))
+        .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right))
 }
 
 pub(crate) fn write_state(

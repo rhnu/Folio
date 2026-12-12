@@ -3,6 +3,8 @@ use folio_format_declarations::decode;
 use super::*;
 
 mod arguments;
+mod array_length;
+mod contracts;
 mod integers;
 
 fn analyze_sources(sources: &[&str]) -> (Vec<Diagnostic>, Vec<Script>) {
@@ -194,6 +196,21 @@ fn cast_type_ignores_continuation_trivia() {
 }
 
 #[test]
+fn type_spelling_alone_does_not_require_an_array_cast() {
+    let (diagnostics, scripts) = analyze_sources(&[
+        "ScriptName Example\nExample[] Function Copy(example[] values)\n Return values\nEndFunction\n",
+    ]);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let Statement::Return {
+        value: Some(value), ..
+    } = &scripts[0].bodies[0].statements[0]
+    else {
+        panic!("expected a return value")
+    };
+    assert_eq!(value.conversion, None);
+}
+
+#[test]
 fn declaration_only_parents_supply_state_contracts_and_property_permissions() {
     let bundle = decode(br#"{"format":"folio-declarations","schema":1,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Base","members":[{"name":"Value","kind":"property","ty":"Int","access":{"kind":"manual","readable":false,"writable":true}},{"name":"Work","kind":"function","parameters":[{"name":"amount","ty":"Int"}]}]}]}"#).unwrap();
     let mut host = crate::AnalysisHost::new();
@@ -377,5 +394,44 @@ fn external_model_keeps_property_and_callable_namespaces() {
     assert_eq!(
         external.callable_overloads["check"].kind,
         MemberKind::Function
+    );
+}
+
+#[test]
+fn reopened_states_share_a_name_and_keep_all_members() {
+    let (diagnostics, scripts) = analyze_sources(&["ScriptName Demo\n\
+         State Busy\nEvent OnBeginState()\nEndEvent\nEndState\n\
+         Auto State BUSY\nEvent OnEndState()\nEndEvent\nEndState\n\
+         Auto State busy\nEndState\n\
+         State Idle\nEndState\n"]);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let script = &scripts[0];
+    let states: Vec<_> = script
+        .states
+        .iter()
+        .map(|state| (state.name.as_str(), state.auto))
+        .collect();
+    assert_eq!(states, [("Busy", true), ("Idle", false)]);
+    let member_names: Vec<_> = script
+        .members
+        .iter()
+        .filter_map(|member| match &member.symbol {
+            Symbol::StateMember { state, name, .. } if state.eq_ignore_ascii_case("Busy") => {
+                Some(name.as_str())
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(member_names, ["OnBeginState", "OnEndState"]);
+}
+
+#[test]
+fn distinct_auto_states_remain_separate_for_target_validation() {
+    let (_, scripts) = analyze_sources(&[
+        "ScriptName Demo\nAuto State Busy\nEndState\nAuto State Idle\nEndState\n",
+    ]);
+    assert_eq!(
+        scripts[0].states.iter().filter(|state| state.auto).count(),
+        2
     );
 }

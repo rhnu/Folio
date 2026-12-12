@@ -4,6 +4,7 @@ use folio_source::{FileId, TextRange};
 use super::*;
 
 mod integers;
+mod member_expressions;
 
 #[test]
 fn external_literal_trivia_is_normalized_before_target_values() {
@@ -503,4 +504,101 @@ fn call_defaults_fill_earlier_slots_without_reordering_argument_evaluation() {
     );
     assert_eq!(calls[1].2, &[Value::Int(-1), calls[0].1.clone()]);
     assert_eq!(calls[4].2, &[calls[3].1.clone(), calls[2].1.clone()]);
+}
+
+#[test]
+fn override_signatures_compare_script_and_array_types_case_insensitively() {
+    let inherited = MemberFact {
+        symbol: Symbol::Member {
+            script: "Base".into(),
+            name: "Work".into(),
+        },
+        kind: MemberKind::Function {
+            event: false,
+            global: false,
+            native: true,
+        },
+        ty: Type::from_spelling("Example"),
+        parameters: vec![folio_hir::ParameterFact {
+            name: "values".into(),
+            ty: Type::from_spelling("Example[]"),
+            default_literal: None,
+            span: span(),
+        }],
+        flags: vec![],
+        initial_literal: None,
+        span: span(),
+    };
+    let mut ordinary = inherited.clone();
+    ordinary.symbol = symbol("Work");
+    ordinary.ty = Type::from_spelling("example");
+    ordinary.parameters[0].ty = Type::from_spelling("EXAMPLE[]");
+    let mut state = ordinary.clone();
+    state.symbol = Symbol::StateMember {
+        script: "Example".into(),
+        state: "Busy".into(),
+        name: "Work".into(),
+    };
+    let mut source = script(vec![ordinary, state]);
+    source.external_members.push(inherited);
+    let mut diagnostics = Vec::new();
+    validate_function_shapes(&source, &mut diagnostics);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    source.external_members[0].parameters[0].ty = Type::from_spelling("Other[]");
+    validate_function_shapes(&source, &mut diagnostics);
+    assert_eq!(
+        diagnostics
+            .iter()
+            .filter(|item| item.code == "target.override-signature")
+            .count(),
+        2,
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn named_state_signature_ignores_ancestor_global_functions() {
+    let state = MemberFact {
+        symbol: Symbol::StateMember {
+            script: "Example".into(),
+            state: "Busy".into(),
+            name: "Work".into(),
+        },
+        kind: MemberKind::Function {
+            event: false,
+            global: false,
+            native: false,
+        },
+        ty: Type::Int,
+        parameters: vec![],
+        flags: vec![],
+        initial_literal: None,
+        span: span(),
+    };
+    let instance = MemberFact {
+        symbol: Symbol::Member {
+            script: "Base".into(),
+            name: "Work".into(),
+        },
+        ..state.clone()
+    };
+    let global = MemberFact {
+        symbol: Symbol::Member {
+            script: "Middle".into(),
+            name: "Work".into(),
+        },
+        kind: MemberKind::Function {
+            event: false,
+            global: true,
+            native: true,
+        },
+        ty: Type::String,
+        ..state.clone()
+    };
+    let mut source = script(vec![state]);
+    source.external_members.extend([global, instance]);
+    let mut diagnostics = Vec::new();
+    validate_function_shapes(&source, &mut diagnostics);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
