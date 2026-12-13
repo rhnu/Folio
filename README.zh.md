@@ -36,7 +36,7 @@ folio build
 | `folio declarations list`    | 列出本地仓库中的声明                      |
 | `folio lsp`                  | 启动语言服务器                            |
 
-`check` 不执行最终 PEX 编码，因此 `build` 可能报告额外的布局限制。`inspect --pex` 读取产物，不构建源文件。各命令的选项和输出格式见相应命令帮助。
+`check` 不执行最终 PEX 编码，因此 `build` 可能报告额外的布局限制。`inspect --pex` 遇到[调试映射不一致](docs/architecture/build-artifacts.md#pex-debug-mappings)时会报告警告并继续检查。写出 PEX 时仍要求映射一致。各命令的选项和输出格式见相应命令帮助。
 
 ## 项目配置
 

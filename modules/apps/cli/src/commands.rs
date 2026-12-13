@@ -15,6 +15,7 @@ use folio_build::{
 };
 use folio_diagnostics::Severity;
 use folio_format::format_source;
+use folio_format_pex::PexDebugIssue;
 use folio_lint::{LintConfig, lint_script};
 use folio_papyrus::PapyrusDialect;
 use folio_project_model::Metadata;
@@ -195,6 +196,26 @@ fn inspect_pex(output: &mut impl Write, path: &Path, format: OutputFormat) -> Re
         },
         OutputFormat::Json => {
             let header = file.header();
+            let warnings = file
+                .debug_warnings()
+                .map(|(function, issue)| {
+                    let (code, instruction_count) = match issue {
+                        PexDebugIssue::UnresolvedFunction => ("unresolved_debug_function", None),
+                        PexDebugIssue::LineMapLengthMismatch { instruction_count } => {
+                            ("debug_line_count_mismatch", Some(instruction_count))
+                        },
+                    };
+                    serde_json::json!({
+                        "code": code,
+                        "object": file.resolve_string(function.object_name),
+                        "state": file.resolve_string(function.state_name),
+                        "function": file.resolve_string(function.function_name),
+                        "kind": format!("{:?}", function.function_type),
+                        "line_count": function.instruction_line_map.len(),
+                        "instruction_count": instruction_count,
+                    })
+                })
+                .collect::<Vec<_>>();
             let objects = file
                 .objects
                 .iter()
@@ -216,6 +237,7 @@ fn inspect_pex(output: &mut impl Write, path: &Path, format: OutputFormat) -> Re
                 "strings": file.string_table().len(),
                 "user_flags": file.user_flags.len(),
                 "debug_functions": file.debug_info.as_ref().map_or(0, |info| info.functions.len()),
+                "warnings": warnings,
                 "objects": objects,
             });
             write_json(output, &report)?;

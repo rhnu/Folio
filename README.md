@@ -36,7 +36,7 @@ By default, Folio reads `.psc` files from `Source/Scripts`, writes the root proj
 | `folio declarations list`    | List declarations in the local repository                  |
 | `folio lsp`                  | Start the language server                                  |
 
-`check` does not perform final PEX encoding, so `build` can report additional layout limits. `inspect --pex` reads an artifact; it does not build a source file. See each command's help for options and output formats.
+`check` does not perform final PEX encoding, so `build` can report additional layout limits. `inspect --pex` reports [inconsistent debug mappings](docs/architecture/build-artifacts.md#pex-debug-mappings) as warnings and continues inspection. Writing PEX still requires consistent mappings. See each command's help for options and output formats.
 
 ## Project configuration
 

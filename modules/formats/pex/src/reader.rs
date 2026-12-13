@@ -2,12 +2,15 @@ use super::{
     BinaryReader, HashMap, PEX_MAGIC, PexDebugFunctionInfo, PexDebugFunctionType, PexDebugInfo,
     PexFile, PexFunction, PexHeader, PexInstruction, PexLocal, PexObject, PexOpcode, PexParameter,
     PexProperty, PexReadError, PexState, PexStringId, PexTarget, PexUserFlag, PexValue,
-    PexVariable, PexVersion, validate_for_write,
+    PexVariable, PexVersion, validate_structure,
 };
 
 impl PexFile {
+    /// Preserves inconsistent source mappings for inspection via [`Self::debug_warnings`].
+    /// Writing the decoded file still requires valid debug associations.
+    ///
     /// # Errors
-    /// Returns an error for unsupported headers, truncated or malformed data, invalid references, or trailing bytes.
+    /// Returns an error for unsupported headers, malformed data, invalid string IDs, or trailing bytes.
     pub fn read_from_slice(bytes: &[u8]) -> Result<Self, PexReadError> {
         let _span = tracing::debug_span!("read_pex", bytes = bytes.len()).entered();
         let mut reader = BinaryReader::new(bytes);
@@ -95,7 +98,7 @@ impl PexFile {
             user_flags,
             objects,
         };
-        validate_for_write(&file).map_err(|error| PexReadError::InvalidStructure {
+        validate_structure(&file).map_err(|error| PexReadError::InvalidStructure {
             reason: error.to_string(),
         })?;
         tracing::debug!(

@@ -36,6 +36,15 @@ pub fn extract_pex(source: &str, inputs: &[PexInput<'_>]) -> Result<ExtractedPex
         if file.target() != PexTarget::skyrim() {
             return Err(format!("{}: PEX target is not Skyrim", input.path));
         }
+        let warnings = file.debug_warnings().count();
+        if warnings > 0 {
+            tracing::warn!(
+                source,
+                path = input.path,
+                warnings,
+                "inconsistent PEX debug mappings ignored during API extraction"
+            );
+        }
         for object in &file.objects {
             scripts.push((extract_object(&file, object), input.path.to_owned()));
         }

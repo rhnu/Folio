@@ -1,4 +1,4 @@
-use super::{PexFile, PexFunction, PexStringId, PexValue, escape_dump_text};
+use super::{PexDebugIssue, PexFile, PexFunction, PexStringId, PexValue, escape_dump_text};
 
 impl PexFile {
     pub fn metadata_dump(&self) -> String {
@@ -12,6 +12,22 @@ impl PexFile {
             self.header.source_file_name()
         ));
         lines.push(format!("strings {}", self.strings.len()));
+        for (function, issue) in self.debug_warnings() {
+            let reason = match issue {
+                PexDebugIssue::UnresolvedFunction => "function does not resolve".to_owned(),
+                PexDebugIssue::LineMapLengthMismatch { instruction_count } => {
+                    format!("line count differs from {instruction_count} instructions")
+                },
+            };
+            lines.push(format!(
+                "warning: debug object={:?} state={:?} function={:?} kind={:?} lines={} - {reason}",
+                self.string(function.object_name),
+                self.string(function.state_name),
+                self.string(function.function_name),
+                function.function_type,
+                function.instruction_line_map.len(),
+            ));
+        }
         if let Some(debug_info) = &self.debug_info {
             for function in &debug_info.functions {
                 lines.push(format!(

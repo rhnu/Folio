@@ -32,13 +32,19 @@ Rewritten, added, or deleted files, retargeted links, or a newly ambiguous repos
 
 PEX timestamps are zero, user and machine names are empty, and source paths are relative to the owning package. Generation IDs do not enter PEX bytes. `build.debug-info` controls function and line mappings without changing runtime instructions.
 
-The independent PEX codec accepts and preserves an empty per-function debug line map even when the function has instructions. Distributed SKSE 2.2.8 `Armor`, `Race`, and `GameData` PEX use this form for generated `GetState` and `GotoState` helpers: their debug records have no source lines despite containing instructions. A nonempty map still needs one entry per instruction. Function references, instruction structure, and binary bounds remain validated; accepting absent source locations does not invent line numbers or change code. Folio's backend continues to produce complete mappings when debug information is enabled.
-
 Target planning rejects more than 127 local named states because the empty state occupies the remaining slot in the target's 128-state table. The PEX backend consumes validated MIR and checks it again before encoding. This local gate does not establish inherited state-count or engine-loading behavior.
 
 Property layout reflects the analyzed storage contract. Mutable Auto properties serialize their backing variables; Variable-applicable metadata, including Conditional, is placed on that storage, while Property-applicable metadata remains on the property entry. AutoReadOnly serializes a literal getter without an ordinary backing variable. Parent-owned fields retain owner identities for validation and are not serialized as child variables.
 
 Build reports retain diagnostics and cache decisions, including argument filling warnings when the build uses cached output.
+
+## PEX debug mappings
+
+The Skyrim assembler can record a function under the empty state even when its source lines belong to a named state. The [reader](../../modules/formats/pex/src/reader.rs) preserves the original records and instructions. [Mapping checks](../../modules/formats/pex/src/validation.rs) use only the recorded object, state, function name and kind. Matching instruction counts alone cannot identify the intended state.
+
+`folio inspect --pex` reports each unresolved function and each nonempty line map whose length differs from the instruction count. Inspection succeeds with these warnings. JSON output includes a `warnings` array with the code, object, state, function, kind, line count and instruction count. The instruction count is null for an unresolved function. Invalid string indices, unknown debug tags, malformed instructions and binary bounds errors still prevent reading.
+
+The [writer](../../modules/formats/pex/src/writer.rs) rejects both mapping issues. An empty line map on a resolved function is valid for both reading and writing. Distributed SKSE 2.2.8 `Armor`, `Race`, and `GameData` use this form for generated `GetState` and `GotoState` helpers. Folio emits complete line maps when debug information is enabled.
 
 ## Output ownership and recovery
 

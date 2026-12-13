@@ -133,7 +133,7 @@ Folio reads Skyrim PEX 3.1 and 3.2 to extract scripts, inheritance, variables, p
 
 Calls that supply every argument can be analyzed. Omitting an argument with an unknown default is an error even when `fill-missing-arguments` is enabled. A source declaration cannot override an inherited callable of unknown kind. These unknown facts survive JSON, binary declaration, and semantic input conversion. A declaration file's provenance label alone does not require the experimental option.
 
-Corrupt PEX and formats unsupported by the codec are rejected. PEX and pregenerated declarations do not provide PSC definition locations on the consuming machine. Direct PSC dependencies can support navigation through the real source snapshot loaded for the operation.
+The extractor rejects structurally malformed PEX and unsupported formats. It logs a warning count per affected file for [inconsistent debug mappings](build-artifacts.md#pex-debug-mappings) and recovers declarations from the object tables. PEX and pregenerated declarations do not provide PSC definition locations on the consuming machine. Direct PSC dependencies can support navigation through the real source snapshot loaded for the operation.
 
 ## Declaration model
 

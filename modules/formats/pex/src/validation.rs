@@ -5,6 +5,29 @@ use super::{
 };
 
 pub(crate) fn validate_for_write(file: &PexFile) -> Result<(), PexWriteError> {
+    validate_structure(file)?;
+    if let Some((function, issue)) = file.debug_warnings().next() {
+        return Err(match issue {
+            PexDebugIssue::UnresolvedFunction => PexWriteError::InvalidDebugFunctionReference {
+                object_name: function.object_name,
+                state_name: function.state_name,
+                function_name: function.function_name,
+                function_type: function.function_type,
+            },
+            PexDebugIssue::LineMapLengthMismatch { instruction_count } => {
+                PexWriteError::DebugLineMapLengthMismatch {
+                    function_name: function.function_name,
+                    expected: instruction_count,
+                    actual: function.instruction_line_map.len(),
+                }
+            },
+        });
+    }
+    Ok(())
+}
+
+/// Binary constraints shared by external files and generated output.
+pub(crate) fn validate_structure(file: &PexFile) -> Result<(), PexWriteError> {
     if !file
         .header
         .target
@@ -40,7 +63,7 @@ pub(crate) fn validate_for_write(file: &PexFile) -> Result<(), PexWriteError> {
         validate_object_for_write(object, string_table_len, &file.strings)?;
     }
     if let Some(debug_info) = &file.debug_info {
-        validate_debug_info_for_write(debug_info, &file.objects, &file.strings)?;
+        validate_debug_structure(debug_info, string_table_len)?;
     }
 
     Ok(())
@@ -69,42 +92,58 @@ fn string_id_eq(strings: &[String], id: PexStringId, expected: &str) -> bool {
         .is_some_and(|text| text == expected)
 }
 
-pub(crate) fn validate_debug_info_for_write(
+fn validate_debug_structure(
     debug_info: &PexDebugInfo,
-    objects: &[PexObject],
-    strings: &[String],
+    string_table_len: usize,
 ) -> Result<(), PexWriteError> {
     ensure_u16("debug function table", debug_info.functions.len())?;
     for function in &debug_info.functions {
-        validate_string_id(function.object_name, strings.len())?;
-        validate_string_id(function.state_name, strings.len())?;
-        validate_string_id(function.function_name, strings.len())?;
+        validate_string_id(function.object_name, string_table_len)?;
+        validate_string_id(function.state_name, string_table_len)?;
+        validate_string_id(function.function_name, string_table_len)?;
         ensure_u16("debug line map", function.instruction_line_map.len())?;
-        let target = resolve_debug_function(function, objects, strings)?;
-        // Distributed SKSE PEX leaves generated state helpers without source lines.
-        // An empty map means unavailable debug locations, not missing instructions.
-        if !function.instruction_line_map.is_empty()
-            && function.instruction_line_map.len() != target.instructions.len()
-        {
-            return Err(PexWriteError::DebugLineMapLengthMismatch {
-                function_name: function.function_name,
-                expected: target.instructions.len(),
-                actual: function.instruction_line_map.len(),
-            });
-        }
     }
     Ok(())
 }
 
-pub(crate) fn resolve_debug_function<'a>(
+/// A source mapping that can be inspected but cannot be emitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PexDebugIssue {
+    UnresolvedFunction,
+    LineMapLengthMismatch { instruction_count: usize },
+}
+
+impl PexFile {
+    /// Check the recorded state only. CK can lose state names, and several
+    /// implementations of a function may have the same instruction count.
+    pub fn debug_warnings(&self) -> impl Iterator<Item = (&PexDebugFunctionInfo, PexDebugIssue)> {
+        self.debug_info
+            .iter()
+            .flat_map(|info| &info.functions)
+            .filter_map(|function| {
+                let Some(target) = resolve_debug_function(function, &self.objects, &self.strings)
+                else {
+                    return Some((function, PexDebugIssue::UnresolvedFunction));
+                };
+                // Generated state helpers may have no source locations.
+                let lines = function.instruction_line_map.len();
+                let instruction_count = target.instructions.len();
+                (lines != 0 && lines != instruction_count).then_some((
+                    function,
+                    PexDebugIssue::LineMapLengthMismatch { instruction_count },
+                ))
+            })
+    }
+}
+
+fn resolve_debug_function<'a>(
     debug_function: &PexDebugFunctionInfo,
     objects: &'a [PexObject],
     strings: &[String],
-) -> Result<&'a PexFunction, PexWriteError> {
+) -> Option<&'a PexFunction> {
     let object = objects
         .iter()
-        .find(|object| object.name == debug_function.object_name)
-        .ok_or_else(|| invalid_debug_reference(debug_function))?;
+        .find(|object| object.name == debug_function.object_name)?;
     match debug_function.function_type {
         PexDebugFunctionType::Normal => object
             .states
@@ -115,39 +154,21 @@ pub(crate) fn resolve_debug_function<'a>(
                     .functions
                     .iter()
                     .find(|function| function.name == debug_function.function_name)
-            })
-            .ok_or_else(|| invalid_debug_reference(debug_function)),
-        PexDebugFunctionType::Getter => {
+            }),
+        kind @ (PexDebugFunctionType::Getter | PexDebugFunctionType::Setter) => {
             if !string_id_eq(strings, debug_function.state_name, "") {
-                return Err(invalid_debug_reference(debug_function));
+                return None;
             }
-            object
+            let property = object
                 .properties
                 .iter()
-                .find(|property| property.name == debug_function.function_name)
-                .and_then(|property| property.read_function.as_ref())
-                .ok_or_else(|| invalid_debug_reference(debug_function))
-        },
-        PexDebugFunctionType::Setter => {
-            if !string_id_eq(strings, debug_function.state_name, "") {
-                return Err(invalid_debug_reference(debug_function));
+                .find(|property| property.name == debug_function.function_name)?;
+            if kind == PexDebugFunctionType::Getter {
+                property.read_function.as_ref()
+            } else {
+                property.write_function.as_ref()
             }
-            object
-                .properties
-                .iter()
-                .find(|property| property.name == debug_function.function_name)
-                .and_then(|property| property.write_function.as_ref())
-                .ok_or_else(|| invalid_debug_reference(debug_function))
         },
-    }
-}
-
-pub(crate) fn invalid_debug_reference(function: &PexDebugFunctionInfo) -> PexWriteError {
-    PexWriteError::InvalidDebugFunctionReference {
-        object_name: function.object_name,
-        state_name: function.state_name,
-        function_name: function.function_name,
-        function_type: function.function_type,
     }
 }
 

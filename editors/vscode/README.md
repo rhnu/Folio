@@ -11,7 +11,7 @@ Use Node.js 22 or later. Run these commands from this directory:
 ```powershell
 npm ci
 npm run package
-code --install-extension .\folio-vscode-0.2.0.vsix
+code --install-extension .\folio-vscode-0.2.1.vsix
 ```
 
 Packaging compiles TypeScript and generates `folio-vscode-<version>.vsix`, with the version taken from `package.json`. Use that filename if the package version differs from the example. VS Code also supports **Install from VSIX** in the Extensions view. Repackage and install a new VSIX after changes.
