@@ -19,7 +19,7 @@ folio build
 
 `folio new` creates a manifest and a starter script under `Source/Scripts`. To initialize an existing directory, run `folio init --name MyMod` there. Project commands find the nearest `folio.toml` by searching upward from the current directory; use `--manifest-path <path>` to select one explicitly.
 
-By default, Folio reads `.psc` files from `Source/Scripts`, writes the root project's `.pex` files to `Scripts`, and keeps disposable caches and build records in `.folio`. Dependencies supply declarations for analysis. Folio does not deploy files to the game directory.
+By default, Folio reads `.psc` files from `Source/Scripts`, writes the root project's `.pex` files to `Scripts`, and keeps disposable caches and build records in `.folio`. Output filenames preserve the source spelling, so `MyQuest.psc` produces `MyQuest.pex`. Script lookup remains case-insensitive. Dependencies supply declarations for analysis. Folio does not deploy files to the game directory.
 
 ## Commands
 

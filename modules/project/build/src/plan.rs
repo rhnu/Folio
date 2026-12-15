@@ -102,7 +102,7 @@ pub fn project_plan(
         }
     }
     let mut scripts = BTreeMap::<PackageId, Vec<PlannedScript>>::new();
-    let mut artifacts = BTreeSet::new();
+    let mut artifact_keys = BTreeSet::new();
     for selection in &metadata.scripts {
         let Some(path) = &selection.selected.source_path else {
             continue;
@@ -123,12 +123,12 @@ pub fn project_plan(
                 path: path.clone(),
             });
         }
-        // Resolver script identities are already normalized and collision checked.
-        let artifact_path = format!("{}.pex", selection.script);
+        // The selected provider retains the PSC stem, while the lookup key is case folded.
+        let artifact_path = format!("{}.pex", selection.selected.script);
         if !super::output::safe_artifact_name(&artifact_path) {
             return Err(PlanError::InvalidArtifact(artifact_path));
         }
-        if !artifacts.insert(artifact_path.clone()) {
+        if !artifact_keys.insert(&selection.script) {
             return Err(PlanError::DuplicateArtifact(artifact_path));
         }
         scripts

@@ -22,7 +22,7 @@ fn source(path: &str, text: &str) -> ProjectSource {
 fn stable_file_identity_and_header_feedback_use_shared_analysis() {
     let mut project = ProjectAnalysis::new();
     let first = project
-        .sync_sources([source("Sky.psc", "Scriptname Sky\nFunction F() Native\n")])
+        .sync_sources([source("Sky.psc", "Scriptname SKY\nFunction F() Native\n")])
         .unwrap();
     let file = first.file_for("package", Path::new("Sky.psc")).unwrap();
     assert_eq!(first.issues, [] as [SourceIssue; 0]);

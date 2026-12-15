@@ -48,7 +48,9 @@ The [writer](../../modules/formats/pex/src/writer.rs) rejects both mapping issue
 
 ## Output ownership and recovery
 
-The default output layout is flat: `Scripts/<script>.pex`. The project-local `.folio` directory stores caches, staged generations, the concurrent publication guard, and the latest successful build index.
+The output layout is flat. The [build plan](../../modules/project/build/src/plan.rs) uses the selected root source's filename stem and the lowercase `.pex` extension. With the default output directory, `MyQuest.psc` produces `Scripts/MyQuest.pex` even if the header reads `ScriptName myquest`. [Provider selection](project-model.md) and duplicate detection compare script names without regard to ASCII case.
+
+The project-local `.folio` directory stores caches, staged generations, the concurrent publication guard, and the latest successful build index.
 
 Folio does not rewrite unchanged artifacts when both inputs and published files are unchanged. Missing outputs can be restored from a valid cache. It replaces a file only when the previous successful index records Folio ownership and the current digest still matches. A foreign file with the same name, or a modified old artifact, causes publication to fail.
 

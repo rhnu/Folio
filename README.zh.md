@@ -19,7 +19,7 @@ folio build
 
 `folio new` 创建清单和 `Source/Scripts` 下的起始脚本。要初始化已有目录，在该目录运行 `folio init --name MyMod`。项目命令从当前目录向上查找最近的 `folio.toml`；也可用 `--manifest-path <path>` 显式指定清单。
 
-默认情况下，Folio 从 `Source/Scripts` 读取 `.psc`，将根项目的 `.pex` 写入 `Scripts`，并在 `.folio` 中保存可丢弃的缓存与构建记录。依赖为分析提供声明。Folio 不向游戏目录部署文件。
+默认情况下，Folio 从 `Source/Scripts` 读取 `.psc`，将根项目的 `.pex` 写入 `Scripts`，并在 `.folio` 中保存可丢弃的缓存与构建记录。输出文件名保留源文件名的大小写，例如 `MyQuest.psc` 生成 `MyQuest.pex`。查找脚本时仍忽略大小写。依赖为分析提供声明。Folio 不向游戏目录部署文件。
 
 ## 常用命令
 

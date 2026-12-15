@@ -13,7 +13,7 @@ fn fixture() -> (ProjectPlan, UnitRecord) {
         script: "sky".into(),
         source_path: "src/Sky.psc".into(),
         package: package.clone(),
-        artifact_path: "sky.pex".into(),
+        artifact_path: "Sky.pex".into(),
     };
     let plan = ProjectPlan {
         schema: 3,
@@ -39,7 +39,7 @@ fn fixture() -> (ProjectPlan, UnitRecord) {
         generation: "abc/generations/g123".into(),
         artifacts: vec![ArtifactRecord {
             kind: "pex".into(),
-            path: "sky.pex".into(),
+            path: "Sky.pex".into(),
             digest: "digest".into(),
             format: "pex-3.2-skyrim-se".into(),
             script: "sky".into(),

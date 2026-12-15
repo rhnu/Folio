@@ -85,7 +85,7 @@ fn plan_selects_root_provenance_and_rejects_unsafe_output() {
     let metadata = test_support::resolve(&loaded);
     let plan = project_plan(&loaded, &metadata).unwrap();
     assert_eq!(plan.units.len(), 1);
-    assert_eq!(plan.units[0].scripts[0].artifact_path, "sky.pex");
+    assert_eq!(plan.units[0].scripts[0].artifact_path, "Sky.pex");
     assert_eq!(plan.units[0].scripts[0].source_path, "src/Sky.psc");
     let loaded = test_support::fixture("Scriptname CON", "CON");
     assert!(matches!(
