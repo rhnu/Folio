@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { LanguageClientOptions } from 'vscode-languageclient/node';
+import type { LanguageClientOptions } from 'vscode-languageclient/node';
 import { ServerStatusTracker } from './serverStatus';
 
 /** Keep didOpen and edits flowing even when a source has no owner yet. */

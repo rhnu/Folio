@@ -1,8 +1,6 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import {
-  LanguageClient, LanguageClientOptions, RevealOutputChannelOn, ServerOptions, State,
-} from 'vscode-languageclient/node';
+import type { LanguageClient, LanguageClientOptions, ServerOptions } from 'vscode-languageclient/node';
 import { navigationCommands, readEditorOptions } from './editorOptions';
 import { resolveExecutable } from './executable';
 import { editorFeatures } from './features';
@@ -141,6 +139,9 @@ class FolioSession {
     const settings = vscode.workspace.getConfiguration('folio.server', folder?.uri);
     const launch = await resolveExecutable(settings.get<string>('path', '').trim(), this.context);
     if (this.shuttingDown) { return; }
+    // Keep the language client and protocol modules off the standalone highlighting path.
+    const { LanguageClient: Client, RevealOutputChannelOn, State }: typeof import('vscode-languageclient/node') =
+      require('vscode-languageclient/node');
     const roots = (vscode.workspace.workspaceFolders ?? []).filter((item) => item.uri.scheme === 'file');
     const folders = roots.map((item) => item.uri.toString());
     const manifests = roots.flatMap((item) => {
@@ -174,7 +175,7 @@ class FolioSession {
       markdown: { isTrusted: { enabledCommands: navigationCommands }, supportHtml: false },
       middleware: editorFeatures(this.projects, this.output, () => this.symbols.prepare(client)),
     };
-    const client = new LanguageClient('folio', 'Folio Language Server', serverOptions, options);
+    const client = new Client('folio', 'Folio Language Server', serverOptions, options);
     this.client = client;
     if (launch.configuredPathMissing) {
       this.output.warn(`Configured Folio executable not found: ${launch.configuredPathMissing}. Using ${launch.source}.`);

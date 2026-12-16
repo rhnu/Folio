@@ -1,7 +1,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { LanguageClient } from 'vscode-languageclient/node';
+import type { LanguageClient } from 'vscode-languageclient/node';
 import { ancestors, ManifestDiscovery } from './discovery';
 
 function watch(pattern: vscode.GlobPattern, changed: (uris: string[]) => void): vscode.Disposable {
