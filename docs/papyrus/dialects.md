@@ -1,16 +1,15 @@
 # Papyrus dialects and future targets
 
-This reference records the language changes after Skyrim and separates documented
-Fallout 4 rules from compiler-derived Starfield evidence and Fallout 76 unknowns.
-The shared language baseline is [Papyrus language reference](../papyrus.md);
-execution, persistence, and engine interaction are discussed in
-[Runtime semantics](runtime.md). Folio currently exposes the `skyrim` dialect and
-`skyrim-se` target only. The information here prepares later development; it does
-not establish support for another source dialect, compiler, game, or PEX format.
+This reference records the language changes after Skyrim. It distinguishes
+Fallout 4 and Starfield CK rules, compiler reconstructions and open questions.
+The [Papyrus language reference](../papyrus.md) gives the shared baseline.
+[Runtime semantics](runtime.md) covers execution, persistence and engine
+interaction. Folio currently exposes only the `skyrim` dialect and
+`skyrim-se` target.
 
 ## Evidence and compatibility model
 
-The Fallout 4 Creation Kit reference is the main source for the changes below.
+The Fallout 4 sections use the archived Creation Kit reference.
 Its [language category](https://falloutck.uesp.net/wiki/Category:Papyrus_Language_Reference)
 contains 20 pages. The readable [Fallout Wiki CK archive](https://fallout.wiki/wiki/Resource:Creation_Kit)
 preserves those reference pages, but is a maintained mirror, not a new Bethesda
@@ -18,57 +17,54 @@ standard. A mirror revision can contain community corrections. References to
 "CK documentation" mean the archived CK description, with its limits and
 contradictions preserved rather than silently repaired.
 
-Starfield evidence is weaker. The [syntax inventory](https://starfieldwiki.net/wiki/Starfield_Mod:Papyrus_Syntax_Reference)
-identifies `PCompiler.dll` version `4.7.0.5` and explicitly says it is incomplete.
-The [OpenPapyrus grammars](https://github.com/fireundubh/OpenPapyrus)
-are a maintainer's reconstruction from decompiled compilers, not Bethesda's
-published grammar or a tested conformance oracle. The pinned reconstruction has
-internal contradictions documented below. Game API declarations reproduced by
-the [Papyrus Index](https://papyrus.bellcube.dev/starfield/) are useful supplementary
-evidence, but the site's descriptions sometimes link to Fallout 4 pages and its
-rendered signatures can flatten special parameter types into `String`.
+The Starfield sections use Bethesda's [CK language reference](https://starfield.creationkit.bethesda.net/Category%3APapyrus_Language_Reference)
+and [migration guide](https://starfield.creationkit.bethesda.net/Differences_from_Fallout_4_to_Starfield).
+The guide identifies the compiler family as 4.x. The community
+[syntax inventory](https://starfieldwiki.net/wiki/Starfield_Mod:Papyrus_Syntax_Reference)
+covers part of `PCompiler.dll` 4.7.0.5. It does not date the CK pages.
+Use [OpenPapyrus](https://github.com/fireundubh/OpenPapyrus) as a reconstruction
+and the [Papyrus Index](https://papyrus.bellcube.dev/starfield/) as supplementary
+declaration evidence. A rendered `String` can conceal a special name parameter.
 
-Keep four separate compatibility decisions: source syntax, static semantics,
-available declarations/native bindings, and artifact/VM format. The CK
+Evaluate source syntax, static semantics, SDK and native bindings, and the
+artifact and VM format independently. The CK
 [migration guide](https://fallout.wiki/wiki/Resource:Creation_Kit/Differences_from_Skyrim_to_Fallout_4)
 says Skyrim and Fallout 4 PEX files are mutually incompatible even where source
-needs few changes: the game rejects a mismatched game ID. Recompilation does not
+needs few changes. The game rejects a mismatched game ID. Recompilation does not
 prove that native APIs or event behavior agree.
 
 ## Cross-game feature matrix
 
-`Documented` means covered by the Fallout 4 CK reference; `evidence` means the
-specified Starfield source recognizes the feature, but completeness and precise
-constraints need target-specific validation. `Unknown` never means inherited
-Fallout 4 behavior. This matrix concerns Bethesda dialects; third-party language
-extensions have a separate section.
-[Sources: CK migration guide](https://fallout.wiki/wiki/Resource:Creation_Kit/Differences_from_Skyrim_to_Fallout_4),
-[Starfield syntax inventory](https://starfieldwiki.net/wiki/Starfield_Mod:Papyrus_Syntax_Reference),
-[compiler reconstruction](https://github.com/fireundubh/OpenPapyrus/tree/39065b24e61a66c070f20d86c5f669490cfa6ef1).
+`Documented` means the game's CK reference describes the feature. It makes
+no claim about Folio support or identical behavior across games. See the
+[Fallout 4 sections](#fallout-4-source-organization-and-names) and
+[Starfield sections](#starfield-additions-and-the-evidence-boundary) for
+the applicable constraints, sources and disagreements. An unknown entry
+requires independent evidence for that game.
 
 | Feature | Skyrim | Fallout 4 | Starfield | Fallout 76 |
 | --- | --- | --- | --- | --- |
-| Namespaced scripts and imports | No | Documented | Evidence | Unknown |
-| Script-owned structs | No | Documented | Evidence | Unknown |
-| `Var`, `Var[]` | No | Documented | Declaration evidence | Unknown |
-| `Is` type test | No | Documented | Evidence | Unknown |
-| Property `Group` blocks | No | Documented | Evidence | Unknown |
-| Script-level `Native`, `Const` | No | Documented | Evidence | Unknown |
-| Const variables and auto properties | No | Documented | Evidence | Unknown |
-| `Mandatory`/group editor flags | No | Documented | Requires actual flags file | Unknown |
-| Array size expression | No; literal size baseline | Documented | Evidence | Unknown |
-| Explicit array-to-array cast | No | Documented | Requires target confirmation | Unknown |
-| Array add/insert/remove/clear | No | Documented | Compiler-derived evidence | Unknown |
-| Struct-member array search | No | Documented | Compiler-derived evidence | Unknown |
-| Custom events | No | Documented | Evidence | Unknown |
-| Remote event handler syntax | No | Documented | Evidence | Unknown |
-| Per-script event registration | Skyrim registration model | Documented | Declaration evidence | Unknown |
-| `DebugOnly`, `BetaOnly` call stripping | No | Documented | Compiler-derived evidence | Unknown |
-| `ScriptObject` common base | No | Documented | Declaration evidence | Unknown |
-| State callbacks with string arguments | No; zero arguments | Documented API | Declaration evidence | Unknown |
-| Named guards and lock blocks | No | No | Compiler-derived evidence | Unknown |
-| Guard/access modifiers | No | No | Incomplete compiler inventory | Unknown |
-| Matching-structs array operation | No | No | Opcode/reconstruction evidence | Unknown |
+| Namespaced scripts and imports | No | Documented | Namespace or script import | Unknown |
+| Script-owned structs | No | Documented | Reference identity | Unknown |
+| `Var`, `Var[]` | No | Documented | Special casts | Unknown |
+| `Is` type test | No | Documented | Primitive and object tests | Unknown |
+| Property `Group` blocks | No | Documented | Parent-first merge | Unknown |
+| Script-level `Native`, `Const` | No | Documented | Storage rules disputed | Unknown |
+| Const variables and auto properties | No | Documented | Shallow write checks | Unknown |
+| `Mandatory`/group editor flags | No | Documented | Editor presentation and warnings | Unknown |
+| Array size expression | Literal sizes only | Documented | Integer expression | Unknown |
+| Explicit array-to-array cast | No | Documented | Copies the array | Unknown |
+| Array add/insert/remove/clear | No | Documented | Documented | Unknown |
+| Struct-member array search | No | Documented | Documented | Unknown |
+| Custom events | No | Documented | `Var[]` payload | Unknown |
+| Remote event handler syntax | No | Documented | Least-derived owner | Unknown |
+| Per-script event registration | Skyrim registration model | Documented | Remote registration returns `Bool` | Unknown |
+| `DebugOnly`, `BetaOnly` call stripping | No | Documented | Release and final modes | Unknown |
+| `ScriptObject` common base | No | Documented | Implicit base | Unknown |
+| State callbacks with string arguments | Zero arguments | Documented API | Old and new state names | Unknown |
+| Named guards and lock blocks | No | No | Blocking and nonblocking | Unknown |
+| Guard/access modifiers | No | No | Per-accessor restrictions | Unknown |
+| Matching-structs array operation | No | No | `GetAllMatchingStructs` | Unknown |
 
 ## Fallout 4 source organization and names
 
@@ -689,146 +685,321 @@ turn custom-event literal-name checks into dynamic string lookups.
 
 ## Starfield additions and the evidence boundary
 
-The following sections identify known additions without promoting incomplete
-reconstructions into a definitive Bethesda standard. Source positions shown by
-a parser are candidate syntactic positions; legal flag combinations and VM
-effects still need the actual target compiler/declarations.
-[Sources: versioned syntax inventory](https://starfieldwiki.net/wiki/Starfield_Mod:Papyrus_Syntax_Reference),
-[pinned compiler reconstruction](https://github.com/fireundubh/OpenPapyrus/tree/39065b24e61a66c070f20d86c5f669490cfa6ef1).
+Bethesda documents a separate compiler and game ID. A rule listed here is a
+Starfield source or runtime requirement. The exact SDK, emitted representation
+and behavior of a particular engine build require their own evidence.
+[Differences from Fallout 4](https://starfield.creationkit.bethesda.net/Differences_from_Fallout_4_to_Starfield)
 
-### Guard declarations and blocking lock blocks
+### Names, types and declarations
 
-The reconstructed parser places a named guard at top level, alongside fields,
-structs, groups, functions, and states. It places `LockGuard` blocks inside
-executable statement lists. This small candidate example agrees with its parser
-and generator descriptions; it is not claimed to have been compiled in CK:
+* The first non-comment line names the script. A name component begins with
+  a letter or underscore and continues with letters, digits or underscores.
+  In `Lab:Stores:Stock`, the first two
+  components identify folders under the import root and the last identifies
+  `Stock.psc`. Importing a namespace exposes script names. Importing a script
+  exposes its globals and structs. Ambiguous names require qualification.
+  A struct declared by that script can be spelled `Lab:Stores:Stock:Entry`.
+  Top-level definitions may follow their uses. Local variables must precede use.
+  [Identifiers](https://starfield.creationkit.bethesda.net/Identifier_Reference),
+  [file structure](https://starfield.creationkit.bethesda.net/Script_File_Structure)
+* Keywords are case-insensitive and reserved. The Starfield list adds
+  `Guard`, `LockGuard`, `EndLockGuard`, `TryLockGuard`, `ElseTryLockGuard`,
+  `EndTryLockGuard`, `RequiresGuard`, `ProtectsFunctionLogic`, `Private`,
+  `Protected`, `Internal` and `SelfOnly` to the Fallout 4 list above.
+  [Keywords](https://starfield.creationkit.bethesda.net/Keyword_Reference)
+* A script owns each struct type. Instances have reference identity.
+  Structs have no inheritance, functions or events. Fields may carry
+  documentation and cannot be arrays, structs, `Var` or `Const`.
+  `New Entry` creates an instance with the declared member defaults.
+  Allocating an array of entries does not construct each instance.
+  [Structs](https://starfield.creationkit.bethesda.net/Struct_Reference)
+* A `Var` holds a value and its dynamic type. Use `Is` to test a type and
+  `As` to perform a conversion. Both have cast precedence. A `Var[]` is an
+  array of such values. The cast reference excludes arrays from conversion to
+  `Var` despite the broader wording in the variable reference. The cast
+  reference also rules out casts to structs. Verify extraction of a boxed
+  struct with the selected compiler before assuming an exception.
+  [Variables](https://starfield.creationkit.bethesda.net/Variable_Reference),
+  [operators](https://starfield.creationkit.bethesda.net/Operator_Reference),
+  [casts](https://starfield.creationkit.bethesda.net/Cast_Reference)
+* Groups contain one or more properties. Group names are unique within a file.
+  Matching inherited groups merge, with parent entries first by default.
+  Preserve group order and property order within each group. Ungrouped
+  properties lack that ordering guarantee. `Mandatory` warns the editor about
+  unfilled properties. `CollapsedOnBase`, `CollapsedOnRef` and `Collapsed`
+  affect group presentation.
+  [Groups](https://starfield.creationkit.bethesda.net/Group_Reference),
+  [flags](https://starfield.creationkit.bethesda.net/Flag_Reference)
+
+The [cast reference](https://starfield.creationkit.bethesda.net/Cast_Reference)
+gives these additional conversion rules. It does not settle every operator's
+choice of a common operand type.
+
+| Destination | Automatic source types | Particular behavior |
+| --- | --- | --- |
+| `Bool` | Any | A nonempty array or non-null struct is true. A `Var` uses its contents. |
+| `Int` | No implicit conversion | Explicit conversion truncates floats. Unconvertible strings or boxed values yield zero. |
+| `Float` | `Int` | Unconvertible strings or boxed values yield zero on explicit conversion. |
+| `String` | Any | Arrays and structs format their contents, possibly truncated. |
+| Script | Derived object | An explicit downcast may fail and yield `None`. |
+| `Var` | Non-array values | The dynamic type is retained. |
+
+### Storage and script flags
+
+Only a native script may introduce engine events and native functions. The
+[property reference](https://starfield.creationkit.bethesda.net/Property_Reference)
+prohibits auto properties on native scripts. Const scripts
+cannot have states or mutable auto properties, and their instances cannot be
+held in script fields. There is a real discrepancy about field declarations.
+The [file structure page](https://starfield.creationkit.bethesda.net/Script_File_Structure)
+prohibits all variables on native and const scripts. The
+[variable reference](https://starfield.creationkit.bethesda.net/Variable_Reference)
+specifically prohibits non-const fields. The
+[flag reference](https://starfield.creationkit.bethesda.net/Flag_Reference)
+excludes data and states on native scripts but mentions only mutable fields
+for const scripts. The legality of const fields on each script kind remains open.
+
+A const variable needs an initializer on its declaration line. An `Auto Const`
+property accepts a value from the editor. A script cannot assign it, and loading
+a save uses the current plugin value. An `AutoReadOnly` property instead derives
+its value from the script. These forms differ even when the initial values match.
+The compiler checks direct writes, including an array element or struct field
+reached directly from a const property. A separate reference to the container
+can still mutate its contents. See [properties](https://starfield.creationkit.bethesda.net/Property_Reference),
+[variables and properties](https://starfield.creationkit.bethesda.net/Variables_and_Properties)
+and [save file notes](https://starfield.creationkit.bethesda.net/Save_File_Notes_%28Papyrus%29).
+
+Further [editor flags](https://starfield.creationkit.bethesda.net/Flag_Reference)
+have distinct declaration sites.
+
+* `Conditional` exposes the script to conditions. A conditional field or
+  conditional auto property's backing field requires a conditional script.
+  The editor permits only one such script on an object.
+* `Hidden` affects script selection, property display or struct field display
+  according to its site. `Default` categorizes a script in the editor.
+  Access restrictions on auto properties still allow editor assignment.
+* `DebugOnly` and `BetaOnly` also apply at script scope, affecting calls
+  to that script's functions from other scripts.
+
+### Access and overriding
+
+Visibility defaults to public. An auto property carries its own access flags.
+A full property of type `T` defines at least one of `T Function Get()` and
+`Function Set(T value)`. Check their existence and permissions separately.
+A public getter can coexist with an internal setter. Functions, including globals, also
+support access flags. Check both permissions for a compound property update.
+[Access modifiers](https://starfield.creationkit.bethesda.net/Access_Modifiers_%28Papyrus%29),
+[property reference](https://starfield.creationkit.bethesda.net/Property_Reference)
+
+| Modifier | Allowed access | Function overrides |
+| --- | --- | --- |
+| `Private` | The defining script, including a different instance of that script | Other states of the defining script only |
+| `Protected` | Defining script and descendants, including other instances | Descendants and states |
+| `Internal` | Scripts in the defining namespace and its child namespaces. Requires a named namespace | Descendants and states |
+| `SelfOnly` | Requires `Private` or `Protected`. Restricts the receiver to implicit or explicit `Self`, or `Parent` | Follows the accompanying visibility modifier |
+
+A function or property requiring guards cannot also specify access modifiers.
+It has the effective access of `Private SelfOnly`. For a full property this
+restriction applies to each guarded accessor independently.
+
+### Guard declarations and protected access
+
+A top-level `Guard G` declares a name private to the script. A data guard must
+protect at least one field or auto property. `RequiresGuard(G)` associates
+storage with its guard.
+A function may require several guards, for example `RequiresGuard(G, H)`.
+Callers must hold every required guard. The function body assumes them held
+on entry. A full property can declare different requirements on its two accessors.
+The property header itself cannot require a guard.
+
+State overrides must keep the same requirements. A required guard may be used
+by any of the implementations in that set. Descendants cannot override such a
+function because they cannot name the parent's private guards.
+`ProtectsFunctionLogic` on a guard relaxes data-use checks and permits protection
+of an operation without associated storage. Functions can require this guard,
+but variables and properties cannot. [Guards](https://starfield.creationkit.bethesda.net/Guards_%28Papyrus%29),
+[flag reference](https://starfield.creationkit.bethesda.net/Flag_Reference)
+
+### Lock and try-lock statements
+
+The following notation uses one line per header or terminator. A guard list
+contains at least one name. Parentheses may enclose the list.
+
+```text
+names       ::= identifier (',' identifier)*
+guard-list  ::= names | '(' names ')'
+lock        ::= 'LockGuard' guard-list NL
+                statements 'EndLockGuard' NL
+try-lock    ::= 'TryLockGuard' guard-list NL
+                statements
+                ('ElseTryLockGuard' guard-list NL statements)*
+                ('Else' NL statements)?
+                'EndTryLockGuard' NL
+```
 
 ```papyrus
-ScriptName Example:ProtectedCounter
-Guard CounterGuard
-Int Counter = 0
+ScriptName Lab:Counter
+Guard TotalGuard
+Guard EstimateGuard
+Int Total RequiresGuard(TotalGuard)
+Int Estimate RequiresGuard(EstimateGuard)
 
-Function Increment()
-  LockGuard CounterGuard
-    Counter += 1
-  EndLockGuard
+Int Function ReadAvailable()
+    TryLockGuard TotalGuard
+        Return Total
+    ElseTryLockGuard EstimateGuard
+        Return Estimate
+    Else
+        Return -1
+    EndTryLockGuard
 EndFunction
 ```
 
-Candidate notation:
+* Each attempt acquires the entire group or none of it. A blocking lock waits
+  until the entire group is available. A failed try immediately advances to
+  the next alternative in source order. The optional final branch gains no
+  guards from failed attempts.
+* Each successful branch adds its acquired guards to the outer scope. Both
+  fallthrough and early return release that acquisition. An enclosing lock
+  remains held until its own scope exits. Evaluate a guarded return expression
+  while access is still permitted.
+* The compiler diagnoses redundant explicit nesting of the same lock and
+  unused data locks. Accessing protected data or calling a function that
+  requires the guard counts as use. Runtime recursion and references shared
+  across scripts are discussed in [runtime semantics](runtime.md#starfield-and-unresolved-verification).
 
-```text
-guard-declaration ::= 'Guard' identifier flags* newline
-lock-block        ::= 'LockGuard' guard-list newline
-                      statements 'EndLockGuard' newline
-guard-list        ::= identifier (',' identifier)*
-```
+Bethesda's [statement grammar](https://starfield.creationkit.bethesda.net/Statement_Reference)
+and [guard examples](https://starfield.creationkit.bethesda.net/Guards_%28Papyrus%29)
+establish the alternatives and the absence of a source result variable.
+The reconstructed [parser](https://github.com/fireundubh/OpenPapyrus/blob/39065b24e61a66c070f20d86c5f669490cfa6ef1/PapyrusParserSF1.g4)
+omits alternatives. The [generator](https://github.com/fireundubh/OpenPapyrus/blob/39065b24e61a66c070f20d86c5f669490cfa6ef1/PapyrusGenSF1.g)
+mentions a result identifier in a generator comment. Use
+the CK grammar for source spelling.
 
-[Sources: reconstructed parser](https://github.com/fireundubh/OpenPapyrus/blob/39065b24e61a66c070f20d86c5f669490cfa6ef1/PapyrusParserSF1.g4),
-[reconstructed generator](https://github.com/fireundubh/OpenPapyrus/blob/39065b24e61a66c070f20d86c5f669490cfa6ef1/PapyrusGenSF1.g).
-The parser also accepts a parenthesized guard list, but that alternative has not
-been verified with Bethesda's compiler. Guard names are declarations, not `Bool`
-variables or arbitrary lock expressions.
+### Arrays, calls and name parameters
 
-The reconstructed type walker describes uniqueness/member-name conflict checks,
-rejecting locks in global functions, tracking locked guards per scope, and
-checking guard use across state overrides. The generator describes reverse-order
-unlock and unlock on scope exit. Those comments are useful investigation leads;
-they do not establish VM reentrancy, implicit/default guards, lock ordering,
-latent-call behavior, deadlock resolution, or exception unwinding.
-[Sources: reconstructed type walker](https://github.com/fireundubh/OpenPapyrus/blob/39065b24e61a66c070f20d86c5f669490cfa6ef1/PapyrusTypeWalkerSF1.g),
-[generator](https://github.com/fireundubh/OpenPapyrus/blob/39065b24e61a66c070f20d86c5f669490cfa6ef1/PapyrusGenSF1.g).
+* `T[]` has a non-array element type and zero-based indices. In executable
+  code `New T[n]` takes an integer expression. A property populated by the
+  editor gets its length from the supplied elements. `Length` is read-only
+  and yields zero for a null array reference. Verify numeric bounds independently.
+  [Array reference](https://starfield.creationkit.bethesda.net/Array_Reference)
+* Array assignment shares the array. Explicit conversion between different
+  array types requires castable element types and creates a separate array.
+  Each failed element conversion supplies the destination type's default
+  value. `Is` uses exact primitive types and admits compatible object types.
+  [Variables](https://starfield.creationkit.bethesda.net/Variable_Reference),
+  [casts](https://starfield.creationkit.bethesda.net/Cast_Reference)
+* Parameter defaults are constants. After the first optional parameter all
+  remaining parameters need defaults. A named argument selects its parameter
+  by name. The compiler supplies omitted defaults at the call site.
+  `ScriptEventName`, `CustomEventName` and `StructVarName` accept string literals
+  only. Validate the literal as an ordinary event, custom event or struct
+  field respectively, using the preceding parameter's type or, for the first
+  parameter, the receiver. A variable with a known string value still fails
+  the literal requirement.
+  [Functions](https://starfield.creationkit.bethesda.net/Function_Reference)
 
-### Try-lock syntax is unresolved
+For a receiver `T[]`, `T` denotes the element type. For struct searches,
+`F` denotes the type of the field named by the first argument. These letters
+are notation for the table. The mutating operations return no value. The
+four index searches return an `Int` and use a negative result for a miss.
 
-The `4.7.0.5` inventory recognizes `TryLockGuard`, `ElseTryLockGuard`, and
-`EndTryLockGuard`. It does not provide a complete production. The pinned
-OpenPapyrus files disagree:
-
-| Evidence | Candidate shape |
-| --- | --- |
-| `PapyrusParserSF1.g4` | `TryLockGuard ID`, optional `Else`, then `EndTryLockGuard` |
-| `PapyrusTypeWalkerSF1.g` | Try node has one or more IDs, zero or more `ElseTryLockGuard` branches, optional `Else` |
-| `PapyrusGenSF1.g` | Generator comment shows `TryLockGuard ResultVar Guard1`; branch comment has result variable and guard; tree rule has `ID ID+` |
-| `PapyrusLexerSF1.g4` | Recognizes `ElseTryLockGuard` although the reconstructed parser does not consume it |
-
-[Sources: inventory](https://starfieldwiki.net/wiki/Starfield_Mod:Papyrus_Syntax_Reference),
-[parser](https://github.com/fireundubh/OpenPapyrus/blob/39065b24e61a66c070f20d86c5f669490cfa6ef1/PapyrusParserSF1.g4),
-[walker](https://github.com/fireundubh/OpenPapyrus/blob/39065b24e61a66c070f20d86c5f669490cfa6ef1/PapyrusTypeWalkerSF1.g),
-[generator](https://github.com/fireundubh/OpenPapyrus/blob/39065b24e61a66c070f20d86c5f669490cfa6ef1/PapyrusGenSF1.g).
-
-In particular, the generator may expose temporary result identifiers used after
-lowering. Do not infer from that alone that source requires a user-declared
-Boolean result variable. No try-lock production in this guide is an accepted
-source contract until versioned Bethesda-compiler validation resolves the
-conflict. `TryGuard`/`EndGuard` are experimental Caprica spellings, not the
-Starfield inventory's keyword spellings.
-[Source: Caprica parser](https://github.com/Orvid/Caprica/blob/e4dee0860914d75e770d3f9ab374f7aba474b701/Caprica/papyrus/parser/PapyrusParser.cpp).
-
-### Guard and access modifiers
-
-Starfield's inventory adds `RequiresGuard`, `ProtectsFunctionLogic`, `SelfOnly`,
-`Private`, `Protected`, and `Internal`. Its descriptions alone do not establish
-legal sites or access checks. The reconstructed parser's broad user-flag rule
-permits the tokens wherever `userFlags` occurs; a permissive parser production
-is not proof that every placement passes semantic validation.
-[Sources: inventory](https://starfieldwiki.net/wiki/Starfield_Mod:Papyrus_Syntax_Reference),
-[parser](https://github.com/fireundubh/OpenPapyrus/blob/39065b24e61a66c070f20d86c5f669490cfa6ef1/PapyrusParserSF1.g4).
-
-| Addition | Located evidence | Still unresolved |
+| Operation | Parameters in order | Effect |
 | --- | --- | --- |
-| `RequiresGuard(g1, g2)` | Parser accepts parenthesized guard identifiers; walker mentions functions/property accessors | Complete legal sites, inherited contract, checks on fields/properties/calls, satisfaction by implicit guard |
-| `ProtectsFunctionLogic` | Parser comment associates it with guard definitions | Exact protected operations and legal declaration combinations |
-| `SelfOnly` | Lexer/parser and inventory recognize token | Difference from private visibility, applicability to variables/properties/functions, effect on parent access |
-| `Private` | Lexer/parser token | Defining-script access, inheritance/state/accessor restrictions |
-| `Protected` | Lexer/parser token | Derived-script access and instance restrictions |
-| `Internal` | Lexer/parser token | Definition of assembly/package/namespace boundary and legal positions |
+| [`Add`](https://starfield.creationkit.bethesda.net/Add_-_Array) | `T akElement`, `Int aiCount = 1` | Append the evaluated value repeatedly. A struct is shared across the new entries. |
+| [`Insert`](https://starfield.creationkit.bethesda.net/Insert_-_Array) | `T akElement`, `Int aiLocation` | Grow the array at the specified index. |
+| [`Remove`](https://starfield.creationkit.bethesda.net/Remove_-_Array) | `Int aiLocation`, `Int aiCount = 1` | Remove entries starting at the specified index. |
+| [`RemoveLast`](https://starfield.creationkit.bethesda.net/RemoveLast_-_Array) | None | Drop the last element. |
+| [`Clear`](https://starfield.creationkit.bethesda.net/Clear_-_Array) | None | Reduce the length to zero. |
+| [`Find`](https://starfield.creationkit.bethesda.net/Find_-_Array) | `T akElement`, `Int aiStartIndex = 0` | Search forward. |
+| [`RFind`](https://starfield.creationkit.bethesda.net/RFind_-_Array) | `T akElement`, `Int aiStartIndex = -1` | Search backward, by default from the last element. |
+| [`FindStruct`](https://starfield.creationkit.bethesda.net/FindStruct_-_Array) | `StructVarName asVarName`, `F akElement`, `Int aiStartIndex = 0` | Search a field forward. |
+| [`RFindStruct`](https://starfield.creationkit.bethesda.net/RFindStruct_-_Array) | `StructVarName asVarName`, `F akElement`, `Int aiStartIndex = -1` | Search a field backward. Some examples incorrectly spell this `RFind`. |
 
-The familiar meanings of these words in C# are not sufficient evidence for
-Papyrus. They must not be implemented as aliases for guessed access modes.
-The walker does mention access checks during function resolution, but does not
-provide a complete authoritative visibility table.
-[Source: reconstructed semantic walker](https://github.com/fireundubh/OpenPapyrus/blob/39065b24e61a66c070f20d86c5f669490cfa6ef1/PapyrusTypeWalkerSF1.g).
+The dedicated CK page adds
+[`GetAllMatchingStructs`](https://starfield.creationkit.bethesda.net/GetAllMatchingStructs_-_Array)
+to the array overview. For a receiver of type `T[]` with struct element `T`,
+bind the following arguments in declaration order.
 
-### Struct matching, special types, and grammar incompleteness
+| Parameter | Type and default | Constraint |
+| --- | --- | --- |
+| `asVarName` | `StructVarName`, required | Name a field of `T` |
+| `akElement` | Selected field's type, required | Compare the field with this value |
+| `aiStartIndex` | `Int`, default `0` | Include this index |
+| `aiEndIndex` | `Int`, default `-1` | Exclude this index, with `-1` meaning through the end |
 
-The reconstructed Starfield walker recognizes an `ARRAYGETALLMATCHINGSTRUCTS`
-node; Caprica resolves an array member named `GetMatchingStructs` and explicitly
-emits an experimental-syntax warning. This establishes a feature to investigate,
-not its exact source signature, optional arguments, result ownership, matching
-semantics, or failure behavior. Do not invent a default start/count value or
-infer a public name directly from the bytecode node name.
-[Sources: walker](https://github.com/fireundubh/OpenPapyrus/blob/39065b24e61a66c070f20d86c5f669490cfa6ef1/PapyrusTypeWalkerSF1.g),
-[Caprica resolver](https://github.com/Orvid/Caprica/blob/e4dee0860914d75e770d3f9ab374f7aba474b701/Caprica/papyrus/PapyrusResolutionContext.cpp).
+For example, if `entries` holds structs with an integer field `Rank`,
+`entries.GetAllMatchingStructs("Rank", 3, 2, 5)` considers indices 2, 3 and 4.
+The result is a new `T[]` referring to the matching instances. Changing a
+matched instance can affect both views. Invalid bounds and null entries
+need versioned evidence. The experimental spelling in
+[Caprica's resolver](https://github.com/Orvid/Caprica/blob/e4dee0860914d75e770d3f9ab374f7aba474b701/Caprica/papyrus/PapyrusResolutionContext.cpp)
+does not define a second CK spelling.
 
-The reconstructed Starfield lexer contains `DependentType` and `Void`, but its
-parser does not include them in the general type production. Its `Var` base-type
-alternative is commented out, despite `Var[]` in indexed game declarations.
-Those discrepancies prevent treating this grammar as a complete parseable
-specification. `DependentType` is not established here as a user-declarable type
-or literal; `Void` is not established as a required spelling of no-return
-functions. Keep all such candidates in target-specific investigation scope.
-[Sources: lexer](https://github.com/fireundubh/OpenPapyrus/blob/39065b24e61a66c070f20d86c5f669490cfa6ef1/PapyrusLexerSF1.g4),
-[parser](https://github.com/fireundubh/OpenPapyrus/blob/39065b24e61a66c070f20d86c5f669490cfa6ef1/PapyrusParserSF1.g4),
-[ScriptObject declaration index](https://papyrus.bellcube.dev/starfield/script/scriptobject/).
+### Events, registrations and states
 
-The parser also appears to allow properties/groups inside states and initialized
-const locals. These are source-position leads only, because this reconstruction
-contains the contradictions above. Do not silently generalize Fallout 4 legal
-positions or infer target support from a lexer/parser token inventory.
-[Source: reconstructed parser](https://github.com/fireundubh/OpenPapyrus/blob/39065b24e61a66c070f20d86c5f669490cfa6ef1/PapyrusParserSF1.g4).
+[`ScriptObject`](https://starfield.creationkit.bethesda.net/ScriptObject_Script)
+is the common native base of scripts. The
+[event reference](https://starfield.creationkit.bethesda.net/Events_Reference)
+distinguishes three cases.
 
-### Native APIs and callback differences
+| Source form | Binding |
+| --- | --- |
+| `Event E(...)` | Only a native script can introduce a new ordinary event. An event has no return value and cannot be global. |
+| `Event A.E(A sender, ...)` | For a remote event, `A` is the least derived type declaring `E`. The first parameter has type `A`. The rest match the event. |
+| `CustomEvent E` and `Event A.E(A sender, Var[] args)` | Declare the name on the sender. Reject collisions with functions or events in that script or its ancestors. A handler names the declaring type and accepts the sender and payload. |
 
-The Starfield declaration index still shows `ScriptObject`, `Var[]` payloads,
-per-script registrations, and string arguments to state callbacks. It renders
-`RegisterForRemoteEvent` with a Boolean return, whereas the archived Fallout 4
-page shows no return. Its event-name parameters render as `String`, whereas
-Fallout 4's CK signature uses special-name parameter categories. This is a
-declaration extraction/version issue to verify from the game's original `.psc`,
-not evidence that literal validation disappeared. Do not copy a Fallout 4 API
-signature unchanged into a Starfield declaration package.
-[Source: Starfield ScriptObject index](https://papyrus.bellcube.dev/starfield/script/scriptobject/).
+Remote and custom handlers cannot be called directly. A direct call to an
+ordinary event does not notify remote listeners. Registration applies to
+the registering script. Quest and alias registrations end when the quest
+stops, and an active effect's registrations end on removal.
+
+| Native `Protected SelfOnly` member | Parameters in order | Result |
+| --- | --- | --- |
+| [`RegisterForRemoteEvent`](https://starfield.creationkit.bethesda.net/RegisterForRemoteEvent_-_ScriptObject) | `ScriptObject akEventSource`, `ScriptEventName asEventName` | `Bool`, unlike the archived Fallout 4 declaration |
+| [`RegisterForCustomEvent`](https://starfield.creationkit.bethesda.net/RegisterForCustomEvent_-_ScriptObject) | `ScriptObject akEventSource`, `CustomEventName asEventName` | No return value |
+| [`SendCustomEvent`](https://starfield.creationkit.bethesda.net/SendCustomEvent_-_ScriptObject) | `CustomEventName asEventName`, `Var[] akArgs = None` | No return value |
+
+Both state methods are `Protected SelfOnly`.
+[`GetState()`](https://starfield.creationkit.bethesda.net/GetState_-_ScriptObject)
+returns a `String`. The dedicated
+[`GotoState(String asNewState)`](https://starfield.creationkit.bethesda.net/GotoState_-_ScriptObject)
+page specifies no return value despite the string result in the base script
+summary. Check the installed declaration before exporting it. The outgoing
+state receives `OnEndState(String asNewState)` and the incoming state receives
+`OnBeginState(String asOldState)`. These signatures differ from Skyrim's
+zero-argument events. See [runtime semantics](runtime.md#starfield-and-unresolved-verification)
+for sequencing.
+
+### Compiler inputs and build modes
+
+The [compiler reference](https://starfield.creationkit.bethesda.net/Papyrus_Compiler_Reference)
+gives earlier import folders priority over later ones. A project's imports
+replace command-line imports for script search. Folio's later-dependency
+priority is a separate [project policy](../architecture/project-model.md).
+The compiler reference uses `Institute_Papyrus_Flags.flg` in an example.
+The [VS Code guide](https://starfield.creationkit.bethesda.net/VSCode)
+uses `Starfield_Papyrus_Flags.flg`. Inspect the actual SDK file for valid
+flag names, bit positions and sites.
+
+[Project options](https://starfield.creationkit.bethesda.net/Papyrus_Projects)
+distinguish optimization, release and final mode. The CK release preset enables
+optimization and release, stripping calls to `DebugOnly` functions. Release
+final also enables final mode, stripping calls to `BetaOnly` functions.
+The effect on argument side effects and on uses of return values needs
+compiler evidence. A [Boolean debug-only function](https://starfield.creationkit.bethesda.net/IsAutomatedTestControllingPlayerInProgress_-_Game)
+illustrates why a rule limited to discarded calls is insufficient.
+
+### Remaining grammar questions
+
+The reconstructed [lexer](https://github.com/fireundubh/OpenPapyrus/blob/39065b24e61a66c070f20d86c5f669490cfa6ef1/PapyrusLexerSF1.g4)
+includes `DependentType` and `Void`. The CK keyword list and the reconstructed
+[parser](https://github.com/fireundubh/OpenPapyrus/blob/39065b24e61a66c070f20d86c5f669490cfa6ef1/PapyrusParserSF1.g4)
+do not establish either as a user-declarable type. The parser also suggests
+state-local properties and groups, and initialized const locals. The
+[type walker](https://github.com/fireundubh/OpenPapyrus/blob/39065b24e61a66c070f20d86c5f669490cfa6ef1/PapyrusTypeWalkerSF1.g)
+suggests restrictions on global functions locking guards. Confirm these cases
+with the intended compiler before accepting or rejecting them.
 
 ## Fallout 76 and other games
 
@@ -865,6 +1036,27 @@ it is not original source-language evidence.
 [Open Papyrus resources](https://open-papyrus.github.io/docs/Additional_Resources.html),
 [Champollion](https://github.com/Orvid/Champollion).
 
+## PEX layout evidence
+
+Bethesda documents a game ID mismatch across these games in the
+[Fallout 4](https://fallout.wiki/wiki/Resource:Creation_Kit/Differences_from_Skyrim_to_Fallout_4)
+and [Starfield](https://starfield.creationkit.bethesda.net/Differences_from_Fallout_4_to_Starfield)
+migration guides. The table records the pinned Caprica implementation as
+secondary evidence. Its chosen output versions do not establish the set of
+formats accepted by any game.
+
+| Game | Writer version and byte order | Object, debug and instruction differences |
+| --- | --- | --- |
+| Skyrim SE | 3.2, big-endian | No object const byte, struct table or guard table. Debug data ends after function information. |
+| Fallout 4 | 3.9, little-endian | Adds the object const byte and a struct table before variables. Debug data includes property groups and struct order. Instructions include type tests, struct access, struct search and array mutation. |
+| Starfield | 3.12, little-endian | Also stores guards between variables and properties. Its instruction set includes matching-struct collection, locking, unlocking and conditional lock acquisition. |
+
+Compare [version selection](https://github.com/Orvid/Caprica/blob/e4dee0860914d75e770d3f9ab374f7aba474b701/Caprica/pex/PexFile.h#L64-L82),
+[byte order](https://github.com/Orvid/Caprica/blob/e4dee0860914d75e770d3f9ab374f7aba474b701/Caprica/pex/PexFile.cpp#L118-L124),
+[object layout](https://github.com/Orvid/Caprica/blob/e4dee0860914d75e770d3f9ab374f7aba474b701/Caprica/pex/PexObject.cpp#L6-L31),
+[debug sections](https://github.com/Orvid/Caprica/blob/e4dee0860914d75e770d3f9ab374f7aba474b701/Caprica/pex/PexDebugInfo.cpp#L3-L17)
+and [opcode families](https://github.com/Orvid/Caprica/blob/e4dee0860914d75e770d3f9ab374f7aba474b701/Caprica/pex/PexInstruction.h#L51-L72).
+
 ## Versioned limits and implementation acceptance boundaries
 
 | Domain | Established here | What must be established before support |
@@ -872,9 +1064,9 @@ it is not original source-language evidence.
 | Fallout 4 compiler | CK identifies compiler banner as `2.X.X.X`; executable expressions allowed as array sizes; some size restriction retained | Exact build, numeric allocation bounds, constant/local const acceptance, release-call side effects |
 | Fallout 4 VM | Resizable reference arrays, reference structs, per-script registration, asynchronous custom delivery documented | Failure behavior for bounds/None/capacity, struct unboxing, lifecycle edge cases |
 | Fallout 4 PEX | CK explicitly rejects Skyrim/FO4 interchange by game ID | Exact supported header versions, layout/opcodes, counts and integer-width limits |
-| Starfield compiler | Token inventory attributed to `PCompiler.dll 4.7.0.5` | Complete productions/semantics, try-lock syntax, access/guard contracts, flags file |
-| Starfield VM | Public game declaration evidence plus reconstructed locking operations | Reentrancy, implicit locks, guard ownership/lifetime, latent calls, matching structs, limits |
-| Starfield PEX | Maintainer codec/decompiler/reconstruction evidence | Versioned official artifact samples and exact layout/lock opcode validation |
+| Starfield compiler | CK identifies the 4.x family and documents guard syntax, visibility and special parameters | Versioned flags and SDK declarations, storage conflicts, stripping effects and corner cases in access checks |
+| Starfield VM | CK documents event start order, state callbacks, recursive locks and all-or-nothing acquisition | Bounds, latent calls under guards, failure recovery, saved stacks and engine-specific limits |
+| Starfield PEX | CK identifies a distinct game ID. Third-party codecs describe the layout above. | Versioned official artifacts, guard table and exact operand and branch encoding |
 | Fallout 76 | Maintainer decompiler recognizes family | All language/compiler/VM/PEX target contracts |
 
 [Sources: Fallout 4 compiler](https://fallout.wiki/wiki/Resource:Creation_Kit/Papyrus_Compiler),
@@ -887,11 +1079,13 @@ QA or future-dialect implementation conformance is claimed.
 
 ## Source register
 
-Accessed **2026-10-01**. The following revisions identify the exact mirror
-material used; revision timestamps belong to the mirror and do not identify a
-Bethesda compiler build. Original CK links are preserved by the archive pages.
-The references and small signatures above are attributed; examples in this
-guide are newly written.
+Starfield rules cite Bethesda CK pages inline, consulted **2026-12-16**.
+The pages and their indexed text describe the language independently of the
+community inventory below. Their revision dates do not identify SDK builds.
+
+The following register records mirror revisions and community sources from
+**2026-10-01**. These timestamps belong to the mirrors. Original CK links are
+preserved by the archive pages. Examples in this guide are newly written.
 
 | Source | Revision/version | Notes |
 | --- | --- | --- |

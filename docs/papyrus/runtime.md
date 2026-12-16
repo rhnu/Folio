@@ -1,8 +1,8 @@
 # Papyrus engine semantics
 
 This guide records engine behavior needed to reason about Papyrus programs and compiler changes.
-It draws on the Skyrim Creation Kit Wiki, the archived Fallout 4 CK documentation,
-and the linked CommonLibSSE-NG sources for the Skyrim VM.
+It draws on the Skyrim Creation Kit Wiki, archived Fallout 4 CK documentation,
+Bethesda's Starfield CK pages and the linked CommonLibSSE-NG sources for the Skyrim VM.
 It does not claim that Folio has implemented or verified every rule recorded here.
 The [Papyrus guide](../papyrus.md) describes Folio's language boundary;
 [dialects and targets](dialects.md) separates the language and runtime profiles of different games.
@@ -571,10 +571,41 @@ Their omission does not prove a new maximum length; no Fallout 4 limit is inferr
 
 ## Starfield and unresolved verification
 
-The Skyrim and Fallout 4 references establish no Starfield runtime profile.
-Shared terminology, similar API signatures, or a known PEX format do not establish identical scheduling,
-state-transition callbacks, initialization, persistence, saved-code restoration, or error recovery.
-Modern syntax and target differences belong in [dialects and targets](dialects.md).
+The Starfield CK documents the following runtime rules. See the
+[dialect reference](dialects.md#starfield-additions-and-the-evidence-boundary)
+for the source grammar, visibility checks and declaration signatures.
+
+* **Event order.** Events sent to a busy object start in firing order.
+  An external or latent call can allow another event to run before the first
+  completes. Neither completion order nor an atomic event body follows from
+  the start guarantee.
+  [Migration guide](https://starfield.creationkit.bethesda.net/Differences_from_Fallout_4_to_Starfield),
+  [threading](https://starfield.creationkit.bethesda.net/Threading_Notes_%28Papyrus%29)
+* **State transitions.** `GotoState` waits for the outgoing state's
+  `OnEndState` and the incoming state's `OnBeginState`, in that order.
+  The two events do not overlap and both run even when re-entering the same
+  state. Selection ignores case. `GetState` returns the spelling supplied to
+  `GotoState`. The outgoing callback gets the new name and the incoming
+  callback gets the old name.
+  [GotoState](https://starfield.creationkit.bethesda.net/GotoState_-_ScriptObject),
+  [GetState](https://starfield.creationkit.bethesda.net/GetState_-_ScriptObject),
+  [ScriptObject](https://starfield.creationkit.bethesda.net/ScriptObject_Script)
+* **Guards.** A group is acquired as a unit. A failed blocking attempt
+  suspends the caller with none of that group's new locks and lets other
+  threads run on the object. A failed try proceeds immediately to the next
+  branch. A thread can reacquire a lock it owns, subject to the compiler's
+  restrictions on redundant nesting. Leaving the block normally or by
+  return releases its acquisition. Separately nested acquisitions can still
+  deadlock. A guard on one script's field does not restrict a second
+  script's access to the same referenced object through another field.
+  [Guards](https://starfield.creationkit.bethesda.net/Guards_%28Papyrus%29),
+  [statements](https://starfield.creationkit.bethesda.net/Statement_Reference)
+* **Persistence.** Const variables and properties do not persist their
+  values in the save. A const property takes the current plugin value on
+  load. A mutable variable that previously shared the property's array or
+  struct can still refer to the earlier instance. Treating const as deep
+  immutability would lose that distinction.
+  [Save file notes](https://starfield.creationkit.bethesda.net/Save_File_Notes_%28Papyrus%29)
 
 Before making a runtime compatibility claim for another game, identify its CK/SDK version,
 engine version, relevant primary reference pages, and observed results for the rule concerned.
