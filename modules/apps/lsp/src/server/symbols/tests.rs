@@ -35,3 +35,22 @@ fn editing_another_mod_keeps_document_queries_alive() {
     assert!(!second.load(Ordering::Relaxed));
     assert!(search.load(Ordering::Relaxed));
 }
+
+#[test]
+fn cold_search_includes_unsaved_roots_without_treating_them_as_disk_inputs() {
+    let root = RootSources {
+        package_name: "sample".into(),
+        dialect: PapyrusDialect::Skyrim,
+        inputs: Vec::new(),
+    };
+    let mut project = ProjectSources {
+        fallback: Some(Arc::new(Mutex::new(Some(Arc::new(root))))),
+        buffers: BTreeMap::from([(PathBuf::from("src/New.psc"), Arc::from("ScriptName New\n"))]),
+        ..Default::default()
+    };
+    let (name, sources) = project.sources().unwrap();
+    assert_eq!(name, "sample");
+    assert_eq!(sources.len(), 1);
+    assert_eq!(&*sources[0].text, "ScriptName New\n");
+    assert!(!sources[0].disk);
+}

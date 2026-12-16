@@ -10,7 +10,7 @@ use super::{
 };
 use crate::protocol::range_json;
 
-type Catalog = Arc<OnceLock<RootSources>>;
+type Catalog = Arc<Mutex<Option<Arc<RootSources>>>>;
 type Slot = Arc<Mutex<Option<Entry>>>;
 
 #[derive(Clone, Default)]
@@ -134,10 +134,10 @@ impl Source {
                 .or_default(),
         );
         let mut slot = slot.lock().expect("file outline");
-        if slot
-            .as_ref()
-            .is_none_or(|entry| entry.dialect != self.dialect || entry.text != self.text)
-        {
+        if slot.as_ref().is_none_or(|entry| {
+            entry.dialect != self.dialect
+                || (!Arc::ptr_eq(&entry.text, &self.text) && entry.text != self.text)
+        }) {
             // Probe disk on first access or for known disk text, never on every edit.
             *slot = Some(self.load(home, slot.is_none() || self.disk));
         }
@@ -351,6 +351,7 @@ impl Index {
         id: &Value,
         query: &str,
         servers: &BTreeMap<String, Server>,
+        is_source: impl Fn(&Path, &Path) -> bool,
         transport: Transport,
     ) {
         let mut catalogs = self.catalogs.clone();
@@ -370,6 +371,7 @@ impl Index {
                 .documents
                 .files
                 .overlays()
+                .filter(|(file, _)| is_source(path, file))
                 .map(|(path, text)| (path.clone(), Arc::clone(text)))
                 .collect();
             snapshots.push(ProjectSources {
@@ -394,7 +396,7 @@ impl Index {
             &transport.output,
             move |cancelled| {
                 let mut results = Vec::new();
-                for project in snapshots {
+                for mut project in snapshots {
                     if cancelled.load(Ordering::Acquire) {
                         return Value::Null;
                     }
@@ -405,11 +407,15 @@ impl Index {
                         if cancelled.load(Ordering::Acquire) {
                             return Value::Null;
                         }
-                        let Some(uri) = project.opened.uri(&source.path) else {
-                            continue;
-                        };
                         source.cached(&cache, &transport.home, |entry| {
-                            for item in entry.outline.search(&query) {
+                            let mut matches = entry.outline.search(&query).peekable();
+                            if matches.peek().is_none() {
+                                return;
+                            }
+                            let Some(uri) = project.opened.uri(&source.path) else {
+                                return;
+                            };
+                            for item in matches {
                                 if cancelled.load(Ordering::Acquire) {
                                     break;
                                 }
@@ -463,7 +469,7 @@ struct ProjectSources {
 }
 
 impl ProjectSources {
-    fn sources(&self) -> Option<(String, Vec<Source>)> {
+    fn sources(&mut self) -> Option<(String, Vec<Source>)> {
         if let Some(project) = &self.ready {
             let name = project.resolved.loaded().root.manifest.name.clone();
             let sources = project
@@ -480,35 +486,46 @@ impl ProjectSources {
                 .collect();
             return Some((name, sources));
         }
-        let catalog = self.fallback.as_ref()?;
-        if catalog.get().is_none() {
-            match load_root_sources(Path::new("."), Some(&self.manifest)) {
-                Ok(root) => {
-                    drop(catalog.set(root));
-                },
-                Err(error) => {
-                    tracing::warn!(?error,manifest=%self.manifest.display(),"could not index project sources");
-                    return None;
-                },
-            }
-        }
-        let root = catalog.get()?;
+        let root = self.catalog()?;
         let name = root.package_name.clone();
-        let sources = root
+        let mut buffers = std::mem::take(&mut self.buffers);
+        let mut sources = root
             .inputs
             .iter()
             .map(|src| {
-                let overlay = self.buffers.get(&src.canonical_path);
+                let text = buffers
+                    .remove(&src.canonical_path)
+                    .unwrap_or_else(|| Arc::clone(&src.text));
                 Source {
                     path: src.canonical_path.clone(),
-                    text: Arc::clone(overlay.unwrap_or(&src.text)),
+                    disk: Arc::ptr_eq(&text, &src.text) || text == src.text,
+                    text,
                     dialect: root.dialect,
-                    disk: overlay.is_none_or(|text| *text == src.text),
                     ready: None,
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
+        // Include new, unsaved root sources even while the project is still analyzing.
+        sources.extend(buffers.into_iter().map(|(path, text)| Source {
+            path,
+            text,
+            dialect: root.dialect,
+            disk: false,
+            ready: None,
+        }));
         Some((name, sources))
+    }
+
+    fn catalog(&self) -> Option<Arc<RootSources>> {
+        // Concurrent searches of one cold Mod share the scan. A failed load is retriable.
+        let mut slot = self.fallback.as_ref()?.lock().expect("root source catalog");
+        if let Some(root) = slot.as_ref() {
+            return Some(Arc::clone(root));
+        }
+        let root = load_root_sources(Path::new("."), Some(&self.manifest))
+            .map_err(|error| tracing::warn!(?error,manifest=%self.manifest.display(),"could not index project sources"))
+            .ok()?;
+        Some(Arc::clone(slot.insert(Arc::new(root))))
     }
 }
 

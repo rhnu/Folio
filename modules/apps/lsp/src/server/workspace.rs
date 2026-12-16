@@ -211,6 +211,7 @@ impl Workspace {
                         id,
                         params["query"].as_str().unwrap_or(""),
                         &self.projects,
+                        |manifest, path| self.discovery.source(manifest, path).is_some(),
                         self.transport(),
                     );
                 }
