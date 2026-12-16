@@ -46,7 +46,7 @@ fn prefix_selects_scripts_case_insensitively_without_losing_empty_prefix_results
     ]);
     let at = text.find("EndFunction").unwrap();
     let candidates = view
-        .completion_candidates(FileId(0), at, None, false, "aLP", &|| false)
+        .completion_candidates(FileId(0), at, None, "aLP", &|| false)
         .unwrap();
     assert_eq!(
         candidates
@@ -56,7 +56,7 @@ fn prefix_selects_scripts_case_insensitively_without_losing_empty_prefix_results
         ["Alpha", "Alpine"]
     );
     let all = view
-        .completion_candidates(FileId(0), at, None, false, "", &|| false)
+        .completion_candidates(FileId(0), at, None, "", &|| false)
         .unwrap();
     assert_eq!(
         all.iter()
@@ -78,7 +78,6 @@ fn prefixed_names_keep_local_and_state_precedence_over_inherited_members() {
             FileId(0),
             text.find("Int Compute =").unwrap(),
             None,
-            false,
             "cOM",
             &|| false,
         )
@@ -91,7 +90,6 @@ fn prefixed_names_keep_local_and_state_precedence_over_inherited_members() {
             FileId(0),
             text.find("Compute = 2").unwrap(),
             None,
-            false,
             "cOM",
             &|| false,
         )
@@ -114,7 +112,6 @@ fn prefixed_imports_preserve_ambiguity_and_inherited_global_resolution() {
             FileId(0),
             text.find("EndFunction").unwrap(),
             None,
-            false,
             "u",
             &|| false,
         )
@@ -142,7 +139,6 @@ fn candidate_enumeration_cancels_after_warmup_and_can_retry() {
             FileId(0),
             text.find("EndFunction").unwrap(),
             None,
-            false,
             "",
             &cancelled
         ),
@@ -153,7 +149,6 @@ fn candidate_enumeration_cancels_after_warmup_and_can_retry() {
             FileId(0),
             text.find("EndFunction").unwrap(),
             None,
-            false,
             "a",
             &|| false,
         )
@@ -192,11 +187,11 @@ fn filtered_unicode_member_still_shadows_an_ascii_script_name() {
     let view = external_view(text, declarations.as_bytes());
     let at = text.find("EndFunction").unwrap();
     let filtered = view
-        .completion_candidates(FileId(0), at, None, false, "k", &|| false)
+        .completion_candidates(FileId(0), at, None, "k", &|| false)
         .unwrap();
     assert_eq!(filtered, [] as [crate::CompletionCandidate; 0]);
     let all = view
-        .completion_candidates(FileId(0), at, None, false, "", &|| false)
+        .completion_candidates(FileId(0), at, None, "", &|| false)
         .unwrap();
     assert!(
         all.iter().any(
@@ -219,7 +214,6 @@ fn filtered_unicode_import_still_participates_in_ambiguity() {
             FileId(0),
             text.find("EndFunction").unwrap(),
             None,
-            false,
             "k",
             &|| false,
         )
@@ -233,7 +227,7 @@ fn out_of_range_cursor_keeps_nonlocal_candidates_without_panicking() {
     let view = view(&[text, "ScriptName Alpha\n"]);
     for at in [text.len() + 1, usize::MAX] {
         let items = view
-            .completion_candidates(FileId(0), at, None, false, "a", &|| false)
+            .completion_candidates(FileId(0), at, None, "a", &|| false)
             .unwrap();
         assert_eq!(items.len(), 1);
         assert!(matches!(&items[0].symbol, Symbol::Script(name) if name == "Alpha"));
@@ -249,11 +243,57 @@ fn callable_end_boundary_retains_parameter_visibility() {
             FileId(0),
             text.find("EndFunction").unwrap() + "EndFunction".len(),
             None,
-            false,
             "arg",
             &|| false,
         )
         .unwrap();
     assert_eq!(items.len(), 1);
     assert!(matches!(&items[0].symbol, Symbol::Parameter { name, .. } if name == "argument"));
+}
+
+#[test]
+fn external_private_field_cannot_mask_a_property_on_an_object_receiver() {
+    let text = "ScriptName User\nInt Function Read(Api other)\n Return other.Value\nEndFunction\n";
+    let api = br#"{
+        "format":"folio-declarations","schema":2,"profile":"papyrus-skyrim",
+        "origin":{"source":"fixture"},
+        "scripts":[{"name":"Api","members":[
+            {"name":"Value","kind":"variable","ty":"String"},
+            {"name":"Value","kind":"property","ty":"Int","access":{"kind":"auto"}},
+            {"name":"Value","kind":"function","return_type":"Bool"}
+        ]}]
+    }"#;
+    let view = external_view(text, api);
+    let file = FileId(0);
+    assert_eq!(view.diagnostics(file).unwrap(), []);
+    let start = text.find("other.Value").unwrap();
+    let hir = view.hir(file).unwrap();
+    let (_, receiver) = hir
+        .expressions()
+        .find(|(_, expr)| {
+            expr.span.range.start == start && expr.span.range.end == start + "other".len()
+        })
+        .unwrap();
+    let candidates = view
+        .completion_candidates(file, start + "other.".len(), Some(receiver), "Val", &|| {
+            false
+        })
+        .unwrap();
+    assert_eq!(candidates.len(), 2);
+    assert!(candidates.iter().any(|item| item.ty == Type::Int
+        && matches!(
+            item.symbol,
+            Symbol::Member {
+                namespace: folio_hir::MemberNamespace::Property,
+                ..
+            }
+        )));
+    assert!(candidates.iter().any(|item| item.ty == Type::Bool
+        && matches!(
+            item.symbol,
+            Symbol::Member {
+                namespace: folio_hir::MemberNamespace::Callable,
+                ..
+            }
+        )));
 }

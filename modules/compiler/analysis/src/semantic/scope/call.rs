@@ -1,5 +1,5 @@
 //! Callable argument binding, defaults, and intrinsic signatures.
-use folio_hir::{Argument, CallTarget, Dispatch};
+use folio_hir::{Argument, CallTarget, Dispatch, ReceiverKind};
 
 use super::{
     BTreeSet, Diagnostic, ExprId, ExpressionKind, MemberNamespace, ParameterDefault, Scope,
@@ -41,16 +41,12 @@ impl Scope<'_> {
             }
             return None;
         };
-        let mut dispatch = if receiver.is_some_and(|id| {
-            matches!(
-                self.nodes[id].binding.as_ref().map(|b| &b.symbol),
-                Some(Symbol::ParentReceiver { .. })
-            )
-        }) {
-            Dispatch::Parent
-        } else {
-            Dispatch::Method { receiver }
-        };
+        let mut dispatch =
+            if receiver.is_some_and(|id| self.nodes[id].receiver_kind() == ReceiverKind::Parent) {
+                Dispatch::Parent
+            } else {
+                Dispatch::Method { receiver }
+            };
         let member = match &binding.symbol {
             Symbol::Member {
                 script,

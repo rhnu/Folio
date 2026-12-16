@@ -1,5 +1,5 @@
 //! Expression lowering with source-order captures and conversions.
-use folio_hir::{MemberNamespace, UnaryOperator};
+use folio_hir::{MemberNamespace, ReceiverKind, UnaryOperator};
 use folio_mir::{SlotId, Terminator};
 
 use super::{
@@ -334,7 +334,7 @@ impl FunctionLowerer<'_> {
     /// Lower the reference expression while retaining its source mapping.
     fn reference_expression(&mut self, expr: &ExpressionFact) -> Option<Value> {
         let (code, message) = match expr.binding.as_ref().map(|binding| &binding.symbol) {
-            Some(Symbol::Script(_)) if !expr.is_script_qualifier() => {
+            Some(Symbol::Script(_)) if expr.receiver_kind() == ReceiverKind::SelfRef => {
                 return Some(Value::Slot(SlotId::SelfRef));
             },
             Some(Symbol::ParentReceiver { .. }) => (

@@ -1,4 +1,6 @@
 //! External and source script model, lookup, and type relations.
+use folio_hir::ReceiverKind;
+
 use super::{
     AnalysisCancelled, BTreeMap, BTreeSet, Declaration, Diagnostic, ExternalScript, FileAnalysis,
     FileId, HashSet, MemberInfo, MemberKind, PapyrusDialect, ParameterDefault, PropertyForm,
@@ -516,16 +518,31 @@ fn lineage<'a>(world: &'a World, script: &str) -> impl Iterator<Item = &'a Scrip
     })
 }
 
+/// Look for accessible values before diagnosing a hidden field or a bare callable.
+/// Fields accessed through another instance cannot shadow a public property.
 pub(super) fn lookup_member<'a>(
     world: &'a World,
     script: &str,
     name: &str,
+    receiver: Option<ReceiverKind>,
 ) -> Option<(&'a ScriptInfo, &'a MemberInfo)> {
     let name = key(name);
-    lineage(world, script).find_map(|owner| {
-        let member = owner.members.get(&name)?;
-        Some((owner, member))
-    })
+    let mut inaccessible = None;
+    for owner in lineage(world, script) {
+        let members = &owner.members;
+        if matches!(receiver, None | Some(ReceiverKind::SelfRef))
+            && let Some(field) = members.fields.get(&name)
+        {
+            return Some((owner, field));
+        }
+        if let Some(property) = members.properties.get(&name) {
+            return Some((owner, property));
+        }
+        if inaccessible.is_none() {
+            inaccessible = members.get(&name).map(|member| (owner, member));
+        }
+    }
+    inaccessible
 }
 
 /// Calls prefer a callable with the same name as a property in external declaration sources.

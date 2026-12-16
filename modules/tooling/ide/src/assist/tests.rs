@@ -338,3 +338,27 @@ fn nested_and_reordered_arguments_use_their_own_bound_slots() {
     assert_eq!(hints[0].label, "item:");
     assert_eq!(hints[0].byte, text.find("1)").unwrap());
 }
+
+#[test]
+fn member_visibility_depends_on_the_bound_receiver_even_for_the_same_type() {
+    let base = "ScriptName Base\nInt Property PublicValue Auto\nFunction Work() Native\n";
+    let text = "ScriptName User extends Base\nInt privateField\nFunction Run(User other)\n Self.privateField = 1\n other.PublicValue = 2\n Parent.Work()\nEndFunction\nFunction Util(User obj) Global\n obj.GetState()\nEndFunction\n";
+    let view = project(&[("User", text), ("Base", base)]);
+    let file = file(&view, "User");
+    let labels = |prefix: &str| {
+        let at = text.find(prefix).unwrap() + prefix.len();
+        completion(&view, file, at, &|| false)
+            .unwrap()
+            .into_iter()
+            .map(|item| item.label)
+            .collect::<Vec<_>>()
+    };
+    assert!(labels("Self.").iter().any(|name| name == "privateField"));
+    let other = labels("other.");
+    assert!(!other.iter().any(|name| name == "privateField"));
+    assert!(other.iter().any(|name| name == "PublicValue"));
+    let parent = labels("Parent.");
+    assert!(!parent.iter().any(|name| name == "PublicValue"));
+    assert!(parent.iter().any(|name| name == "Work"));
+    assert!(labels("obj.").iter().any(|name| name == "GetState"));
+}

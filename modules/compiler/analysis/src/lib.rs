@@ -367,12 +367,11 @@ impl AnalysisView {
         &self,
         file: FileId,
         byte: usize,
-        receiver: Option<&Type>,
-        global: bool,
+        receiver: Option<&folio_hir::ExpressionFact>,
         prefix: &str,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<CompletionCandidate>, AnalysisCancelled> {
-        semantic::completion_candidates(self, file, byte, receiver, global, prefix, cancelled)
+        semantic::completion_candidates(self, file, byte, receiver, prefix, cancelled)
     }
 
     fn semantic(&self) -> &semantic::Analysis {

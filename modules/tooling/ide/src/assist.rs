@@ -73,7 +73,6 @@ pub fn completion(
         return Ok(Vec::new());
     };
     let mut receiver = None;
-    let mut global = false;
     if let Some(before_dot) = before.strip_suffix('.') {
         let dot = before_dot.len();
         let mut selected = None;
@@ -91,8 +90,7 @@ pub fn completion(
         if let Some(fact) = selected
             && matches!(fact.ty, Type::Script(_) | Type::Array(_))
         {
-            receiver = Some(&fact.ty);
-            global = fact.is_script_qualifier();
+            receiver = Some(fact);
         }
         if receiver.is_none() {
             return Ok(Vec::new());
@@ -100,7 +98,8 @@ pub fn completion(
     }
     let candidates = view
         .analysis
-        .completion_candidates(file, byte, receiver, global, prefix, cancelled)?;
+        .completion_candidates(file, byte, receiver, prefix, cancelled)?;
+    let receiver = receiver.map(|fact| &fact.ty);
     let mut result = present_candidates(candidates, receiver, replacement, &mut cancellation)?;
     // Checker maps already order ASCII identifiers; preserve legacy ordering for
     // declaration carriers with Unicode names using an allocation-free comparator.

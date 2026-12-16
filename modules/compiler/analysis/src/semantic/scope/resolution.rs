@@ -1,4 +1,6 @@
 //! Name and member lookup with the existing binding precedence.
+use folio_hir::ReceiverKind;
+
 use super::{
     Access, Binding, MemberKind, NameRef, Scope, Symbol, Type, key, lookup_callable_member,
     lookup_member, lookup_state_member, state_runtime_intrinsic_type,
@@ -63,7 +65,7 @@ impl Scope<'_> {
             );
         }
         if let Some((owner, member)) =
-            self.resolve_script_member(&self.script.name, &name.text, access)
+            self.resolve_script_member(&self.script.name, &name.text, access, None)
         {
             if self.global && !member.global {
                 self.issue(
@@ -144,13 +146,14 @@ impl Scope<'_> {
         script: &str,
         name: &str,
         access: Access,
+        receiver: Option<ReceiverKind>,
     ) -> Option<(&'a super::super::ScriptInfo, &'a super::super::MemberInfo)> {
         if access == Access::Callee
             && let Some(callable) = lookup_callable_member(self.world, script, name)
         {
             return Some(callable);
         }
-        lookup_member(self.world, script, name)
+        lookup_member(self.world, script, name, receiver)
     }
 
     /// Imported globals participate only after local, instance, and script lookup.
@@ -198,8 +201,9 @@ impl Scope<'_> {
         access: Access,
     ) -> (Type, Option<Binding>) {
         let owner = &self.nodes[receiver];
+        let kind = owner.receiver_kind();
         if let Some(signature) = crate::intrinsic_signature(&name.text, Some(&owner.ty)) {
-            if owner.is_script_qualifier() {
+            if kind == ReceiverKind::Script {
                 self.issue(
                     "semantic.instance-member",
                     "state runtime methods require an instance",
@@ -228,7 +232,8 @@ impl Scope<'_> {
             }
             return (Type::Error, None);
         };
-        let Some((script, member)) = self.resolve_script_member(script_name, &name.text, access)
+        let Some((script, member)) =
+            self.resolve_script_member(script_name, &name.text, access, Some(kind))
         else {
             if self.world.scripts.contains_key(&key(script_name)) {
                 self.issue(
@@ -239,13 +244,12 @@ impl Scope<'_> {
             }
             return (Type::Error, None);
         };
-        if matches!(
-            owner.binding.as_ref().map(|binding| &binding.symbol),
-            Some(Symbol::ParentReceiver { .. })
-        ) && !matches!(
-            member.kind,
-            MemberKind::Function | MemberKind::Event | MemberKind::UnknownCallable
-        ) {
+        if kind == ReceiverKind::Parent
+            && !matches!(
+                member.kind,
+                MemberKind::Function | MemberKind::Event | MemberKind::UnknownCallable
+            )
+        {
             self.issue(
                 "semantic.parent-context",
                 "Parent is only a function call receiver",
@@ -253,7 +257,7 @@ impl Scope<'_> {
             );
             return (Type::Error, None);
         }
-        if owner.is_script_qualifier() && !member.global {
+        if kind == ReceiverKind::Script && !member.global {
             self.issue(
                 "semantic.instance-member",
                 format!("{} requires an instance", name.text),
@@ -261,7 +265,7 @@ impl Scope<'_> {
             );
             return (Type::Error, None);
         }
-        if !owner.is_script_qualifier() && member.global {
+        if kind != ReceiverKind::Script && member.global {
             self.issue(
                 "semantic.global-member",
                 "global function requires a script qualifier",
@@ -269,12 +273,7 @@ impl Scope<'_> {
             );
             return (Type::Error, None);
         }
-        if member.kind == MemberKind::Variable
-            && !owner.binding.as_ref().is_some_and(|binding| {
-                matches!(binding.symbol, Symbol::Script(_))
-                    && binding.name.text.eq_ignore_ascii_case("self")
-            })
-        {
+        if member.kind == MemberKind::Variable && kind != ReceiverKind::SelfRef {
             self.issue(
                 "semantic.foreign-variable",
                 "script variables can only be accessed through Self",

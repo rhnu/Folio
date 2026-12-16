@@ -1,4 +1,6 @@
 //! Prefix selection uses indexed checker names before candidate materialization.
+use folio_hir::{ExpressionFact, ReceiverKind};
+
 use super::{
     AnalysisCancelled, AnalysisView, AnalyzedFile, BTreeMap, BTreeSet, Declaration, FileId,
     HirMemberKind, MemberFact, MemberInfo, ScriptInfo, Symbol, SyntaxKind, SyntaxNode, Type, World,
@@ -9,8 +11,7 @@ pub(crate) fn completion_candidates(
     view: &AnalysisView,
     file: FileId,
     byte: usize,
-    receiver: Option<&Type>,
-    global: bool,
+    receiver: Option<&ExpressionFact>,
     prefix: &str,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<crate::CompletionCandidate>, AnalysisCancelled> {
@@ -59,6 +60,9 @@ pub(crate) fn completion_candidates(
     let context_global = owner
         .is_some_and(|member| matches!(member.kind, HirMemberKind::Function { global: true, .. }));
     let mut collector = CandidateCollector::new(world, prefix, cancelled);
+    let kind = receiver.map(ExpressionFact::receiver_kind);
+    let globals_only = kind == Some(ReceiverKind::Script) || (kind.is_none() && context_global);
+    let receiver = receiver.map(|fact| &fact.ty);
     if let Some(receiver @ Type::Array(_)) = receiver {
         for candidate in crate::intrinsics::intrinsic_candidates(receiver, prefix) {
             collector
@@ -79,20 +83,14 @@ pub(crate) fn completion_candidates(
     let state = callable
         .as_ref()
         .and_then(|node| enclosing_name(node, SyntaxKind::StateDecl, "state"));
-    collector.collect_members(
-        receiver_name,
-        state.as_deref(),
-        receiver,
-        global,
-        context_global,
-    )?;
+    collector.collect_members(receiver_name, state.as_deref(), kind, globals_only)?;
     if receiver.is_none() {
         let imports = view
             .declarations(file)
             .expect("semantic source files retain declaration inputs");
         collector.collect_globals(&imports)?;
     }
-    if !global && !context_global {
+    if !globals_only {
         for candidate in
             crate::intrinsics::intrinsic_candidates(&Type::Script(receiver_name.into()), prefix)
         {
@@ -201,9 +199,8 @@ impl<'a> CandidateCollector<'a> {
         &mut self,
         receiver_name: &str,
         state: Option<&str>,
-        receiver: Option<&Type>,
-        global: bool,
-        context_global: bool,
+        receiver: Option<ReceiverKind>,
+        globals_only: bool,
     ) -> Result<(), AnalysisCancelled> {
         let mut lineage = Some(key(receiver_name));
         let mut visited = BTreeSet::new();
@@ -245,15 +242,17 @@ impl<'a> CandidateCollector<'a> {
             let selected = state.filter(|_| receiver.is_none()).and_then(|state| {
                 lookup_state_member(self.world, receiver_name, state, member_name)
             });
-            let globals_only = global || (receiver.is_none() && context_global);
             let callable =
                 selected.or_else(|| lookup_callable_member(self.world, receiver_name, member_name));
-            let ordinary =
-                lookup_member(self.world, receiver_name, member_name).filter(|(_, m)| {
-                    !globals_only
-                        && (m.kind == super::MemberKind::Property
-                            || (m.kind == super::MemberKind::Variable && receiver.is_none()))
-                });
+            let ordinary = if globals_only || receiver == Some(ReceiverKind::Parent) {
+                None
+            } else {
+                lookup_member(self.world, receiver_name, member_name, receiver).filter(|(_, m)| {
+                    m.kind == super::MemberKind::Property
+                        || (m.kind == super::MemberKind::Variable
+                            && matches!(receiver, None | Some(ReceiverKind::SelfRef)))
+                })
+            };
             for (script, member) in ordinary.into_iter().chain(callable.filter(|(_, m)| {
                 if globals_only {
                     m.global
