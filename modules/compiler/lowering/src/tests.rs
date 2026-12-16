@@ -2,13 +2,18 @@ use folio_hir::{
     BinaryOperator, CallTarget, Dispatch, MemberNamespace, ParameterDefault, Place, StateFact,
     UnaryOperator,
 };
+use folio_mir::{SlotId, Terminator, Type as MirType};
 
 use super::*;
 #[path = "../tests/common/hir.rs"]
 mod hir;
+#[path = "../tests/common/mir.rs"]
+mod mir;
 use hir::{TestBody, argument, at as span, callable, name, script, symbol};
+use mir::{operations, source_function};
 
 mod capacity;
+mod control_flow;
 mod integers;
 mod member_expressions;
 
@@ -39,6 +44,14 @@ fn property(read_only: bool) -> MemberFact {
         initial_literal: Some("0x10".into()),
         span: span(),
     }
+}
+
+fn assert_literal_return(function: &folio_mir::Function, value: Value) {
+    let [block] = function.blocks.as_slice() else {
+        panic!("expected a direct return in {}", function.name);
+    };
+    assert_eq!(block.instructions, []);
+    assert_eq!(block.terminator, Terminator::Return(value));
 }
 
 #[test]
@@ -90,14 +103,11 @@ fn read_only_property_has_a_literal_getter_without_persistent_storage() {
     let output = lower_script(&source, TargetProfile::skyrim_se(), &[]).unwrap();
     assert_eq!(output.variables, [] as [folio_mir::Variable; 0]);
     assert!(output.properties[0].auto_var.is_none());
-    assert_eq!(
-        output.properties[0].getter.as_ref().unwrap().instructions[0].op,
-        Op::Return(Value::Int(16))
+    assert_literal_return(
+        output.properties[0].getter.as_ref().unwrap(),
+        Value::Int(16),
     );
-    assert_eq!(
-        output.functions[0].instructions[0].op,
-        Op::Return(Value::Int(16))
-    );
+    assert_literal_return(source_function(&output, "Read"), Value::Int(16));
 }
 
 #[test]
@@ -136,7 +146,8 @@ fn private_fields_preserve_owners_without_conflicting_with_child_storage() {
     own.kind = MemberKind::Variable;
     own.flags.clear();
     let mut source = script(vec![own.clone()]);
-    for owner in ["Parent", "Grandparent"] {
+    source.parent = Some(name("Base"));
+    for owner in ["Base", "Grandparent"] {
         let mut inherited = own.clone();
         inherited.symbol = Symbol::Member {
             namespace: MemberNamespace::Variable,
@@ -148,7 +159,7 @@ fn private_fields_preserve_owners_without_conflicting_with_child_storage() {
     let output = lower_script(&source, TargetProfile::skyrim_se(), &[]).unwrap();
     assert_eq!(output.variables.len(), 1);
     assert_eq!(output.external_slots.len(), 2);
-    assert_eq!(output.external_slots[0].owner, "Parent");
+    assert_eq!(output.external_slots[0].owner, "Base");
     assert_eq!(output.external_slots[1].owner, "Grandparent");
 }
 
@@ -233,25 +244,30 @@ fn sibling_local_identities_have_independent_slots_and_uninitialized_loop_locals
         Type::Void,
     );
     let output = lower_script(&input, TargetProfile::skyrim_se(), &[]).unwrap();
-    let function = &output.functions[0];
+    let function = source_function(&output, "Use");
     assert_eq!(function.locals.len(), 3);
-    let writes = function
-        .instructions
-        .iter()
-        .filter_map(|instruction| match &instruction.op {
-            Op::Assign(Value::Identifier(destination), value) => Some((destination, value)),
+    let writes = operations(function)
+        .filter_map(|op| match op {
+            Op::Assign(destination, _) => Some(*destination),
             _ => None,
         })
         .collect::<Vec<_>>();
     assert_eq!(writes.len(), 2);
-    assert_ne!(writes[0].0, writes[1].0);
-    assert_eq!(writes[0].1, &Value::Int(1));
-    assert_eq!(writes[1].1, &Value::Int(2));
-    assert!(
-        writes
-            .iter()
-            .all(|(destination, _)| **destination != function.locals[2].name)
-    );
+    assert_ne!(writes[0], writes[1]);
+    let Terminator::Branch {
+        when_true,
+        when_false,
+        ..
+    } = &function.blocks[0].terminator
+    else {
+        panic!("expected both sibling scopes to branch from the entry block");
+    };
+    for (branch, expected) in [(when_true, 1), (when_false, 2)] {
+        assert!(function.blocks[branch.0].instructions.iter().any(|item| {
+            matches!(&item.op, Op::Assign(SlotId::Local(_), Value::Int(value)) if *value == expected)
+        }));
+    }
+    assert!(!writes.contains(&SlotId::Local(2)));
 }
 
 #[test]
@@ -268,6 +284,12 @@ fn legal_parent_call_remains_callparent_and_parent_values_are_rejected() {
     };
     let mut body = TestBody::default();
     let owner = parent(&mut body);
+    let mut inherited = callable("F", Type::Void, true);
+    inherited.symbol = Symbol::Member {
+        namespace: MemberNamespace::Callable,
+        script: "Base".into(),
+        name: "F".into(),
+    };
     let callee = body.bound(
         "F",
         Type::Void,
@@ -275,11 +297,7 @@ fn legal_parent_call_remains_callparent_and_parent_values_are_rejected() {
             owner,
             name: name("F"),
         },
-        Symbol::Member {
-            namespace: MemberNamespace::Callable,
-            script: "Base".into(),
-            name: "F".into(),
-        },
+        inherited.symbol.clone(),
     );
     let call = body.expr(
         Type::Void,
@@ -294,14 +312,17 @@ fn legal_parent_call_remains_callparent_and_parent_values_are_rejected() {
             parameter_defaults: vec![],
         },
     );
-    let input = body.program(vec![Statement::Expression(call)], Type::Void);
+    let mut input = body.program(vec![Statement::Expression(call)], Type::Void);
+    input.parent = Some(name("Base"));
+    input.external_members.push(inherited);
     let output = lower_script(&input, TargetProfile::skyrim_se(), &[]).unwrap();
     assert!(
-        matches!(&output.functions[0].instructions[0].op, Op::CallParent { name, .. } if name == "F")
+        matches!(&source_function(&output, "Use").blocks[0].instructions[0].op, Op::CallParent { name, .. } if name == "F")
     );
     let mut body = TestBody::default();
     let owner = parent(&mut body);
-    let invalid = body.program(vec![Statement::Expression(owner)], Type::Void);
+    let mut invalid = body.program(vec![Statement::Expression(owner)], Type::Void);
+    invalid.parent = Some(name("Base"));
     assert!(
         lower_script(&invalid, TargetProfile::skyrim_se(), &[])
             .unwrap_err()
@@ -352,18 +373,21 @@ fn hexadecimal_defaults_arrays_and_signed_minimum_share_the_literal_decoder() {
     });
     input.members.push(member);
     let output = lower_script(&input, TargetProfile::skyrim_se(), &[]).unwrap();
-    let instructions = &output.functions[0].instructions;
-    assert!(instructions.iter().any(|instruction| matches!(
-        instruction.op,
+    let function = source_function(&output, "Use");
+    assert!(operations(function).any(|op| matches!(
+        op,
         Op::ArrayCreate {
             length: Value::Int(16),
             ..
         }
     )));
-    assert!(instructions.iter().any(|instruction| matches!(&instruction.op, Op::CallMethod { args, .. } if args == &[Value::Int(16)])));
+    assert!(
+        operations(function)
+            .any(|op| matches!(op, Op::CallMethod { args, .. } if args == &[Value::Int(16)]))
+    );
     // The signed minimum is a literal value, with no overflowing positive intermediate.
-    assert!(!instructions.iter().any(|instruction| matches!(
-        instruction.op,
+    assert!(!operations(function).any(|op| matches!(
+        op,
         Op::Unary {
             operator: UnaryOp::NegInt,
             ..
@@ -400,7 +424,7 @@ fn call_defaults_fill_earlier_slots_without_reordering_argument_evaluation() {
         Type::Void,
     );
     let output = lower_script(&input, TargetProfile::skyrim_se(), &[]).unwrap();
-    let calls: Vec<_> = output.functions[0]
+    let calls: Vec<_> = source_function(&output, "Use").blocks[0]
         .instructions
         .iter()
         .filter_map(|instruction| {
@@ -408,7 +432,7 @@ fn call_defaults_fill_earlier_slots_without_reordering_argument_evaluation() {
                 name, dest, args, ..
             } = &instruction.op
             {
-                Some((name.as_str(), dest, args))
+                Some((name.as_str(), *dest, args))
             } else {
                 None
             }
@@ -418,8 +442,11 @@ fn call_defaults_fill_earlier_slots_without_reordering_argument_evaluation() {
         calls.iter().map(|call| call.0).collect::<Vec<_>>(),
         ["Driver", "Travel", "Driver", "Destination", "Travel"]
     );
-    assert_eq!(calls[1].2, &[Value::Int(-1), calls[0].1.clone()]);
-    assert_eq!(calls[4].2, &[calls[3].1.clone(), calls[2].1.clone()]);
+    assert_eq!(calls[1].2, &[Value::Int(-1), Value::Slot(calls[0].1)]);
+    assert_eq!(
+        calls[4].2,
+        &[Value::Slot(calls[3].1), Value::Slot(calls[2].1)]
+    );
 }
 
 #[test]
@@ -458,6 +485,7 @@ fn override_signatures_compare_script_and_array_types_case_insensitively() {
         name: "Work".into(),
     };
     let mut source = script(vec![ordinary, state]);
+    source.parent = Some(name("Base"));
     source.external_members.push(inherited);
     let mut diagnostics = Vec::new();
     validate_function_shapes(&source, &mut diagnostics);
@@ -518,6 +546,7 @@ fn named_state_signature_ignores_ancestor_global_functions() {
         ..state.clone()
     };
     let mut source = script(vec![state]);
+    source.parent = Some(name("Middle"));
     source.external_members.extend([global, instance]);
     let mut diagnostics = Vec::new();
     validate_function_shapes(&source, &mut diagnostics);

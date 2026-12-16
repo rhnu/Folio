@@ -1,8 +1,7 @@
-use std::collections::BTreeMap;
-
+use folio_mir::BlockId;
 use folio_source::{FileId, SourceSpan, TextRange};
 
-use super::Emitter;
+use super::branch_offset;
 
 fn source() -> SourceSpan {
     SourceSpan {
@@ -14,15 +13,15 @@ fn source() -> SourceSpan {
 #[test]
 fn relative_branches_preserve_direction_and_signed_boundaries() {
     let maximum = usize::try_from(i32::MAX).expect("i32 maximum fits usize");
-    let labels = BTreeMap::from([(1, 7), (2, maximum), (3, 0)]);
+    let starts = [7, maximum, 0];
     for (current, target, expected) in [
-        (2, 1, 5),
-        (10, 1, -3),
-        (0, 2, i32::MAX),
-        (maximum + 1, 3, i32::MIN),
+        (2, 0, 5),
+        (10, 0, -3),
+        (0, 1, i32::MAX),
+        (maximum + 1, 2, i32::MIN),
     ] {
         assert_eq!(
-            Emitter::branch_offset(&labels, current, target, source()),
+            branch_offset(&starts, current, BlockId(target), source()),
             Ok(expected)
         );
     }
@@ -31,9 +30,9 @@ fn relative_branches_preserve_direction_and_signed_boundaries() {
 #[test]
 fn invalid_branches_retain_the_responsible_source_location() {
     let maximum = usize::try_from(i32::MAX).expect("i32 maximum fits usize");
-    let labels = BTreeMap::from([(1, maximum + 1), (2, 0)]);
-    for (current, target) in [(0, 1), (maximum + 2, 2), (0, 9)] {
-        let diagnostic = Emitter::branch_offset(&labels, current, target, source())
+    let starts = [maximum + 1, 0];
+    for (current, target) in [(0, 0), (maximum + 2, 1), (0, 9)] {
+        let diagnostic = branch_offset(&starts, current, BlockId(target), source())
             .expect_err("invalid branch must fail");
         assert_eq!(diagnostic.code, "pex.branch");
         assert_eq!(diagnostic.primary, Some(source()));

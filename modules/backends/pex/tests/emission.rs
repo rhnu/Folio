@@ -1,7 +1,10 @@
 //! Public crate behavior over in-memory inputs.
 use folio_backend_pex::{EmissionOptions, emit};
 use folio_format_pex::{PexFile, PexOpcode, PexStringId, PexValue};
-use folio_mir::{Function, Instruction, Local, Op, Script, Value, Variable};
+use folio_mir::{
+    BasicBlock, BlockId, Function, FunctionOrigin, Instruction, Local, Op, Script, SlotId,
+    Terminator, Type, Value, Variable,
+};
 use folio_source::{FileId, SourceSpan, TextRange};
 
 fn source(start: usize) -> SourceSpan {
@@ -21,29 +24,38 @@ fn script(ops: Vec<Op>) -> Script {
         auto_state: String::new(),
         variables: vec![],
         properties: vec![],
-        functions: vec![Function {
-            name: "Run".into(),
-            state: String::new(),
-            return_type: "None".into(),
-            parameters: vec![],
-            locals: vec![Local {
-                name: "tmp".into(),
-                ty: "Int".into(),
-            }],
-            instructions: ops
-                .into_iter()
-                .enumerate()
-                .map(|(i, op)| Instruction {
-                    op,
-                    source: source(i),
-                })
-                .collect(),
-            is_global: false,
-            is_native: false,
-            is_event: false,
-            flags: 0,
-            source: source(0),
-        }],
+        functions: {
+            let mut functions = Vec::from(folio_mir::skyrim::state_methods(source(0)));
+            functions.push(Function {
+                name: "Run".into(),
+                state: String::new(),
+                return_type: Type::None,
+                parameters: vec![],
+                locals: vec![Local {
+                    name: "tmp".into(),
+                    ty: Type::Int,
+                }],
+                origin: FunctionOrigin::Source,
+                blocks: vec![BasicBlock {
+                    instructions: ops
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, op)| Instruction {
+                            op,
+                            source: source(i),
+                        })
+                        .collect(),
+                    source: source(0),
+                    terminator: Terminator::Return(Value::None),
+                }],
+                is_global: false,
+                is_native: false,
+                is_event: false,
+                flags: 0,
+                source: source(0),
+            });
+            functions
+        },
         state_names: vec![],
         source: source(0),
         decisions: vec![],
@@ -53,12 +65,22 @@ fn script(ops: Vec<Op>) -> Script {
 
 #[test]
 fn emits_branch_relative_to_instruction_and_state_runtime() {
-    let script = script(vec![
-        Op::Jump(9),
-        Op::Assign(Value::Identifier("tmp".into()), Value::Int(5)),
-        Op::Label(9),
-        Op::Return(Value::None),
-    ]);
+    let mut script = script(vec![Op::Assign(SlotId::Local(0), Value::Int(5))]);
+    let run = script.functions.last_mut().unwrap();
+    run.blocks[0].terminator = Terminator::Goto(BlockId(2));
+    run.blocks.insert(
+        0,
+        BasicBlock {
+            instructions: vec![],
+            source: source(0),
+            terminator: Terminator::Goto(BlockId(2)),
+        },
+    );
+    run.blocks.push(BasicBlock {
+        instructions: vec![],
+        source: source(0),
+        terminator: Terminator::Return(Value::None),
+    });
     let bytes = emit(&script, &EmissionOptions::default()).unwrap();
     let pex = PexFile::read_from_slice(&bytes).unwrap();
     let object = &pex.objects[0];
@@ -98,8 +120,8 @@ fn emits_debug_lines_for_source_instructions() {
         ..EmissionOptions::default()
     };
     options.source_text.insert(FileId(1), "a\nb\n".into());
-    let mut script = script(vec![Op::Return(Value::None)]);
-    script.functions[0].instructions[0].source = source(2);
+    let mut script = script(vec![]);
+    script.functions.last_mut().unwrap().blocks[0].source = source(2);
     let bytes = emit(&script, &options).unwrap();
     let pex = PexFile::read_from_slice(&bytes).unwrap();
     let debug = pex.debug_info.as_ref().unwrap();
@@ -117,18 +139,18 @@ fn emits_debug_lines_for_source_instructions() {
 
 #[test]
 fn preserves_auto_property_and_declared_flag_table() {
-    let mut script = script(vec![Op::Return(Value::None)]);
+    let mut script = script(vec![]);
     script.variables.push(Variable {
         name: "::Count_var".into(),
-        ty: "Int".into(),
+        ty: Type::Int,
         initial: Value::Int(4),
         flags: 0,
         source: source(0),
     });
     script.properties.push(folio_mir::Property {
         name: "Count".into(),
-        ty: "Int".into(),
-        auto_var: Some("::Count_var".into()),
+        ty: Type::Int,
+        auto_var: Some(SlotId::Field(0)),
         getter: None,
         setter: None,
         read_only: false,
@@ -149,19 +171,16 @@ fn preserves_auto_property_and_declared_flag_table() {
 
 #[test]
 fn array_find_uses_array_before_destination() {
-    let mut script = script(vec![
-        Op::ArrayFind {
-            reverse: false,
-            dest: Value::Identifier("tmp".into()),
-            array: Value::Identifier("items".into()),
-            value: Value::Int(7),
-            start: Value::Int(0),
-        },
-        Op::Return(Value::None),
-    ]);
+    let mut script = script(vec![Op::ArrayFind {
+        reverse: false,
+        dest: SlotId::Local(0),
+        array: Value::Slot(SlotId::Field(0)),
+        value: Value::Int(7),
+        start: Value::Int(0),
+    }]);
     script.variables.push(Variable {
         name: "items".into(),
-        ty: "Int[]".into(),
+        ty: Type::Array(Box::new(Type::Int)),
         initial: Value::None,
         flags: 0,
         source: source(0),
@@ -189,21 +208,23 @@ fn array_find_uses_array_before_destination() {
 
 #[test]
 fn readonly_constant_property_uses_literal_getter_without_auto_write_flag() {
-    let mut script = script(vec![Op::Return(Value::None)]);
+    let mut script = script(vec![]);
     script.properties.push(folio_mir::Property {
         name: "Answer".into(),
-        ty: "Int".into(),
+        ty: Type::Int,
         auto_var: None,
         getter: Some(Function {
             name: "Get".into(),
             state: String::new(),
-            return_type: "Int".into(),
+            return_type: Type::Int,
             parameters: vec![],
             locals: vec![],
-            instructions: vec![Instruction {
-                op: Op::Return(Value::Int(42)),
+            blocks: vec![BasicBlock {
+                instructions: vec![],
+                terminator: Terminator::Return(Value::Int(42)),
                 source: source(0),
             }],
+            origin: FunctionOrigin::Source,
             flags: 0,
             is_global: false,
             is_native: false,
@@ -229,7 +250,7 @@ fn readonly_constant_property_uses_literal_getter_without_auto_write_flag() {
 
 #[test]
 fn rejects_custom_flag_that_reuses_builtin_name() {
-    let mut script = script(vec![Op::Return(Value::None)]);
+    let mut script = script(vec![]);
     script.flag_table.push(("hidden".into(), 2));
     let errors = emit(&script, &EmissionOptions::default()).unwrap_err();
     assert_eq!(errors[0].code, "pex.mir");

@@ -76,9 +76,13 @@ pub(crate) fn analyze(
             .analysis
             .hir(file)
             .ok_or_else(|| BuildError::MissingSemantic(script.script.clone()))?;
-        match folio_lowering::lower_script(&hir, context.target, &context.user_flags) {
+        match folio_lowering::try_lower_script(&hir, context.target, &context.user_flags, cancelled)
+        {
             Ok(mir) => lowered(&script.script, file, mir),
-            Err(mut issues) => diagnostics.append(&mut issues),
+            Err(folio_lowering::LoweringError::Rejected(mut issues)) => {
+                diagnostics.append(&mut issues);
+            },
+            Err(folio_lowering::LoweringError::Cancelled) => return Err(BuildError::Cancelled),
         }
     }
     if cancelled() {

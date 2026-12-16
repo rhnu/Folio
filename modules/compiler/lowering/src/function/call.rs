@@ -1,5 +1,6 @@
 //! Lower checked dispatch and preserve source evaluation order before binding slots.
 use folio_hir::{Argument, CallTarget, Dispatch, Place};
+use folio_mir::SlotId;
 
 use super::{ExprId, ExpressionFact, ExpressionKind, FunctionLowerer, Op, Type, Value, literal};
 
@@ -129,7 +130,7 @@ impl FunctionLowerer<'_> {
             Dispatch::Method { receiver: Some(id) } | Dispatch::ArrayFind { array: id, .. } => {
                 Some(self.call_operand(*id, last_effect.is_some())?)
             },
-            Dispatch::Method { receiver: None } => Some(Value::Identifier("self".into())),
+            Dispatch::Method { receiver: None } => Some(Value::Slot(SlotId::SelfRef)),
             Dispatch::Global { .. } | Dispatch::Parent => None,
         };
         let args = self.call_arguments(expr, target, arguments, defaults, last_effect)?;
@@ -147,7 +148,7 @@ impl FunctionLowerer<'_> {
                 };
                 Op::ArrayFind {
                     reverse: *reverse,
-                    dest: dest.clone(),
+                    dest,
                     array: receiver?,
                     value: value.clone(),
                     start: start.clone(),
@@ -156,22 +157,18 @@ impl FunctionLowerer<'_> {
             Dispatch::Global { script } => Op::CallStatic {
                 script: script.clone(),
                 name,
-                dest: dest.clone(),
+                dest,
                 args,
             },
-            Dispatch::Parent => Op::CallParent {
-                name,
-                dest: dest.clone(),
-                args,
-            },
+            Dispatch::Parent => Op::CallParent { name, dest, args },
             Dispatch::Method { .. } => Op::CallMethod {
                 name,
                 receiver: receiver?,
-                dest: dest.clone(),
+                dest,
                 args,
             },
         };
         self.emit(op, expr.span);
-        Some(dest)
+        Some(Value::Slot(dest))
     }
 }

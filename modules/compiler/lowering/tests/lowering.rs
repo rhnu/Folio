@@ -3,15 +3,18 @@
 mod common;
 #[path = "common/hir.rs"]
 mod hir;
+#[path = "common/mir.rs"]
+mod mir;
 use common::*;
 use folio_hir::{
     BinaryOperator, ExpressionKind, MemberFact, MemberKind, MemberNamespace, ParameterDefault,
     ParameterFact, Place, Statement, Symbol, Type,
 };
 use folio_lowering::lower_script;
-use folio_mir::{BinaryOp, Local, Op, Value};
+use folio_mir::{BinaryOp, Local, Op, Script, SlotId, Terminator, Type as MirType, Value};
 use folio_profiles::TargetProfile;
 use hir::*;
+use mir::{operations, source_function};
 
 #[test]
 fn evaluates_named_arguments_in_source_order_then_places_them_in_parameter_order() {
@@ -50,13 +53,7 @@ fn passes_stable_call_values_without_copy_instructions() {
     let mut source = body.returns(result);
     source.members.push(combine());
     let lowered = lower(&source);
-    let function = &lowered.functions[0];
-    assert!(
-        !function
-            .instructions
-            .iter()
-            .any(|item| matches!(item.op, Op::Assign(_, _)))
-    );
+    assert!(!operations(source_function(&lowered, "Use")).any(|op| matches!(op, Op::Assign(_, _))));
     assert_eq!(Machine::run(&lowered).0, Value::Int(32));
 }
 
@@ -77,12 +74,7 @@ fn consumes_generated_binary_operands_without_extra_copies() {
     source.members.push(callable("Tick", Type::Int, true));
     let lowered = lower(&source);
     assert_eq!(Machine::run(&lowered).0, Value::Int(3));
-    assert!(
-        !lowered.functions[0]
-            .instructions
-            .iter()
-            .any(|item| matches!(item.op, Op::Assign(_, _)))
-    );
+    assert!(!operations(source_function(&lowered, "Use")).any(|op| matches!(op, Op::Assign(_, _))));
 }
 
 #[test]
@@ -101,12 +93,10 @@ fn captures_a_field_before_a_later_argument_mutates_it() {
     source.members.push(combine());
     let lowered = lower(&source);
     assert_eq!(Machine::run(&lowered).0, Value::Int(35));
-    assert!(
-        lowered.functions[0]
-            .instructions
-            .iter()
-            .any(|item| matches!(&item.op, Op::Assign(_, Value::Identifier(name)) if name == "x"))
-    );
+    let x = field(&lowered, "x");
+    assert!(operations(source_function(&lowered, "Use")).any(|op| {
+        matches!(op, Op::Assign(SlotId::Local(_), Value::Slot(source)) if *source == x)
+    }));
 }
 
 #[test]
@@ -135,10 +125,10 @@ fn omits_unreachable_return_after_both_branches_return() {
     );
     let lowered = lower(&source);
     assert_eq!(
-        lowered.functions[0]
-            .instructions
+        source_function(&lowered, "Use")
+            .blocks
             .iter()
-            .filter(|item| matches!(item.op, Op::Return(_)))
+            .filter(|block| matches!(block.terminator, Terminator::Return(_)))
             .count(),
         2
     );
@@ -203,29 +193,7 @@ fn string_addition_casts_numeric_operand_before_concat() {
         );
         let source = body.returns(concat);
         let lowered = lower(&source);
-        let instructions = &lowered
-            .functions
-            .iter()
-            .find(|item| item.name == "Use")
-            .unwrap()
-            .instructions;
-        let cast = instructions
-            .iter()
-            .position(|item| matches!(item.op, Op::Cast(_, _)))
-            .unwrap();
-        let concat = instructions
-            .iter()
-            .position(|item| {
-                matches!(
-                    item.op,
-                    Op::Binary {
-                        operator: BinaryOp::AddString,
-                        ..
-                    }
-                )
-            })
-            .unwrap();
-        assert!(cast < concat);
+        assert_cast_before_concat(&lowered);
     }
 }
 
@@ -283,18 +251,14 @@ fn truthy_condition_casts_before_branching() {
         Type::Bool,
     );
     let lowered = lower(&source);
-    let instructions = &lowered
-        .functions
-        .iter()
-        .find(|item| item.name == "Use")
-        .unwrap()
-        .instructions;
-    assert!(
-        instructions
-            .windows(2)
-            .any(|pair| matches!(pair[0].op, Op::Cast(_, Value::Int(1)))
-                && matches!(pair[1].op, Op::JumpIf { .. }))
-    );
+    let entry = &source_function(&lowered, "Use").blocks[0];
+    let Op::Cast(converted, Value::Int(1)) = &entry.instructions.last().unwrap().op else {
+        panic!("expected a cast before branching: {entry:?}");
+    };
+    let Terminator::Branch { condition, .. } = &entry.terminator else {
+        panic!("expected a conditional branch: {entry:?}");
+    };
+    assert_eq!(*condition, Value::Slot(*converted));
 }
 
 #[test]
@@ -312,9 +276,10 @@ fn preserves_left_value_before_a_rhs_call_changes_its_storage() {
     );
     let mut source = body.returns(sum);
     with_field(&mut source);
-    let (value, machine) = Machine::run(&lower(&source));
+    let lowered = lower(&source);
+    let (value, machine) = Machine::run(&lowered);
     assert_eq!(value, Value::Int(8));
-    assert_eq!(machine.slots["x"], Value::Int(9));
+    assert_eq!(machine.slots[&field(&lowered, "x")], Value::Int(9));
 }
 
 #[test]
@@ -375,16 +340,15 @@ fn string_compound_assignment_casts_numeric_rhs() {
         span: at(),
     });
     let lowered = lower(&source);
-    let instructions = &lowered
-        .functions
-        .iter()
-        .find(|item| item.name == "Use")
-        .unwrap()
-        .instructions;
+    assert_cast_before_concat(&lowered);
+}
+
+fn assert_cast_before_concat(script: &Script) {
+    let instructions = &source_function(script, "Use").blocks[0].instructions;
     let cast = instructions
         .iter()
         .position(|item| matches!(item.op, Op::Cast(_, _)))
-        .unwrap();
+        .expect("convert the operand to String");
     let concat = instructions
         .iter()
         .position(|item| {
@@ -396,7 +360,7 @@ fn string_compound_assignment_casts_numeric_rhs() {
                 }
             )
         })
-        .unwrap();
+        .expect("concatenate both operands");
     assert!(cast < concat);
 }
 
@@ -610,14 +574,14 @@ fn accessor_parameters_belong_to_their_property_only() {
         first.parameters,
         vec![Local {
             name: "firstValue".into(),
-            ty: "Int".into()
+            ty: MirType::Int
         }]
     );
     assert_eq!(
         second.parameters,
         vec![Local {
             name: "secondValue".into(),
-            ty: "String".into()
+            ty: MirType::String
         }]
     );
 }

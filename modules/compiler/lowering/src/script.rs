@@ -1,8 +1,10 @@
 //! Script declaration, storage, and body assembly for target legalization.
+use folio_mir::{BasicBlock, FunctionOrigin, Terminator};
+
 use super::{
-    Decision, Diagnostic, FlagScope, Function, FunctionLowerer, Instruction, MemberKind, Op,
-    Outcome, Property, Script, Symbol, TargetProfile, UserFlag, Variable, default_value, flag_bits,
-    literal, member_name, reject, type_name,
+    Decision, Diagnostic, FlagScope, Function, FunctionLowerer, LoweringError, MemberKind, MirType,
+    Outcome, Property, Script, SlotId, Symbol, TargetProfile, UserFlag, Variable, default_value,
+    flag_bits, literal, member_name, reject, target_type,
 };
 
 /// Lower variable and property declarations before attaching executable bodies.
@@ -11,9 +13,13 @@ pub(super) fn lower_members(
     user_flags: &[UserFlag],
     script: &mut Script,
     errors: &mut Vec<Diagnostic>,
-) {
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), LoweringError> {
     for member in &source.members {
-        let Some(ty) = type_name(&member.ty) else {
+        if cancelled() {
+            return Err(LoweringError::Cancelled);
+        }
+        let Some(ty) = target_type(&member.ty) else {
             errors.push(reject(
                 "target.invalid-type",
                 "type cannot be represented in Skyrim PEX",
@@ -25,7 +31,7 @@ pub(super) fn lower_members(
             continue;
         };
         if matches!(member.kind, MemberKind::Function { .. })
-            && folio_mir::STATE_METHODS
+            && folio_mir::skyrim::STATE_METHODS
                 .iter()
                 .any(|name| member_name.eq_ignore_ascii_case(name))
         {
@@ -83,6 +89,7 @@ pub(super) fn lower_members(
             )),
         }
     }
+    Ok(())
 }
 
 /// Attach analyzed bodies to their already-created MIR declarations.
@@ -92,7 +99,8 @@ pub(super) fn lower_bodies(
     user_flags: &[UserFlag],
     script: &mut Script,
     errors: &mut Vec<Diagnostic>,
-) {
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), LoweringError> {
     let mut bodies = vec![None; source.members.len()];
     for body in &source.bodies {
         let index = body.member.0;
@@ -109,8 +117,16 @@ pub(super) fn lower_bodies(
             ));
         }
     }
-    let layout = super::function::Layout::new(source);
+    let layout = super::function::Layout::new(source, script, cancelled);
+    let mut properties = script
+        .properties
+        .iter_mut()
+        .map(|item| (item.name.to_lowercase(), item))
+        .collect::<std::collections::HashMap<_, _>>();
     for (index, member) in source.members.iter().enumerate() {
+        if cancelled() {
+            return Err(LoweringError::Cancelled);
+        }
         let MemberKind::Function { native, .. } = member.kind else {
             continue;
         };
@@ -141,35 +157,45 @@ pub(super) fn lower_bodies(
                 continue;
             },
         };
-        function.lower();
+        function.lower()?;
         let (function, mut function_errors, decisions) = function.finish();
         errors.append(&mut function_errors);
         script.decisions.extend(decisions);
         if let Some(function) = function {
             if let Symbol::PropertyAccessor { property, name, .. } = &member.symbol {
-                if let Some(item) = script
-                    .properties
-                    .iter_mut()
-                    .find(|item| item.name.eq_ignore_ascii_case(property))
-                {
-                    if name.eq_ignore_ascii_case("get") {
-                        item.getter = Some(function);
-                    } else if name.eq_ignore_ascii_case("set") {
-                        item.setter = Some(function);
-                    }
+                let slot = properties
+                    .get_mut(&property.to_lowercase())
+                    .and_then(|item| {
+                        if name.eq_ignore_ascii_case("get") {
+                            Some(&mut item.getter)
+                        } else if name.eq_ignore_ascii_case("set") {
+                            Some(&mut item.setter)
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(slot @ None) = slot {
+                    *slot = Some(function);
+                } else {
+                    errors.push(reject(
+                        "lowering.invalid-accessor",
+                        format!("expected a unique accessor for {property}.{name}"),
+                        member.span,
+                    ));
                 }
             } else {
                 script.functions.push(function);
             }
         }
     }
+    Ok(())
 }
 
 /// Materialize an Auto property or the accessor declaration for a manual property.
 fn lower_property(
     member: &folio_hir::MemberFact,
     member_name: &str,
-    ty: String,
+    ty: MirType,
     form: (bool, bool),
     user_flags: &[UserFlag],
     script: &mut Script,
@@ -201,7 +227,7 @@ fn lower_property(
         ));
         return;
     }
-    let auto_var = (auto && !read_only).then(|| format!("::{member_name}_var"));
+    let auto_var = (auto && !read_only).then_some(SlotId::Field(script.variables.len()));
     let getter = if auto {
         lower_auto_property(
             member,
@@ -249,7 +275,7 @@ fn lower_property(
 fn lower_auto_property(
     member: &folio_hir::MemberFact,
     member_name: &str,
-    ty: &str,
+    ty: &MirType,
     read_only: bool,
     user_flags: &[UserFlag],
     script: &mut Script,
@@ -280,10 +306,12 @@ fn lower_auto_property(
                 return_type: ty.to_owned(),
                 parameters: Vec::new(),
                 locals: Vec::new(),
-                instructions: vec![Instruction {
-                    op: Op::Return(initial),
+                blocks: vec![BasicBlock {
+                    instructions: Vec::new(),
+                    terminator: Terminator::Return(initial),
                     source: member.span,
                 }],
+                origin: FunctionOrigin::Source,
                 flags: 0,
                 is_global: false,
                 is_native: false,

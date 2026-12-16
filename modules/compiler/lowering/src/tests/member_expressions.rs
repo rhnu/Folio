@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn qualified_field_returns_apply_the_contextual_conversion() {
-    for return_type in [Type::Bool, Type::String] {
+    for (return_type, expected) in [(Type::Bool, MirType::Bool), (Type::String, MirType::String)] {
         let mut body = TestBody::default();
         let field = body.field("amount", Type::Float);
         body.nodes[field].conversion = Some(return_type.clone());
@@ -24,21 +24,21 @@ fn qualified_field_returns_apply_the_contextual_conversion() {
         });
 
         let output = lower_script(&input, TargetProfile::skyrim_se(), &[]).unwrap();
-        let function = &output.functions[0];
-        let [cast, ret] = function.instructions.as_slice() else {
-            panic!("expected cast and return: {:?}", function.instructions);
+        let function = source_function(&output, "Use");
+        let block = &function.blocks[0];
+        let [cast] = block.instructions.as_slice() else {
+            panic!("expected cast before return: {block:?}");
         };
-        let Op::Cast(Value::Identifier(converted), Value::Identifier(source)) = &cast.op else {
+        let Op::Cast(SlotId::Local(converted), Value::Slot(SlotId::Field(source))) = &cast.op
+        else {
             panic!("expected a cast of the field: {cast:?}");
         };
-        assert_eq!(source, "amount");
-        assert_eq!(ret.op, Op::Return(Value::Identifier(converted.clone())));
-        assert!(
-            function
-                .locals
-                .iter()
-                .any(|local| local.name == *converted && local.ty == function.return_type),
-            "{function:?}"
+        assert_eq!(output.variables[*source].name, "amount");
+        assert_eq!(function.return_type, expected);
+        assert_eq!(function.locals[*converted].ty, expected);
+        assert_eq!(
+            block.terminator,
+            Terminator::Return(Value::Slot(SlotId::Local(*converted)))
         );
     }
 }
@@ -81,15 +81,18 @@ fn explicit_self_and_a_parameter_with_the_same_name_have_distinct_storage() {
         span: span(),
     });
     let script = lower_script(&input, TargetProfile::skyrim_se(), &[]).unwrap();
-    let function = &script.functions[0];
-    let Op::Assign(Value::Identifier(dest), Value::Identifier(source)) =
-        &function.instructions[0].op
-    else {
+    let function = source_function(&script, "Use");
+    let Op::Assign(dest, Value::Slot(source)) = &function.blocks[0].instructions[0].op else {
         panic!("expected a field assignment");
     };
-    assert_eq!(dest, &script.variables[0].name);
-    assert_eq!(source, &function.parameters[0].name);
-    assert!(!dest.eq_ignore_ascii_case(source));
+    assert_eq!(*dest, SlotId::Field(0));
+    assert_eq!(*source, SlotId::Parameter(0));
+    let (field_name, field_ty) = script.slot(function, *dest).unwrap();
+    let (parameter_name, parameter_ty) = script.slot(function, *source).unwrap();
+    assert_eq!(field_name, "counter");
+    assert!(!field_name.eq_ignore_ascii_case(parameter_name));
+    assert_eq!(*field_ty, MirType::Int);
+    assert_eq!(*parameter_ty, MirType::Int);
 }
 
 #[test]

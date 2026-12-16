@@ -11,9 +11,9 @@ fn full_width_hex_uses_signed_values_in_constants_and_float_widening() {
         let mut member = property(true);
         member.initial_literal = Some(text.into());
         let output = lower_script(&script(vec![member]), TargetProfile::skyrim_se(), &[]).unwrap();
-        assert_eq!(
-            output.properties[0].getter.as_ref().unwrap().instructions[0].op,
-            Op::Return(Value::Int(value))
+        assert_literal_return(
+            output.properties[0].getter.as_ref().unwrap(),
+            Value::Int(value),
         );
     }
 }
@@ -29,9 +29,10 @@ fn omitted_mask_default_becomes_signed_call_operand() {
     );
     let input = body.program(vec![Statement::Expression(call)], Type::Void);
     let output = lower_script(&input, TargetProfile::skyrim_se(), &[]).unwrap();
-    assert!(output.functions[0].instructions.iter().any(|instruction|
-        matches!(&instruction.op, Op::CallMethod { args, .. } if args == &[Value::Int(-1)])
-    ));
+    assert!(
+        operations(source_function(&output, "Use"))
+            .any(|op| matches!(op, Op::CallMethod { args, .. } if args == &[Value::Int(-1)]))
+    );
 }
 
 #[test]
@@ -62,10 +63,7 @@ fn signed_literal_overflow_does_not_fall_back_to_runtime_negation() {
     let value = negative(&mut body, "0x80000000");
     let input = body.returns(value);
     let output = lower_script(&input, TargetProfile::skyrim_se(), &[]).unwrap();
-    assert_eq!(
-        output.functions[0].instructions[0].op,
-        Op::Return(Value::Int(i32::MIN))
-    );
+    assert_literal_return(source_function(&output, "Use"), Value::Int(i32::MIN));
 }
 
 #[test]

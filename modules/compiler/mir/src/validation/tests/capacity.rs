@@ -1,40 +1,21 @@
 use super::*;
-use crate::{ExternalSlot, Local, Property, Variable};
-
-fn script() -> Script {
-    Script {
-        target: TargetProfile::skyrim_se(),
-        name: "Example".into(),
-        parent: "Base".into(),
-        flags: 0,
-        flag_table: vec![],
-        auto_state: String::new(),
-        variables: vec![],
-        external_slots: vec![],
-        properties: vec![],
-        functions: vec![],
-        state_names: vec![],
-        source: source(),
-        decisions: vec![],
-    }
-}
 
 #[test]
 fn call_capacity_excludes_fixed_operands_in_all_three_forms() {
     for n in [511, 512] {
         let args = vec![Value::Int(1); n];
-        let dest = Value::Identifier("result".into());
+        let dest = SlotId::Local(0);
         let calls = [
             Op::CallMethod {
                 name: "Get".into(),
-                receiver: Value::Identifier("self".into()),
-                dest: dest.clone(),
+                receiver: Value::Slot(SlotId::SelfRef),
+                dest,
                 args: args.clone(),
             },
             Op::CallStatic {
                 script: "Api".into(),
                 name: "Get".into(),
-                dest: dest.clone(),
+                dest,
                 args: args.clone(),
             },
             Op::CallParent {
@@ -44,16 +25,17 @@ fn call_capacity_excludes_fixed_operands_in_all_three_forms() {
             },
         ];
         for call in calls {
-            let mut body = function(vec![call, Op::Return(Value::None)]);
-            body.instructions[0].source.range.start = 12;
-            let errors = issues(&body);
+            let mut body = function(vec![call]);
+            body.blocks[0].instructions[0].source.range.start = 12;
+            let at = body.blocks[0].instructions[0].source;
+            let errors = issues(body);
             if n == 511 {
                 assert!(errors.is_empty(), "{errors:?}");
             } else {
                 assert_eq!(
                     errors,
                     [ValidationError {
-                        source: body.instructions[0].source,
+                        source: at,
                         kind: ValidationErrorKind::Capacity {
                             resource: Capacity::CallArguments,
                             actual: 512,
@@ -77,15 +59,15 @@ fn state_and_global_tables_have_independent_limits() {
         name: name.into(),
         state: state.into(),
         is_global: global,
-        ..function(vec![Op::Return(Value::None)])
+        ..function(vec![])
     };
-    input.functions = vec![
+    input.functions.extend([
         member("Run", "", false),
         member("Stop", "", false),
         member("Run", "Busy", false),
         member("Run", "Idle", false),
         member("Utility", "", true),
-    ];
+    ]);
     validate(&input).unwrap();
     input.functions.extend([
         member("Stop", "BUSY", false),
@@ -117,19 +99,19 @@ fn local_storage_excludes_inherited_slots_and_counts_accessors_separately() {
     input.external_slots.push(ExternalSlot {
         owner: "Base".into(),
         name: "value".into(),
-        ty: "Int".into(),
+        ty: Type::Int,
     });
     input.variables.push(Variable {
         name: "::Value_var".into(),
-        ty: "Int".into(),
+        ty: Type::Int,
         initial: Value::Int(0),
         flags: 0,
         source: source(),
     });
     let property = Property {
         name: "Value".into(),
-        ty: "Int".into(),
-        auto_var: Some("::Value_var".into()),
+        ty: Type::Int,
+        auto_var: Some(SlotId::Field(0)),
         read_only: false,
         getter: None,
         setter: None,
@@ -143,8 +125,10 @@ fn local_storage_excludes_inherited_slots_and_counts_accessors_separately() {
         auto_var: None,
         read_only: true,
         getter: Some(Function {
-            return_type: "Int".into(),
-            ..function(vec![Op::Return(Value::Int(2))])
+            name: "Get".into(),
+            return_type: Type::Int,
+            blocks: vec![block(vec![], Terminator::Return(Value::Int(2)))],
+            ..function(vec![])
         }),
         ..property
     });
@@ -164,15 +148,20 @@ fn local_storage_excludes_inherited_slots_and_counts_accessors_separately() {
 #[test]
 fn accessor_frame_counts_parameters_and_temporaries_together() {
     let mut input = script();
-    let mut setter = function(vec![Op::Return(Value::None)]);
+    let mut setter = function(vec![]);
+    setter.name = "Set".into();
     setter.parameters.push(Local {
         name: "incoming".into(),
-        ty: "Int".into(),
+        ty: Type::Int,
     });
     setter.locals[0].name = "::temp".into();
+    setter.locals.push(Local {
+        name: "copy".into(),
+        ty: Type::Int,
+    });
     input.properties.push(Property {
         name: "Value".into(),
-        ty: "Int".into(),
+        ty: Type::Int,
         auto_var: None,
         read_only: false,
         getter: None,
@@ -180,17 +169,17 @@ fn accessor_frame_counts_parameters_and_temporaries_together() {
         flags: 0,
         source: source(),
     });
-    input.target.max_frame_slots = 2;
+    input.target.max_frame_slots = 3;
     validate(&input).unwrap();
-    input.target.max_frame_slots = 1;
+    input.target.max_frame_slots = 2;
     let errors = validate(&input).unwrap_err();
     assert!(matches!(
         errors.as_slice(),
         [ValidationError {
             kind: ValidationErrorKind::Capacity {
                 resource: Capacity::FrameSlots,
-                actual: 2,
-                limit: 1
+                actual: 3,
+                limit: 2
             },
             ..
         }]

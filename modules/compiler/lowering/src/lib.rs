@@ -5,8 +5,8 @@ use std::collections::{BTreeSet, HashMap};
 use folio_diagnostics::{Diagnostic, Severity};
 use folio_hir::{ExpressionFact, ExpressionKind, MemberFact, MemberKind, Statement, Symbol, Type};
 use folio_mir::{
-    BinaryOp, Decision, ExternalSlot, Function, Instruction, Local, Op, Outcome, Property, Script,
-    UnaryOp, Value, Variable,
+    BinaryOp, Decision, ExternalSlot, Function, Local, Op, Outcome, Property, Script, SlotId,
+    Type as MirType, UnaryOp, Value, Variable,
 };
 use folio_profiles::{FlagScope, TargetProfile, UserFlag};
 use folio_source::SourceSpan;
@@ -15,24 +15,24 @@ fn reject(code: &str, message: impl Into<String>, source: SourceSpan) -> Diagnos
     Diagnostic::new(code, Severity::Error, message).at(source)
 }
 
-fn type_name(ty: &Type) -> Option<String> {
-    match ty {
-        Type::Void | Type::None => Some("None".into()),
-        Type::Int => Some("Int".into()),
-        Type::Float => Some("Float".into()),
-        Type::Bool => Some("Bool".into()),
-        Type::String => Some("String".into()),
-        Type::Script(name) => Some(name.clone()),
-        Type::Array(element)
+fn target_type(ty: &Type) -> Option<MirType> {
+    Some(match ty {
+        Type::Void | Type::None => MirType::None,
+        Type::Int => MirType::Int,
+        Type::Float => MirType::Float,
+        Type::Bool => MirType::Bool,
+        Type::String => MirType::String,
+        Type::Script(name) => MirType::Object(name.clone()),
+        Type::Array(item)
             if !matches!(
-                **element,
-                Type::Array(_) | Type::Void | Type::None | Type::Error
+                **item,
+                Type::Void | Type::None | Type::Array(_) | Type::Error
             ) =>
         {
-            Some(format!("{}[]", type_name(element)?))
+            MirType::Array(Box::new(target_type(item)?))
         },
-        _ => None,
-    }
+        _ => return None,
+    })
 }
 
 /// Papyrus widens signed integers with the VM's single-precision rounding.
@@ -46,7 +46,6 @@ fn literal(text: &str, ty: &Type) -> Option<Value> {
     let normalized = folio_hir::normalize_constant_literal_text(text)?;
     let text = normalized.as_str();
     match ty {
-        Type::None => Some(Value::None),
         Type::Bool if text.eq_ignore_ascii_case("true") => Some(Value::Bool(true)),
         Type::Bool if text.eq_ignore_ascii_case("false") => Some(Value::Bool(false)),
         Type::Int => folio_hir::decode_integer_literal(text).map(Value::Int),
@@ -59,7 +58,9 @@ fn literal(text: &str, ty: &Type) -> Option<Value> {
         Type::String if text.starts_with('"') && text.ends_with('"') && text.len() >= 2 => {
             folio_hir::decode_string_literal(text).map(Value::String)
         },
-        _ if text.eq_ignore_ascii_case("none") => Some(Value::None),
+        Type::None | Type::Array(_) | Type::Script(_) if text.eq_ignore_ascii_case("none") => {
+            Some(Value::None)
+        },
         _ => None,
     }
 }
@@ -83,16 +84,46 @@ fn member_name(symbol: &Symbol) -> Option<&str> {
     }
 }
 
+/// A cancellation never publishes a partial result or becomes a script diagnostic.
+#[derive(Debug)]
+pub enum LoweringError {
+    Cancelled,
+    Rejected(Vec<Diagnostic>),
+}
+
 /// Legalize one source script using the project's stable custom flag bit allocation.
 ///
 /// # Errors
 /// Returns diagnostics for invalid declarations, unsupported target features, or invalid MIR.
-#[tracing::instrument(skip(source, user_flags), fields(script = source.name.as_ref().map_or("<missing>", |name| name.text.as_str()), target = target.id))]
 pub fn lower_script(
     source: &folio_hir::Script,
     target: TargetProfile,
     user_flags: &[UserFlag],
 ) -> Result<Script, Vec<Diagnostic>> {
+    match try_lower_script(source, target, user_flags, &|| false) {
+        Ok(script) => Ok(script),
+        Err(LoweringError::Rejected(issues)) => Err(issues),
+        Err(LoweringError::Cancelled) => unreachable!("unconditional lowering cannot be cancelled"),
+    }
+}
+
+/// Lower a script with cooperative cancellation at declaration and statement boundaries.
+///
+/// # Errors
+/// Returns cancellation or the complete diagnostics for a rejected script.
+#[tracing::instrument(skip_all, fields(
+    script = source.name.as_ref().map_or("<missing>", |name| name.text.as_str()),
+    target = target.id
+))]
+pub fn try_lower_script(
+    source: &folio_hir::Script,
+    target: TargetProfile,
+    user_flags: &[UserFlag],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Script, LoweringError> {
+    if cancelled() {
+        return Err(LoweringError::Cancelled);
+    }
     let mut errors = Vec::new();
     if !target.accepts(source.dialect) {
         errors.push(Diagnostic::new(
@@ -100,16 +131,8 @@ pub fn lower_script(
             Severity::Error,
             format!("no backend for {}", target.id),
         ));
-        return Err(errors);
+        return Err(LoweringError::Rejected(errors));
     }
-    let Some(name) = &source.name else {
-        errors.push(Diagnostic::new(
-            "lowering.missing-script",
-            Severity::Error,
-            "script declaration is missing",
-        ));
-        return Err(errors);
-    };
     let definitions = source
         .dialect
         .standard_flags()
@@ -122,18 +145,72 @@ pub fn lower_script(
         .chain(user_flags.iter().cloned())
         .collect::<Vec<_>>();
     let user_flags = definitions.as_slice();
+    let mut script = script_header(source, target, user_flags, &mut errors)?;
+    if source.states.iter().filter(|state| state.auto).count() > 1 {
+        errors.push(reject(
+            "target.multiple-auto-states",
+            "only one auto state is permitted",
+            script.source,
+        ));
+    }
+    validate_function_shapes(source, &mut errors);
+    lower_members(source, user_flags, &mut script, &mut errors, cancelled)?;
+    lower_bodies(
+        source,
+        target,
+        user_flags,
+        &mut script,
+        &mut errors,
+        cancelled,
+    )?;
+    if cancelled() {
+        return Err(LoweringError::Cancelled);
+    }
+    if let Err(issues) = folio_mir::validate(&script) {
+        errors.extend(issues.iter().map(mir_diagnostic));
+    }
+    if cancelled() {
+        return Err(LoweringError::Cancelled);
+    }
+    if errors.is_empty() {
+        tracing::debug!(
+            functions = script.functions.len(),
+            variables = script.variables.len(),
+            decisions = script.decisions.len(),
+            "target legalization complete"
+        );
+        Ok(script)
+    } else {
+        tracing::warn!(errors = errors.len(), "target legalization rejected script");
+        Err(LoweringError::Rejected(errors))
+    }
+}
+
+fn script_header(
+    source: &folio_hir::Script,
+    target: TargetProfile,
+    user_flags: &[UserFlag],
+    errors: &mut Vec<Diagnostic>,
+) -> Result<Script, LoweringError> {
+    let Some(name) = &source.name else {
+        return Err(LoweringError::Rejected(vec![Diagnostic::new(
+            "lowering.missing-script",
+            Severity::Error,
+            "script declaration is missing",
+        )]));
+    };
     let Some(flag_table) = user_flags
         .iter()
         .map(|flag| Some((flag.name.clone(), flag.bit?)))
         .collect::<Option<Vec<_>>>()
     else {
-        return Err(vec![reject(
+        return Err(LoweringError::Rejected(vec![reject(
             "target.flag-allocation",
             "user flag lacks an allocated bit",
             name.span,
-        )]);
+        )]));
     };
-    let mut script = Script {
+    Ok(Script {
         target,
         flag_table,
         name: name.text.clone(),
@@ -146,7 +223,7 @@ pub fn lower_script(
             user_flags,
             FlagScope::Script,
             name.span,
-            &mut errors,
+            errors,
         ),
         auto_state: source
             .states
@@ -154,9 +231,9 @@ pub fn lower_script(
             .find(|state| state.auto)
             .map_or_default(|state| state.name.clone()),
         variables: Vec::new(),
-        external_slots: Vec::new(),
+        external_slots: external_slots(source, errors),
         properties: Vec::new(),
-        functions: Vec::new(),
+        functions: Vec::from(folio_mir::skyrim::state_methods(name.span)),
         state_names: source
             .states
             .iter()
@@ -164,33 +241,7 @@ pub fn lower_script(
             .collect(),
         source: name.span,
         decisions: Vec::new(),
-    };
-    script.external_slots = external_slots(source, &mut errors);
-    if source.states.iter().filter(|state| state.auto).count() > 1 {
-        errors.push(reject(
-            "target.multiple-auto-states",
-            "only one auto state is permitted",
-            name.span,
-        ));
-    }
-    validate_function_shapes(source, &mut errors);
-    lower_members(source, user_flags, &mut script, &mut errors);
-    lower_bodies(source, target, user_flags, &mut script, &mut errors);
-    if let Err(issues) = folio_mir::validate(&script) {
-        errors.extend(issues.iter().map(mir_diagnostic));
-    }
-    if errors.is_empty() {
-        tracing::debug!(
-            functions = script.functions.len(),
-            variables = script.variables.len(),
-            decisions = script.decisions.len(),
-            "target legalization complete"
-        );
-        Ok(script)
-    } else {
-        tracing::warn!(errors = errors.len(), "target legalization rejected script");
-        Err(errors)
-    }
+    })
 }
 
 /// Report target representation limits separately from malformed compiler output.
@@ -220,7 +271,7 @@ fn external_slots(source: &folio_hir::Script, errors: &mut Vec<Diagnostic>) -> V
         .filter(|member| matches!(member.kind, MemberKind::Variable))
         .filter_map(|member| {
             if let Symbol::Member { script, name, .. } = &member.symbol
-                && let Some(ty) = type_name(&member.ty)
+                && let Some(ty) = target_type(&member.ty)
             {
                 Some(ExternalSlot {
                     owner: script.clone(),

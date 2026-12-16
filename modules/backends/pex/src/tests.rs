@@ -1,4 +1,4 @@
-use folio_mir::{Instruction, Property, Variable};
+use folio_mir::{BasicBlock, BlockId, Instruction, Local, Property, Terminator, Type, Variable};
 use folio_profiles::TargetProfile;
 use folio_source::TextRange;
 
@@ -22,7 +22,7 @@ fn script() -> Script {
         variables: vec![],
         external_slots: vec![],
         properties: vec![],
-        functions: vec![],
+        functions: Vec::from(folio_mir::skyrim::state_methods(source())),
         state_names: vec![],
         source: source(),
         decisions: vec![],
@@ -33,13 +33,15 @@ fn getter(value: Value) -> Function {
     Function {
         name: "Get".into(),
         state: String::new(),
-        return_type: "Int".into(),
+        return_type: Type::Int,
         parameters: vec![],
         locals: vec![],
-        instructions: vec![Instruction {
-            op: Op::Return(value),
+        blocks: vec![BasicBlock {
+            instructions: vec![],
+            terminator: Terminator::Return(value),
             source: source(),
         }],
+        origin: FunctionOrigin::Source,
         flags: 0,
         is_global: false,
         is_native: false,
@@ -50,6 +52,15 @@ fn getter(value: Value) -> Function {
 
 fn decoded(script: &Script) -> PexFile {
     PexFile::read_from_slice(&emit(script, &EmissionOptions::default()).unwrap()).unwrap()
+}
+
+#[test]
+fn read_only_format_versions_are_rejected_for_output() {
+    let mut input = script();
+    input.target.pex_minor = 1;
+    let errors = emit(&input, &EmissionOptions::default()).unwrap_err();
+    assert_eq!(errors[0].code, "pex.target");
+    assert_eq!(errors[0].primary, Some(input.source));
 }
 
 #[test]
@@ -75,7 +86,7 @@ fn literal_getter_serializes_without_an_auto_or_saved_variable() {
     let mut input = script();
     input.properties.push(Property {
         name: "Answer".into(),
-        ty: "Int".into(),
+        ty: Type::Int,
         auto_var: None,
         read_only: true,
         getter: Some(getter(Value::Int(42))),
@@ -102,15 +113,15 @@ fn conditional_is_serialized_on_auto_storage_separately_from_property_metadata()
     let mut input = script();
     input.variables.push(Variable {
         name: "::Answer_var".into(),
-        ty: "Int".into(),
+        ty: Type::Int,
         initial: Value::Int(42),
         flags: 2,
         source: source(),
     });
     input.properties.push(Property {
         name: "Answer".into(),
-        ty: "Int".into(),
-        auto_var: Some("::Answer_var".into()),
+        ty: Type::Int,
+        auto_var: Some(SlotId::Field(0)),
         read_only: false,
         getter: None,
         setter: None,
@@ -123,8 +134,26 @@ fn conditional_is_serialized_on_auto_storage_separately_from_property_metadata()
 }
 
 #[test]
-fn state_runtime_preserves_callback_order_and_has_a_complete_void_return() {
-    let output = decoded(&script());
+fn generated_methods_keep_documentation_and_callbacks_without_source_debug_records() {
+    let options = EmissionOptions {
+        debug_info: true,
+        ..EmissionOptions::default()
+    };
+    let output = PexFile::read_from_slice(&emit(&script(), &options).unwrap()).unwrap();
+    assert_eq!(
+        output.debug_info.as_ref().unwrap().functions,
+        [] as [PexDebugFunctionInfo; 0]
+    );
+    let methods = &output.objects[0].states[0].functions;
+    assert_eq!(methods.len(), 2);
+    assert_eq!(
+        output.resolve_string(methods[0].documentation_string),
+        Some("Function that returns the current state")
+    );
+    assert_eq!(
+        output.resolve_string(methods[1].documentation_string),
+        Some("Function that switches this object to the specified state")
+    );
     let function = output.objects[0].states[0]
         .functions
         .iter()
@@ -161,4 +190,95 @@ fn emission_rejects_local_state_overflow_before_encoding() {
             .iter()
             .any(|error| error.code == "pex.mir")
     );
+}
+
+#[test]
+fn relative_transfers_and_debug_lines_follow_emitted_program_counters() {
+    let at = |line: usize| SourceSpan {
+        range: TextRange {
+            start: line * 2,
+            end: line * 2 + 1,
+        },
+        ..source()
+    };
+    let block = |line, terminator| BasicBlock {
+        instructions: vec![],
+        terminator,
+        source: at(line),
+    };
+    let branch = |when_true, when_false| Terminator::Branch {
+        condition: Value::Bool(true),
+        when_true: BlockId(when_true),
+        when_false: BlockId(when_false),
+    };
+    let mut input = script();
+    let mut function = getter(Value::Int(0));
+    function.locals.push(Local {
+        name: "count".into(),
+        ty: Type::Int,
+    });
+    function.blocks = vec![
+        block(0, Terminator::Goto(BlockId(1))),
+        block(1, branch(2, 4)),
+        block(2, branch(0, 3)),
+        block(3, branch(1, 6)),
+        block(4, Terminator::Goto(BlockId(5))),
+        block(5, Terminator::Goto(BlockId(2))),
+        block(6, Terminator::Return(Value::Slot(SlotId::Local(0)))),
+    ];
+    function.blocks[1].instructions.push(Instruction {
+        op: Op::Assign(SlotId::Local(0), Value::Int(3)),
+        source: at(0),
+    });
+    input.functions.push(function);
+    let options = EmissionOptions {
+        debug_info: true,
+        source_text: BTreeMap::from([(FileId(1), "a\nb\nc\nd\ne\nf\ng\n".into())]),
+        ..EmissionOptions::default()
+    };
+    let mut emitter = Emitter::new(&input, &options);
+    let object = emitter.object().unwrap();
+    let run = object.states[0].functions.last().unwrap();
+    let code = &run.instructions;
+    assert_eq!(code.len(), 7);
+    assert_eq!(code[0].opcode, PexOpcode::Assign);
+    assert_eq!(code[6].opcode, PexOpcode::Return);
+    assert_eq!(code[0].arguments[0], code[6].arguments[0]);
+    for (pc, opcode, delta) in [
+        (1, PexOpcode::JmpF, 4),
+        (2, PexOpcode::JmpT, -2),
+        (3, PexOpcode::JmpT, -3),
+        (4, PexOpcode::Jmp, 2),
+        (5, PexOpcode::Jmp, -3),
+    ] {
+        assert_eq!(code[pc].opcode, opcode);
+        assert_eq!(code[pc].arguments.last(), Some(&PexValue::Integer(delta)));
+    }
+    let debug = emitter.debug_functions;
+    assert_eq!(debug.len(), 1);
+    assert_eq!(debug[0].function_name, run.name);
+    assert_eq!(debug[0].instruction_line_map, [1, 2, 3, 4, 4, 6, 7]);
+}
+
+#[test]
+fn inherited_fields_use_the_parent_slot_without_creating_local_storage() {
+    let mut input = script();
+    input.parent = "Base".into();
+    input.external_slots.push(folio_mir::ExternalSlot {
+        owner: "Base".into(),
+        name: "::Count_var".into(),
+        ty: Type::Int,
+    });
+    input
+        .functions
+        .push(getter(Value::Slot(SlotId::Inherited(0))));
+    let options = EmissionOptions::default();
+    let mut emitter = Emitter::new(&input, &options);
+    let object = emitter.object().unwrap();
+    assert_eq!(object.variables, [] as [PexVariable; 0]);
+    let method = object.states[0].functions.last().unwrap();
+    let PexValue::Identifier(id) = method.instructions[0].arguments[0] else {
+        panic!("expected inherited field reference")
+    };
+    assert_eq!(emitter.file.resolve_string(id), Some("::Count_var"));
 }

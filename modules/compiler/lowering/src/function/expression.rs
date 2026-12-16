@@ -1,9 +1,10 @@
 //! Expression lowering with source-order captures and conversions.
 use folio_hir::{MemberNamespace, UnaryOperator};
+use folio_mir::{SlotId, Terminator};
 
 use super::{
     BinaryOperator, Decision, ExprId, ExpressionFact, ExpressionKind, FunctionLowerer, Op, Outcome,
-    Symbol, Type, UnaryOp, Value, binary_op, literal, type_name,
+    Symbol, Type, UnaryOp, Value, binary_op, literal, target_type,
 };
 
 impl FunctionLowerer<'_> {
@@ -15,6 +16,10 @@ impl FunctionLowerer<'_> {
     }
 
     pub(super) fn expr(&mut self, id: ExprId) -> Option<Value> {
+        if self.interrupted || (self.layout.cancelled)() {
+            self.interrupted = true;
+            return None;
+        }
         let expr = &self.body[id];
         let value = match &expr.kind {
             ExpressionKind::Missing => {
@@ -69,7 +74,7 @@ impl FunctionLowerer<'_> {
             } => self.binary_expression(expr, *operator, *left, *right)?,
             ExpressionKind::Cast { value, target } => {
                 let value = self.expr(*value)?;
-                if type_name(target).is_none() {
+                if target_type(target).is_none() {
                     self.issue(
                         "target.cast-type",
                         "cast target cannot be represented",
@@ -78,20 +83,14 @@ impl FunctionLowerer<'_> {
                     return None;
                 }
                 let dest = self.temp(target, expr.span)?;
-                self.emit(Op::Cast(dest.clone(), value), expr.span);
-                dest
+                self.emit(Op::Cast(dest, value), expr.span);
+                Value::Slot(dest)
             },
             ExpressionKind::ArrayLength { array, .. } => {
                 let array = self.expr(*array)?;
                 let dest = self.temp(&Type::Int, expr.span)?;
-                self.emit(
-                    Op::ArrayLength {
-                        dest: dest.clone(),
-                        array,
-                    },
-                    expr.span,
-                );
-                dest
+                self.emit(Op::ArrayLength { dest, array }, expr.span);
+                Value::Slot(dest)
             },
             ExpressionKind::NewArray {
                 element_type,
@@ -116,7 +115,7 @@ impl FunctionLowerer<'_> {
     /// Apply the conversion recorded by semantic analysis after evaluating the value.
     fn convert_expression(&mut self, expr: &ExpressionFact, value: Value) -> Option<Value> {
         if let Some(target) = &expr.conversion {
-            if type_name(target).is_none() {
+            if target_type(target).is_none() {
                 self.issue(
                     "target.conversion-type",
                     "conversion target cannot be represented",
@@ -125,7 +124,7 @@ impl FunctionLowerer<'_> {
                 return None;
             }
             let dest = self.temp(target, expr.span)?;
-            self.emit(Op::Cast(dest.clone(), value), expr.span);
+            self.emit(Op::Cast(dest, value), expr.span);
             self.decisions.push(Decision {
                 feature: "implicit-conversion",
                 outcome: Outcome::Lowered {
@@ -133,7 +132,7 @@ impl FunctionLowerer<'_> {
                 },
                 source: expr.span,
             });
-            Some(dest)
+            Some(Value::Slot(dest))
         } else {
             Some(value)
         }
@@ -200,12 +199,12 @@ impl FunctionLowerer<'_> {
                     self.emit(
                         Op::Unary {
                             operator: op,
-                            dest: dest.clone(),
+                            dest,
                             value,
                         },
                         expr.span,
                     );
-                    dest
+                    Value::Slot(dest)
                 }
             }
         })
@@ -222,19 +221,27 @@ impl FunctionLowerer<'_> {
         Some({
             let dest = self.temp(&Type::Bool, expr.span)?;
             let left_value = self.expr(left)?;
-            self.emit(Op::Assign(dest.clone(), left_value), self.body[left].span);
-            let end = self.label();
-            self.emit(
-                Op::JumpIf {
-                    when_true: operator == BinaryOperator::Or,
-                    condition: dest.clone(),
-                    target: end,
+            self.emit(Op::Assign(dest, left_value), self.body[left].span);
+            let right_block = self.flow.reserve();
+            let end = self.flow.reserve();
+            let (when_true, when_false) = if operator == BinaryOperator::Or {
+                (end, right_block)
+            } else {
+                (right_block, end)
+            };
+            self.flow.terminate(
+                Terminator::Branch {
+                    condition: Value::Slot(dest),
+                    when_true,
+                    when_false,
                 },
                 expr.span,
             );
+            self.flow.enter(right_block);
             let right_value = self.expr(right)?;
-            self.emit(Op::Assign(dest.clone(), right_value), self.body[right].span);
-            self.emit(Op::Label(end), expr.span);
+            self.emit(Op::Assign(dest, right_value), self.body[right].span);
+            self.flow.terminate(Terminator::Goto(end), expr.span);
+            self.flow.enter(end);
             self.decisions.push(Decision {
                 feature: "short-circuit-boolean",
                 outcome: Outcome::Lowered {
@@ -242,7 +249,7 @@ impl FunctionLowerer<'_> {
                 },
                 source: expr.span,
             });
-            dest
+            Value::Slot(dest)
         })
     }
 
@@ -271,7 +278,7 @@ impl FunctionLowerer<'_> {
             self.emit(
                 Op::Binary {
                     operator: op,
-                    dest: dest.clone(),
+                    dest,
                     left: left_value,
                     right: right_value,
                 },
@@ -282,14 +289,14 @@ impl FunctionLowerer<'_> {
                 self.emit(
                     Op::Unary {
                         operator: UnaryOp::Not,
-                        dest: inverted.clone(),
-                        value: dest,
+                        dest: inverted,
+                        value: Value::Slot(dest),
                     },
                     expr.span,
                 );
-                inverted
+                Value::Slot(inverted)
             } else {
-                dest
+                Value::Slot(dest)
             }
         })
     }
@@ -302,7 +309,7 @@ impl FunctionLowerer<'_> {
         length: &ExpressionFact,
     ) -> Option<Value> {
         Some({
-            if type_name(element_type).is_none() {
+            if target_type(element_type).is_none() {
                 self.issue(
                     "target.array-element",
                     "array element type cannot be represented",
@@ -336,12 +343,12 @@ impl FunctionLowerer<'_> {
             let dest = self.temp(&expr.ty, expr.span)?;
             self.emit(
                 Op::ArrayCreate {
-                    dest: dest.clone(),
+                    dest,
                     length: Value::Int(size),
                 },
                 expr.span,
             );
-            dest
+            Value::Slot(dest)
         })
     }
 
@@ -349,7 +356,7 @@ impl FunctionLowerer<'_> {
     fn reference_expression(&mut self, expr: &ExpressionFact) -> Option<Value> {
         let (code, message) = match expr.binding.as_ref().map(|binding| &binding.symbol) {
             Some(Symbol::Script(_)) if !expr.is_script_qualifier() => {
-                return Some(Value::Identifier("self".into()));
+                return Some(Value::Slot(SlotId::SelfRef));
             },
             Some(Symbol::ParentReceiver { .. }) => (
                 "lowering.parent-value",

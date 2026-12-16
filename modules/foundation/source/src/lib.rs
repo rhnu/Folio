@@ -1,5 +1,7 @@
 //! File identity and byte-based source locations shared by compiler layers.
 
+use std::sync::Arc;
+
 /// Identifies one source file within an analysis session.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct FileId(pub u32);
@@ -36,23 +38,23 @@ pub struct Revision(pub u64);
 /// Converts byte offsets to zero-based line and byte-column positions.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LineIndex {
-    text: String,
+    text: Arc<str>,
     line_starts: Vec<usize>,
 }
 
 impl LineIndex {
     /// Indexes line starts without changing or normalizing the source text.
-    pub fn new(text: &str) -> Self {
+    pub fn new(text: &str) -> Self { Self::from_arc(Arc::from(text)) }
+
+    /// Keep an existing immutable source buffer for byte and UTF-8 boundary checks.
+    pub fn from_arc(text: Arc<str>) -> Self {
         let mut line_starts = vec![0];
         for (offset, byte) in text.bytes().enumerate() {
             if byte == b'\n' {
                 line_starts.push(offset + 1);
             }
         }
-        Self {
-            text: text.to_owned(),
-            line_starts,
-        }
+        Self { text, line_starts }
     }
 
     /// Returns a zero-based line and byte column at a UTF-8 boundary.

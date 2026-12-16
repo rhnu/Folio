@@ -456,7 +456,7 @@ impl BuildContext<'_> {
                 computer_name: String::new(),
                 compilation_time: 0,
                 debug_info: self.debug_info,
-                source_text: BTreeMap::from([(*file, input.text.to_string())]),
+                source_text: BTreeMap::from([(*file, std::sync::Arc::clone(&input.text))]),
             };
             let bytes = folio_backend_pex::emit(mir, &options).map_err(BuildError::Diagnostics)?;
             let artifact = ArtifactRecord {

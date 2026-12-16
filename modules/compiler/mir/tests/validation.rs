@@ -1,50 +1,40 @@
 //! Public validation of complete scripts, properties, and inherited storage.
 #[path = "common/support.rs"]
 mod common;
-use common::{function, source};
+use common::{function, script, source};
 use folio_mir::{
-    ExternalSlot, Function, Instruction, Local, Op, Property, Script, ValidationErrorKind, Value,
-    validate,
+    BasicBlock, ExternalSlot, Function, FunctionOrigin, Instruction, Local, Op, Property, Script,
+    SlotId, Terminator, Type, ValidationErrorKind, Value, skyrim, validate,
 };
 
 #[test]
 fn validates_accessor_bodies_and_explicit_inherited_storage() {
-    let mut getter = function(vec![Op::Return(Value::Identifier("inherited".into()))]);
-    getter.return_type = "Int".into();
-    let mut script = Script {
-        target: folio_profiles::TargetProfile::skyrim_se(),
-        name: "Child".into(),
-        parent: "Base".into(),
+    let mut getter = function(vec![]);
+    getter.name = "Get".into();
+    getter.return_type = Type::Int;
+    getter.blocks[0].terminator = Terminator::Return(Value::Slot(SlotId::Inherited(0)));
+    let mut script = script();
+    script.external_slots.push(ExternalSlot {
+        owner: "Base".into(),
+        name: "inherited".into(),
+        ty: Type::Int,
+    });
+    script.properties.push(Property {
+        name: "Value".into(),
+        ty: Type::Int,
+        auto_var: None,
+        getter: Some(getter),
+        setter: None,
+        read_only: true,
         flags: 0,
-        flag_table: vec![],
-        auto_state: String::new(),
-        variables: vec![],
-        external_slots: vec![ExternalSlot {
-            owner: "Base".into(),
-            name: "inherited".into(),
-            ty: "Int".into(),
-        }],
-        properties: vec![crate::Property {
-            name: "Value".into(),
-            ty: "Int".into(),
-            auto_var: None,
-            getter: Some(getter),
-            setter: None,
-            read_only: true,
-            flags: 0,
-            source: source(),
-        }],
-        functions: vec![],
-        state_names: vec![],
         source: source(),
-        decisions: vec![],
-    };
+    });
     assert!(validate(&script).is_ok());
     script.external_slots.clear();
     assert!(
         validate(&script)
             .unwrap_err()
             .iter()
-            .any(|error| error.kind == ValidationErrorKind::UnknownSlot("inherited".into()))
+            .any(|error| error.kind == ValidationErrorKind::UnknownSlot(SlotId::Inherited(0)))
     );
 }

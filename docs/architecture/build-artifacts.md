@@ -44,7 +44,7 @@ The Skyrim assembler can record a function under the empty state even when its s
 
 `folio inspect --pex` reports each unresolved function and each nonempty line map whose length differs from the instruction count. Inspection succeeds with these warnings. JSON output includes a `warnings` array with the code, object, state, function, kind, line count and instruction count. The instruction count is null for an unresolved function. Invalid string indices, unknown debug tags, malformed instructions and binary bounds errors still prevent reading.
 
-The [writer](../../modules/formats/pex/src/writer.rs) rejects both mapping issues. An empty line map on a resolved function is valid for both reading and writing. Distributed SKSE 2.2.8 `Armor`, `Race`, and `GameData` use this form for generated `GetState` and `GotoState` helpers. Folio emits complete line maps when debug information is enabled.
+The [writer](../../modules/formats/pex/src/writer.rs) rejects both mapping issues. An empty line map on a resolved function is valid for both reading and writing. Distributed SKSE 2.2.8 `Armor`, `Race`, and `GameData` use this form for generated `GetState` and `GotoState` helpers. With debug information enabled, Folio maps each emitted instruction of a source function to its source line. The compiler-provided state methods have documentation but no source debug records.
 
 ## Output ownership and recovery
 
