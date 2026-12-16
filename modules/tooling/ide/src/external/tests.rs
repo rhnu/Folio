@@ -1,6 +1,10 @@
 use super::*;
 
-fn external_declaration_range(text: &str, symbol: &Symbol, dialect: PapyrusDialect) -> Option<TextRange> {
+fn external_declaration_range(
+    text: &str,
+    symbol: &Symbol,
+    dialect: PapyrusDialect,
+) -> Option<TextRange> {
     psc_document(text.into(), dialect).span(symbol)
 }
 

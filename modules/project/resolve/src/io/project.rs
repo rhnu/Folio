@@ -313,7 +313,9 @@ fn apply_dependency_overlays(
             let position = original
                 .scripts
                 .binary_search_by_key(&name, |entry| entry.name.to_ascii_lowercase())
-                .map_err(|_| LoadError::InputChanged(dependency.canonical_path.clone()))?;
+                .map_err(|_insertion_index| {
+                    LoadError::InputChanged(dependency.canonical_path.clone())
+                })?;
             if script != original.scripts[position] {
                 bundle.to_mut().scripts[position] = script;
             }

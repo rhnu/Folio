@@ -129,3 +129,36 @@ fn root_buffer_edits_do_not_relabel_an_older_target_check() {
         "target.array-size"
     );
 }
+
+#[test]
+fn cached_target_issues_follow_edited_and_restored_sources() {
+    let disk = support::fixture(TOO_LARGE, "Root").resolve().unwrap();
+    let mut analysis = ProjectAnalysis::new();
+    let mut cache = TargetCheckCache::default();
+    let original = analysis.sync_project(&disk).unwrap();
+    for _ in 0..2 {
+        let issues = cache.check(&original, &|| false).unwrap();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].code, "target.array-size");
+    }
+    let buffers = BTreeMap::from([(
+        disk.loaded().source_inputs[0].canonical_path.clone(),
+        Arc::from(TOO_LARGE.replace("129", "128")),
+    )]);
+    let valid = analysis
+        .sync_project(&disk.with_overlays(buffers).unwrap())
+        .unwrap();
+    assert!(matches!(
+        cache.check(&valid, &|| true),
+        Err(BuildError::Cancelled)
+    ));
+    assert_eq!(
+        cache.check(&valid, &|| false).unwrap(),
+        [] as [Diagnostic; 0]
+    );
+    let restored = analysis.sync_project(&disk).unwrap();
+    assert_eq!(
+        cache.check(&restored, &|| false).unwrap()[0].code,
+        "target.array-size"
+    );
+}

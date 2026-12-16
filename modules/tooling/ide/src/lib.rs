@@ -19,13 +19,12 @@ mod presentation;
 mod rename;
 mod symbols;
 pub use assist::{CompletionItem, InlayHint, completion, completion_hover, inlay_hints};
-pub use external::{
-    external_declaration_symbol, referenced_symbol, symbol_script,
-};
+pub use external::{external_declaration_symbol, referenced_symbol, symbol_script};
 pub use language_help::{LanguageHelp, language_hover};
 pub use navigation::{
-    Outline, SymbolOccurrence, WorkspaceSymbol, definition_of, document_highlights, implementation_symbols,
-    implementations, implementations_of, references, references_of, symbol_at,
+    Outline, SymbolOccurrence, WorkspaceSymbol, definition_of, document_highlights,
+    implementation_symbols, implementations, implementations_of, references, references_of,
+    symbol_at,
 };
 pub use presentation::{DeclarationDocument, declaration_document, hover_symbol};
 pub use rename::{RenameEdit, RenameError, RenameTarget, prepare_rename, rename};

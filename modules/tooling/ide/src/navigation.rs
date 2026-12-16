@@ -291,7 +291,11 @@ struct OutlineName {
 
 impl Outline {
     pub fn new(symbols: Vec<crate::DocumentSymbol>) -> Self {
-        fn index(items: &[crate::DocumentSymbol], parent: Option<usize>, names: &mut Vec<OutlineName>) {
+        fn index(
+            items: &[crate::DocumentSymbol],
+            parent: Option<usize>,
+            names: &mut Vec<OutlineName>,
+        ) {
             for item in items {
                 let id = names.len();
                 names.push(OutlineName {
@@ -310,12 +314,16 @@ impl Outline {
     }
 
     pub fn search(&self, file: FileId, lowercase_query: &str) -> Vec<WorkspaceSymbol> {
-        self.names.iter()
+        self.names
+            .iter()
             .filter(|item| item.folded.contains(lowercase_query))
             .map(|item| WorkspaceSymbol {
                 name: item.name.clone(),
                 kind: item.kind,
-                span: SourceSpan { file, range: item.range },
+                span: SourceSpan {
+                    file,
+                    range: item.range,
+                },
                 container: item.parent.map(|id| self.names[id].name.clone()),
             })
             .collect()

@@ -12,11 +12,22 @@ fn new_project_with_reused_file_numbers_cannot_inherit_foreign_outline_or_positi
     let new = project(&[("Second", "ScriptName Second\nFunction Run() Native\n")]);
     let current = IdeSnapshot::with_previous(new.project, Some(&old));
     let outline = current.outline(file).unwrap();
-    assert_eq!(outline.search(file, "first"), [] as [crate::WorkspaceSymbol; 0]);
+    assert_eq!(
+        outline.search(file, "first"),
+        [] as [crate::WorkspaceSymbol; 0]
+    );
     let result = outline.search(file, "run");
     let positions = current.positions(result[0].span.file).unwrap();
-    let range = positions.range(result[0].span.range, crate::PositionEncoding::Utf16).unwrap();
-    assert_eq!(range.start, crate::Position { line: 1, character: 9 });
+    let range = positions
+        .range(result[0].span.range, crate::PositionEncoding::Utf16)
+        .unwrap();
+    assert_eq!(
+        range.start,
+        crate::Position {
+            line: 1,
+            character: 9
+        }
+    );
 }
 
 #[test]

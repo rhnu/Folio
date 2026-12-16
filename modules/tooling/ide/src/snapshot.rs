@@ -43,9 +43,7 @@ pub struct IdeSnapshot {
 }
 
 impl IdeSnapshot {
-    pub fn new(project: Arc<ProjectAnalysisView>) -> Self {
-        Self::with_previous(project, None)
-    }
+    pub fn new(project: Arc<ProjectAnalysisView>) -> Self { Self::with_previous(project, None) }
 
     /// Share only indices whose immutable inputs survived the update. File IDs
     /// and revision numbers alone can repeat across different projects.
@@ -62,9 +60,14 @@ impl IdeSnapshot {
                 (file, cache.unwrap_or_default())
             })
             .collect();
-        let api = previous.filter(|old| {
-            std::ptr::eq(old.analysis.external_declarations(), project.analysis.external_declarations())
-        }).map_or_default(|old| Arc::clone(&old.cache.api));
+        let api = previous
+            .filter(|old| {
+                std::ptr::eq(
+                    old.analysis.external_declarations(),
+                    project.analysis.external_declarations(),
+                )
+            })
+            .map_or_default(|old| Arc::clone(&old.cache.api));
         let occurrences = project
             .analysis
             .file_ids()
@@ -104,7 +107,10 @@ impl IdeSnapshot {
                 |source| LineIndex::from_arc(Arc::clone(&source.text)),
             ))
         });
-        Some(PositionIndex { text, lines: Arc::clone(lines) })
+        Some(PositionIndex {
+            text,
+            lines: Arc::clone(lines),
+        })
     }
 
     /// The caller has checked that the outline describes this exact text and dialect.
@@ -114,15 +120,15 @@ impl IdeSnapshot {
         }
     }
 
-    pub fn outline(&self, file: FileId) -> Option<Arc<Outline>> {
-        self.outline_ref(file).cloned()
-    }
+    pub fn outline(&self, file: FileId) -> Option<Arc<Outline>> { self.outline_ref(file).cloned() }
 
     pub(crate) fn outline_ref(&self, file: FileId) -> Option<&Arc<Outline>> {
         let cell = &self.cache.syntax.get(&file)?.outline;
         cached(self, cell, || {
             let parse = self.analysis.parse(file)?;
-            Some(Arc::new(Outline::new(crate::symbols::outline(&parse.syntax()))))
+            Some(Arc::new(Outline::new(crate::symbols::outline(
+                &parse.syntax(),
+            ))))
         })
     }
 
@@ -134,7 +140,9 @@ impl IdeSnapshot {
         }
         let document = Arc::new(crate::presentation::render_document(script));
         let mut documents = api.lock().expect("API cache lock");
-        Some(Arc::clone(documents.entry(script.name.clone()).or_insert(document)))
+        Some(Arc::clone(
+            documents.entry(script.name.clone()).or_insert(document),
+        ))
     }
 
     /// Index each selected dependency lazily. Navigation needs the exact source
@@ -142,7 +150,12 @@ impl IdeSnapshot {
     ///
     /// # Panics
     /// Panics if another thread panicked while accessing this snapshot's PSC cache.
-    pub fn psc_document(&self, owner: &str, text: Arc<str>, dialect: folio_papyrus::PapyrusDialect) -> Arc<DeclarationDocument> {
+    pub fn psc_document(
+        &self,
+        owner: &str,
+        text: Arc<str>,
+        dialect: folio_papyrus::PapyrusDialect,
+    ) -> Arc<DeclarationDocument> {
         let key = (owner.to_ascii_lowercase(), dialect);
         let cache = &self.cache.psc;
         if let Some(document) = cache.lock().expect("PSC cache lock").get(&key)
@@ -151,7 +164,10 @@ impl IdeSnapshot {
             return Arc::clone(document);
         }
         let document = Arc::new(crate::external::psc_document(text, dialect));
-        cache.lock().expect("PSC cache lock").insert(key, Arc::clone(&document));
+        cache
+            .lock()
+            .expect("PSC cache lock")
+            .insert(key, Arc::clone(&document));
         document
     }
 

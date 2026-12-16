@@ -11,7 +11,10 @@ fn outline_search_preserves_containers_and_excludes_body_locals() {
     assert_eq!(members[0].kind, 12);
     assert!(members[0].detail.contains("GetValue(Int amount = 1)"));
     assert_eq!(members[1].children[0].name, "OnInit");
-    assert_eq!(members[1].children[0].children, [] as [crate::DocumentSymbol; 0]);
+    assert_eq!(
+        members[1].children[0].children,
+        [] as [crate::DocumentSymbol; 0]
+    );
     assert_eq!(members[2].children[0].name, "Get");
     view.seed_outline(file, std::sync::Arc::new(Outline::new(outline)));
     let outline = view.outline(file).unwrap();
@@ -21,9 +24,11 @@ fn outline_search_preserves_containers_and_excludes_body_locals() {
     assert_eq!(results[1].container.as_deref(), Some("Value"));
     let selection = results[1].span.range;
     assert_eq!(&text[selection.start..selection.end], "Get");
-    assert_eq!(outline.search(file, "localvalue"), [] as [WorkspaceSymbol; 0]);
+    assert_eq!(
+        outline.search(file, "localvalue"),
+        [] as [WorkspaceSymbol; 0]
+    );
 }
-
 
 #[test]
 fn declaration_and_case_insensitive_uses_share_identity() {

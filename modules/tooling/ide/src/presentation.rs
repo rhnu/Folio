@@ -380,24 +380,43 @@ impl DeclarationDocument {
         let mut ranges = HashMap::with_capacity(declarations.len());
         for (symbol, range) in &declarations {
             // A duplicated declaration in an edited dependency has no unique target.
-            ranges.entry(SymbolKey::new(symbol)).and_modify(|value| *value = None).or_insert(Some(*range));
+            ranges
+                .entry(SymbolKey::new(symbol))
+                .and_modify(|value| *value = None)
+                .or_insert(Some(*range));
         }
         let lines = Arc::new(LineIndex::from_arc(Arc::clone(&text)));
-        Self { text, declarations, ranges, lines }
+        Self {
+            text,
+            declarations,
+            ranges,
+            lines,
+        }
     }
 
     pub(crate) fn span(&self, symbol: &Symbol) -> Option<TextRange> {
         self.ranges.get(&SymbolKey::new(symbol)).copied().flatten()
     }
 
-    pub fn declaration_range(&self, symbol: &Symbol, encoding: crate::PositionEncoding) -> Option<crate::Range> {
+    pub fn declaration_range(
+        &self,
+        symbol: &Symbol,
+        encoding: crate::PositionEncoding,
+    ) -> Option<crate::Range> {
         let range = self.span(symbol)?;
-        crate::PositionIndex { text: &self.text, lines: Arc::clone(&self.lines) }.range(range, encoding)
+        crate::PositionIndex {
+            text: &self.text,
+            lines: Arc::clone(&self.lines),
+        }
+        .range(range, encoding)
     }
 }
 
 /// Virtual documents are shared by requests against the same selected declarations.
-pub fn declaration_document(view: &IdeSnapshot, script_name: &str) -> Option<Arc<DeclarationDocument>> {
+pub fn declaration_document(
+    view: &IdeSnapshot,
+    script_name: &str,
+) -> Option<Arc<DeclarationDocument>> {
     view.api_document(script_name)
 }
 

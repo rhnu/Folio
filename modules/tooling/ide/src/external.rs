@@ -67,7 +67,9 @@ pub fn external_declaration_symbol(
 pub(crate) fn psc_document(text: Arc<str>, dialect: PapyrusDialect) -> DeclarationDocument {
     let root = parse(&text, dialect).syntax();
     let mut names = Vec::new();
-    if let Some(script) = root.children().find(|node| node.kind() == SyntaxKind::ScriptDecl)
+    if let Some(script) = root
+        .children()
+        .find(|node| node.kind() == SyntaxKind::ScriptDecl)
         && let Some((owner, range)) = declaration_name(&script, "scriptname")
     {
         names.push((Symbol::Script(owner.clone()), range));
@@ -77,13 +79,19 @@ pub(crate) fn psc_document(text: Arc<str>, dialect: PapyrusDialect) -> Declarati
 }
 
 /// Only the root and state blocks export members. Avoid scanning statement bodies.
-fn declarations<'a>(root: &'a SyntaxNode, owner: &'a str) -> impl Iterator<Item = (Symbol, TextRange)> + 'a {
-    let state_members = root.children()
+fn declarations<'a>(
+    root: &'a SyntaxNode,
+    owner: &'a str,
+) -> impl Iterator<Item = (Symbol, TextRange)> + 'a {
+    let state_members = root
+        .children()
         .filter(|node| node.kind() == SyntaxKind::StateDecl)
         .flat_map(|state| state.children())
         .filter(|block| block.kind() == SyntaxKind::Block)
         .flat_map(|block| block.children());
-    root.children().chain(state_members).filter_map(|node| exported_member(&node, owner))
+    root.children()
+        .chain(state_members)
+        .filter_map(|node| exported_member(&node, owner))
 }
 
 /// Accessor functions and locals belong to the enclosing member.

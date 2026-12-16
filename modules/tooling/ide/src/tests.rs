@@ -63,8 +63,26 @@ fn indexed_positions_preserve_unicode_crlf_eof_and_invalid_boundaries() {
             expected
         );
     }
-    assert_eq!(index.offset(Position { line: 0, character: 9 }, PositionEncoding::Utf8), None);
-    assert_eq!(index.offset(Position { line: 1, character: 1 }, PositionEncoding::Utf8), Some(10));
+    assert_eq!(
+        index.offset(
+            Position {
+                line: 0,
+                character: 9
+            },
+            PositionEncoding::Utf8
+        ),
+        None
+    );
+    assert_eq!(
+        index.offset(
+            Position {
+                line: 1,
+                character: 1
+            },
+            PositionEncoding::Utf8
+        ),
+        Some(10)
+    );
     assert_eq!(
         index.position(4, PositionEncoding::Utf16),
         Some(Position {

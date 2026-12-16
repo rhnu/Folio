@@ -450,7 +450,8 @@ pub fn syntax_outline(text: &str, dialect: PapyrusDialect) -> Vec<DocumentSymbol
 
 /// A ready project uses the same syntax-only outline, backed by its existing parse.
 pub fn document_symbols(view: &IdeSnapshot, file: FileId) -> &[DocumentSymbol] {
-    view.outline_ref(file).map_or(&[], |outline| outline.symbols.as_slice())
+    view.outline_ref(file)
+        .map_or(&[], |outline| outline.symbols.as_slice())
 }
 
 pub(crate) fn outline(syntax: &SyntaxNode) -> Vec<DocumentSymbol> {
