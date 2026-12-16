@@ -149,7 +149,20 @@ fn fingerprint_tracks_compilation_settings_and_contents() {
     );
     assert_ne!(
         key,
-        fingerprint::command_fingerprint(&project, "compiler-a", &["new-rule".into()])
+        fingerprint::command_fingerprint(
+            &project,
+            "compiler-a",
+            &[fingerprint::DecisionKey {
+                script: "sky",
+                selection: project
+                    .context()
+                    .target
+                    .abi
+                    .select(folio_profiles::Feature::StateMethods)
+                    .expect("compiled Skyrim state methods"),
+                range: 11..14,
+            }]
+        )
     );
     loaded.source_inputs[0].text = std::sync::Arc::from("Scriptname Sky\n");
     assert_ne!(

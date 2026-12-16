@@ -9,7 +9,7 @@ fn short_circuit_edges_isolate_the_effectful_operand() {
         let expr = body.expr(
             Type::Bool,
             ExpressionKind::Binary {
-                operator,
+                operator: operator.at(span()),
                 left,
                 right,
             },

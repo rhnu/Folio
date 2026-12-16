@@ -2,9 +2,9 @@
 use folio_mir::{BasicBlock, FunctionOrigin, Terminator};
 
 use super::{
-    Decision, Diagnostic, FlagScope, Function, FunctionLowerer, LoweringError, MemberKind, MirType,
-    Outcome, Property, Script, SlotId, Symbol, TargetProfile, UserFlag, Variable, default_value,
-    flag_bits, literal, member_name, reject, target_type,
+    Diagnostic, Feature, FlagScope, Function, FunctionLowerer, LoweringError, MemberKind, MirType,
+    Property, Script, SlotId, Symbol, TargetProfile, UserFlag, Variable, default_value, flag_bits,
+    literal, member_name, reject, target_type,
 };
 
 /// Lower variable and property declarations before attaching executable bodies.
@@ -31,9 +31,7 @@ pub(super) fn lower_members(
             continue;
         };
         if matches!(member.kind, MemberKind::Function { .. })
-            && folio_mir::skyrim::STATE_METHODS
-                .iter()
-                .any(|name| member_name.eq_ignore_ascii_case(name))
+            && folio_mir::is_state_method(script.target.abi, member_name)
         {
             errors.push(reject(
                 "target.reserved-state-method",
@@ -260,14 +258,16 @@ fn lower_property(
         ),
         source: member.span,
     });
-    if read_only {
-        script.decisions.push(Decision {
-            feature: "read-only-property",
-            outcome: Outcome::Lowered {
-                rule: "constant-getter",
-            },
-            source: member.span,
-        });
+    if auto {
+        let feature = if read_only {
+            Feature::ReadOnlyProperty
+        } else {
+            Feature::AutoProperty
+        };
+        match super::select(script.target.abi, feature, member.span) {
+            Ok(decision) => script.decisions.push(decision),
+            Err(issue) => errors.push(issue),
+        }
     }
 }
 

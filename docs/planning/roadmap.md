@@ -38,7 +38,6 @@ The current scope is the Skyrim language and `skyrim-se` generation target. CK/S
 - Verify explicitly minus-prefixed high-bit hexadecimal literals and original compiler Int-to-Float handling. Unsigned full-width hex is accepted as signed 32-bit bits, supported by local SKSE PSC/PEX evidence. Direct signed literals retain signed-magnitude limits; `-0xFFFFFFFF` remains rejected. Obtain a compiled caller confirming the omitted `GameData.GetAllWeapons.weaponTypes` default: callee PEX does not retain parameter defaults.
 - Verify inherited private-field visibility and namespace interactions independently of owner-qualified storage identity. Establish which [VM representation bounds](../papyrus/runtime.md#runtime-capacities) the original loader enforces and how inheritance affects state counts.
 - Select a `.flg` import workflow only when required. Manifest definitions now carry explicit bits/scopes, but this does not establish equivalence to original compiler flag-file parsing.
-- Improve the location of remaining downstream-only rejections, including unsupported Float remainder and some global-instance cases. No approximation is emitted for these operations.
 
 ### External compatibility verification
 

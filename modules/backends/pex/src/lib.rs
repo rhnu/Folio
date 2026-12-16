@@ -9,9 +9,10 @@ use folio_diagnostics::{Diagnostic, Severity};
 use folio_format_pex::{
     PexDebugFunctionInfo, PexDebugFunctionType, PexDebugInfo, PexFile, PexFunction, PexHeader,
     PexInstruction, PexLocal, PexObject, PexOpcode, PexParameter, PexProperty, PexState,
-    PexStringId, PexUserFlag, PexValue, PexVariable, PexVersion, SKYRIM_WRITE_VERSION,
+    PexStringId, PexTarget, PexUserFlag, PexValue, PexVariable,
 };
 use folio_mir::{BinaryOp, Function, FunctionOrigin, Op, Script, SlotId, UnaryOp, Value};
+use folio_profiles::TargetAbi;
 use folio_source::{FileId, LineIndex, SourceSpan};
 
 mod instructions;
@@ -27,26 +28,20 @@ pub struct EmissionOptions {
     pub source_text: BTreeMap<FileId, Arc<str>>,
 }
 
+/// Select the same binary layout for planning, fingerprints and emission.
+pub const fn format_for(abi: TargetAbi) -> PexTarget {
+    match abi {
+        TargetAbi::SkyrimSe => PexTarget::Skyrim,
+    }
+}
+
 /// Encode one script after target legalization and MIR validation.
 ///
 /// # Errors
-/// Returns diagnostics for unsupported targets, invalid MIR, or PEX layout limits.
+/// Returns diagnostics for invalid MIR or PEX layout limits.
 pub fn emit(script: &Script, options: &EmissionOptions) -> Result<Vec<u8>, Vec<Diagnostic>> {
-    let span = tracing::debug_span!("emit_pex", script = %script.name, target = script.target.id);
+    let span = tracing::debug_span!("emit_pex", script = %script.name, target = script.target.id());
     let _entered = span.enter();
-    let target = script.target;
-    if target.id != folio_profiles::TargetProfile::skyrim_se().id
-        || PexVersion::new(target.pex_major, target.pex_minor) != SKYRIM_WRITE_VERSION
-    {
-        return Err(vec![error(
-            script.source,
-            "pex.target",
-            format!(
-                "cannot emit PEX {}.{} for {}",
-                target.pex_major, target.pex_minor, target.id
-            ),
-        )]);
-    }
     if let Err(errors) = folio_mir::validate(script) {
         return Err(errors
             .into_iter()
@@ -85,7 +80,8 @@ struct Emitter<'a> {
 
 impl<'a> Emitter<'a> {
     fn new(script: &'a Script, options: &'a EmissionOptions) -> Self {
-        let file = PexFile::new(PexHeader::skyrim(
+        let file = PexFile::new(PexHeader::new(
+            format_for(script.target.abi),
             options.compilation_time,
             &options.source_file_name,
             &options.user_name,

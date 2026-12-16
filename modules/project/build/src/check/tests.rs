@@ -58,6 +58,24 @@ fn target_checks_reject_an_out_of_range_size_at_its_literal_even_with_an_invalid
 }
 
 #[test]
+fn unsupported_remainder_reports_the_exact_operator_in_both_forms() {
+    let source = "ScriptName Root\nFunction F(Float x)\n Float y = x % 2\n x %= 2.5\nEndFunction\n";
+    let project = support::fixture(source, "Root").resolve().unwrap();
+    let snapshot = ProjectAnalysis::new().sync_project(&project).unwrap();
+    let diagnostics = check_target(&snapshot, &|| false).unwrap();
+    let mut locations = diagnostics
+        .iter()
+        .map(|issue| {
+            assert_eq!(issue.code, "target.float-remainder", "{diagnostics:?}");
+            let range = issue.primary.unwrap().range;
+            &source[range.start..range.end]
+        })
+        .collect::<Vec<_>>();
+    locations.sort_unstable();
+    assert_eq!(locations, ["%", "%="]);
+}
+
+#[test]
 fn cancelled_check_never_publishes_partial_diagnostics_and_can_retry() {
     let project = support::fixture(TOO_LARGE, "Root").resolve().unwrap();
     let snapshot = ProjectAnalysis::new().sync_project(&project).unwrap();

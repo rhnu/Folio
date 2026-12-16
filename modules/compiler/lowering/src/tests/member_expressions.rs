@@ -115,7 +115,7 @@ fn invalid_expression_type_cannot_become_a_void_temporary() {
 
 #[test]
 fn array_length_cannot_be_lowered_as_a_property_assignment() {
-    for compound in [None, Some(BinaryOperator::Add)] {
+    for compound in [None, Some(BinaryOperator::Add.at(span()))] {
         let mut body = TestBody::default();
         let length = body.literal(Type::Int, 1);
         let array = body.expr(

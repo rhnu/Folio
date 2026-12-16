@@ -4,14 +4,6 @@ use super::{
     Access, Capacity, Function, Kind, SlotId, Type, Value, Verifier, check_capacity, declarations,
     expect_type,
 };
-use crate::skyrim::STATE_METHODS;
-
-/// These methods have the same signature on every Skyrim script.
-fn state_method(name: &str) -> bool {
-    STATE_METHODS
-        .iter()
-        .any(|item| item.eq_ignore_ascii_case(name))
-}
 
 impl<'a> Verifier<'a, '_> {
     /// Is the operation addressed to an instance with a locally known layout?
@@ -40,17 +32,18 @@ impl<'a> Verifier<'a, '_> {
     }
 
     pub(super) fn method(&mut self, name: &str, receiver: &Value, dest: SlotId, args: &[Value]) {
-        let target = if self.receiver(receiver) || state_method(name) {
-            self.method_signature(name)
-        } else {
-            None
-        };
+        let target =
+            if self.receiver(receiver) || crate::is_state_method(self.script.target.abi, name) {
+                self.method_signature(name)
+            } else {
+                None
+            };
         self.call(name, target, dest, args);
     }
 
     pub(super) fn global(&mut self, script: &str, name: &str, dest: SlotId, args: &[Value]) {
         declarations::name(script, self.at, self.errors);
-        let target = if state_method(name) {
+        let target = if crate::is_state_method(self.script.target.abi, name) {
             self.issue(Kind::InvalidCall(name.into()));
             None
         } else if self.script.name.eq_ignore_ascii_case(script) {
@@ -73,7 +66,7 @@ impl<'a> Verifier<'a, '_> {
         if self.script.parent.is_empty() {
             self.issue(Kind::MissingParent);
         }
-        let target = if state_method(name) {
+        let target = if crate::is_state_method(self.script.target.abi, name) {
             self.method_signature(name)
         } else {
             None

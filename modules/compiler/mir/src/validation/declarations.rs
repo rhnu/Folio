@@ -1,12 +1,12 @@
 //! Object layout, state method ABI, and target table capacities.
-use folio_profiles::{FlagScope, PapyrusDialect};
+use folio_profiles::FlagScope;
 
 use super::{
     BTreeMap, BTreeSet, Capacity, Function, Layout, Script, SlotId, SourceSpan, Type,
     ValidationError, ValidationErrorKind as Kind, check_capacity, error, expect_type, literal_type,
     unique,
 };
-use crate::{FunctionOrigin, skyrim};
+use crate::FunctionOrigin;
 
 pub(super) fn validate<'a>(script: &'a Script, errors: &mut Vec<ValidationError>) -> Layout<'a> {
     name(&script.name, script.source, errors);
@@ -68,8 +68,9 @@ pub(super) fn value_type(
         Type::None | Type::Array(_) => false,
         Type::Object(name) => {
             identifier(name)
-                && !PapyrusDialect::Skyrim.is_primitive(name)
-                && !name.eq_ignore_ascii_case("none")
+                && ![Type::Int, Type::Float, Type::Bool, Type::String, Type::None]
+                    .iter()
+                    .any(|primitive| name.eq_ignore_ascii_case(&primitive.spelling()))
         },
         Type::Int | Type::Bool | Type::Float | Type::String => true,
     };
@@ -146,13 +147,14 @@ fn fields(script: &Script, layout: &mut Layout<'_>, errors: &mut Vec<ValidationE
 }
 
 fn flags(script: &Script, errors: &mut Vec<ValidationError>) {
-    let standard = PapyrusDialect::Skyrim.standard_flags();
+    let dialect = script.target.abi.flag_dialect();
+    let standard = dialect.standard_flags();
     let mut names = BTreeSet::new();
     let mut mask = 0u32;
     for (flag, bit) in &script.flag_table {
         unique(&mut names, flag, script.source, errors);
         let bit_mask = 1u32.checked_shl(u32::from(*bit)).unwrap_or(0);
-        if !PapyrusDialect::Skyrim.is_identifier(flag)
+        if !dialect.is_identifier(flag)
             || *bit > script.target.max_user_flag_bit
             || bit_mask == 0
             || bit_mask & mask != 0
@@ -257,8 +259,8 @@ fn properties<'a>(script: &'a Script, layout: &mut Layout<'a>, errors: &mut Vec<
 /// Both generated implementations are required, independent of their order.
 /// A source function with the same name cannot substitute for either one.
 fn state_methods(script: &Script, errors: &mut Vec<ValidationError>) {
-    let expected = skyrim::state_methods(script.source);
-    let mut present = [false; skyrim::STATE_METHODS.len()];
+    let expected = crate::state_methods(script.target.abi, script.source);
+    let mut present = expected.each_ref().map(|_| false);
     for function in &script.functions {
         if let Some(index) = expected
             .iter()

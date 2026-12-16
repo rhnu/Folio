@@ -4,7 +4,7 @@ use folio_source::{FileId, SourceSpan, TextRange};
 
 use crate::{
     BasicBlock, Function, FunctionOrigin, Instruction, Local, Op, Script, Terminator, Type, Value,
-    skyrim,
+    state_methods,
 };
 
 pub(crate) fn source() -> SourceSpan {
@@ -25,7 +25,7 @@ pub(crate) fn script() -> Script {
         variables: vec![],
         external_slots: vec![],
         properties: vec![],
-        functions: skyrim::state_methods(source()).into(),
+        functions: state_methods(folio_profiles::TargetAbi::SkyrimSe, source()).into(),
         state_names: vec![],
         source: source(),
         decisions: vec![],

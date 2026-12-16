@@ -1,10 +1,10 @@
 //! Shared function lowering state, lifecycle, and MIR allocation.
-use folio_hir::{BinaryOperator, ExprId, MemberNamespace};
+use folio_hir::{BinaryOperator, BinaryOperatorToken, ExprId, MemberNamespace};
 use folio_mir::{FunctionOrigin, Terminator};
 
 use super::{
-    BTreeSet, BinaryOp, Decision, Diagnostic, ExpressionFact, ExpressionKind, FlagScope, Function,
-    HashMap, Local, LoweringError, MemberFact, MemberKind, MirType, Op, Outcome, SlotId,
+    BTreeSet, BinaryOp, Decision, Diagnostic, ExpressionFact, ExpressionKind, Feature, FlagScope,
+    Function, HashMap, Local, LoweringError, MemberFact, MemberKind, MirType, Op, SlotId,
     SourceSpan, Statement, Symbol, TargetProfile, Type, UnaryOp, UserFlag, Value, flag_bits,
     literal, member_name, reject, target_type,
 };
@@ -197,6 +197,32 @@ impl<'a> FunctionLowerer<'a> {
 
     fn issue(&mut self, code: &str, message: impl Into<String>, span: SourceSpan) {
         self.errors.push(reject(code, message, span));
+    }
+
+    fn select(&mut self, feature: Feature, span: SourceSpan) -> Option<()> {
+        let decision = super::select(self.target.abi, feature, span)
+            .map_err(|issue| self.errors.push(issue))
+            .ok()?;
+        self.decisions.push(decision);
+        Some(())
+    }
+
+    fn binary(&mut self, operator: BinaryOperatorToken, ty: &Type, code: &str) -> Option<BinaryOp> {
+        if operator.kind == BinaryOperator::Remainder {
+            match ty {
+                Type::Int => self.select(Feature::IntegerRemainder, operator.span)?,
+                Type::Float => self.select(Feature::FloatRemainder, operator.span)?,
+                _ => {},
+            }
+        }
+        binary_op(operator.kind, ty).or_else(|| {
+            self.issue(
+                code,
+                format!("unsupported {:?} operator for {ty:?}", operator.kind),
+                operator.span,
+            );
+            None
+        })
     }
 
     fn emit(&mut self, op: Op, source: SourceSpan) { self.flow.emit(op, source); }

@@ -114,7 +114,7 @@ fn visit_condition(body: &Body, id: ExprId, config: &LintConfig, output: &mut Ve
             left,
             right,
         } => {
-            if *operator == BinaryOperator::NotEqual
+            if operator.kind == BinaryOperator::NotEqual
                 && ((none_literal(&body[*left]) && matches!(body[*right].ty, Type::Script(_)))
                     || (none_literal(&body[*right]) && matches!(body[*left].ty, Type::Script(_))))
                 && let Some(severity) = config.prefer_truthy_none_check

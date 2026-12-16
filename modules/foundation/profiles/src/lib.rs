@@ -1,8 +1,10 @@
 //! Validated source language rules and generation targets, independent of projects.
 
+mod capabilities;
 mod flags;
 mod papyrus;
 
+pub use capabilities::{Feature, Implementation, Rewrite, Selection, Unsupported};
 pub use flags::{FlagScope, StandardFlag, UserFlag, UserFlagError};
 pub use papyrus::PapyrusDialect;
 
@@ -14,12 +16,17 @@ pub enum MemberNamespace {
     Variable,
 }
 
+/// The runtime contract selected by a project. The PEX backend maps it to a codec layout.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TargetAbi {
+    SkyrimSe,
+}
+
 /// A VM and ABI contract independent of installed SDK declarations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct TargetProfile {
-    pub id: &'static str,
-    pub pex_major: u8,
-    pub pex_minor: u8,
+    pub abi: TargetAbi,
     pub max_array_length: u32,
     /// Local state table capacity, including the implicit empty state.
     pub max_states: usize,
@@ -40,9 +47,7 @@ impl TargetProfile {
     /// Skyrim Special Edition uses the Skyrim Papyrus ABI and PEX 3.2 layout.
     pub const fn skyrim_se() -> Self {
         Self {
-            id: "skyrim-se",
-            pex_major: 3,
-            pex_minor: 2,
+            abi: TargetAbi::SkyrimSe,
             max_array_length: 128,
             max_states: 128,
             max_variables: 1023,
@@ -56,16 +61,22 @@ impl TargetProfile {
         }
     }
 
+    pub const fn id(&self) -> &'static str {
+        match self.abi {
+            TargetAbi::SkyrimSe => "skyrim-se",
+        }
+    }
+
     /// Resolve only targets with an implemented code generator.
     pub fn from_name(name: &str) -> Option<Self> {
         let skyrim = Self::skyrim_se();
-        name.eq_ignore_ascii_case(skyrim.id).then_some(skyrim)
+        name.eq_ignore_ascii_case(skyrim.id()).then_some(skyrim)
     }
 
     /// Only source and target pairs with a complete lowering may be selected.
-    pub fn accepts(&self, dialect: PapyrusDialect) -> bool {
-        match dialect {
-            PapyrusDialect::Skyrim => self.id == Self::skyrim_se().id,
+    pub const fn accepts(&self, dialect: PapyrusDialect) -> bool {
+        match (self.abi, dialect) {
+            (TargetAbi::SkyrimSe, PapyrusDialect::Skyrim) => true,
         }
     }
 }

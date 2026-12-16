@@ -46,3 +46,30 @@ fn identity_follows_the_revision_and_target_limits() {
         command_fingerprint(&changed.resolve().unwrap(), "compiler", &[])
     );
 }
+
+#[test]
+fn target_decisions_use_script_identity_and_offsets_independent_of_file_ids() {
+    use folio_profiles::Feature;
+    use folio_source::{FileId, SourceSpan, TextRange};
+    let project = support::fixture("ScriptName Sky\n", "Sky")
+        .resolve()
+        .unwrap();
+    let key = |file, name: &str, feature| {
+        let decision = folio_mir::Decision {
+            selection: project.context().target.abi.select(feature).unwrap(),
+            source: SourceSpan {
+                file: FileId(file),
+                range: TextRange { start: 11, end: 14 },
+            },
+        };
+        command_fingerprint(
+            &project,
+            "compiler",
+            &[super::DecisionKey::new(name, &decision)],
+        )
+    };
+    let original = key(1, "sky", Feature::StateMethods);
+    assert_eq!(original, key(9, "sky", Feature::StateMethods));
+    assert_ne!(original, key(1, "other", Feature::StateMethods));
+    assert_ne!(original, key(1, "sky", Feature::ParentDispatch));
+}

@@ -238,7 +238,7 @@ fn language_and_target_are_resolved_once_at_their_source_positions() {
     let mixed = MINIMAL.replace("skyrim", "Skyrim");
     let manifest = parse("folio.toml", &mixed).unwrap();
     assert_eq!(manifest.compilation.dialect.as_str(), "skyrim");
-    assert_eq!(manifest.compilation.target.id, "skyrim-se");
+    assert_eq!(manifest.compilation.target.id(), "skyrim-se");
     for (name, unsupported) in [
         ("\"skyrim\"", "\"future\""),
         ("\"skyrim-se\"", "\"future-target\""),

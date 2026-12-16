@@ -141,7 +141,7 @@ impl CheckReport {
             .collect();
         Self {
             schema: 1,
-            target: snapshot.project().context().target.id.to_owned(),
+            target: snapshot.project().context().target.id().to_owned(),
             diagnostics,
         }
     }

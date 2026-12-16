@@ -16,7 +16,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     ProjectAnalysisView, ProjectSnapshot, check,
-    fingerprint::{command_fingerprint, unit_fingerprint},
+    fingerprint::{DecisionKey, command_fingerprint, unit_fingerprint},
     output::{
         self, ArtifactRecord, CacheDecision, ExternalRecord, OutputError, SuccessRecord, UnitRecord,
     },
@@ -76,8 +76,38 @@ impl From<OutputError> for BuildError {
 struct TargetPlan {
     project: ProjectPlan,
     scripts: BTreeMap<String, (FileId, folio_mir::Script)>,
-    decisions: Vec<String>,
     diagnostics: Vec<Diagnostic>,
+}
+
+impl TargetPlan {
+    fn decision_keys(&self) -> Vec<DecisionKey<'_>> {
+        self.scripts
+            .iter()
+            .flat_map(|(name, (_, mir))| {
+                mir.decisions
+                    .iter()
+                    .map(move |decision| DecisionKey::new(name, decision))
+            })
+            .collect()
+    }
+
+    fn matches_output(&self, previous: &SuccessRecord, command_key: &str) -> bool {
+        previous.output == self.project.output
+            && previous.units.len() == self.project.units.len()
+            && previous
+                .units
+                .iter()
+                .zip(&self.project.units)
+                .all(|(record, planned)| {
+                    record.unit_id == planned.id
+                        && record.fingerprint == unit_fingerprint(command_key, planned)
+                        && record
+                            .artifacts
+                            .iter()
+                            .map(|artifact| &artifact.path)
+                            .eq(planned.scripts.iter().map(|script| &script.artifact_path))
+                })
+    }
 }
 
 fn target_plan(
@@ -85,17 +115,7 @@ fn target_plan(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<TargetPlan, BuildError> {
     let mut scripts = BTreeMap::new();
-    let mut decisions = Vec::new();
     let (project, diagnostics) = check::analyze(snapshot, cancelled, |script, file, mir| {
-        for decision in &mir.decisions {
-            decisions.push(format!(
-                "{script}:{}:{:?}:{}:{}",
-                decision.feature,
-                decision.outcome,
-                decision.source.range.start,
-                decision.source.range.end
-            ));
-        }
         scripts.insert(script.to_owned(), (file, mir));
     })?;
     if diagnostics
@@ -107,7 +127,6 @@ fn target_plan(
     Ok(TargetPlan {
         project,
         scripts,
-        decisions,
         diagnostics,
     })
 }
@@ -126,7 +145,7 @@ fn verify_current_inputs(
     project_root: &Path,
     project: &ResolvedProject,
     compiler_identity: &str,
-    decisions: &[String],
+    decisions: &[DecisionKey<'_>],
     command_key: &str,
 ) -> Result<(), BuildError> {
     let loaded = project.loaded();
@@ -229,7 +248,7 @@ pub fn prepare_success(
 ///
 /// # Panics
 /// Panics if a build unit lacks its root package version or a package source identity cannot be serialized.
-#[tracing::instrument(name = "project.build", skip_all, fields(package = %snapshot.project().metadata().root.name, target = snapshot.project().context().target.id, revision = snapshot.view().analysis.generation()))]
+#[tracing::instrument(name = "project.build", skip_all, fields(package = %snapshot.project().metadata().root.name, target = snapshot.project().context().target.id(), revision = snapshot.view().analysis.generation()))]
 pub fn build_project(
     snapshot: &ProjectSnapshot,
     compiler_identity: &str,
@@ -249,33 +268,20 @@ pub fn build_project(
     if cancelled.load(Ordering::Relaxed) {
         return Err(BuildError::Cancelled);
     }
-    let command_key = command_fingerprint(project, compiler_identity, &target.decisions);
+    let decisions = target.decision_keys();
+    let command_key = command_fingerprint(project, compiler_identity, &decisions);
     let (build_root, cache_root) = output::managed_paths(project_root)?;
     let _lock = output::BuildLock::acquire(&build_root)?;
     let prior = output::read_index(&build_root)?;
     if let Some(previous) = &prior.result
-        && previous.output == metadata.output
-        && previous.units.len() == target.project.units.len()
-        && previous
-            .units
-            .iter()
-            .zip(&target.project.units)
-            .all(|(record, planned)| {
-                record.unit_id == planned.id
-                    && record.fingerprint == unit_fingerprint(&command_key, planned)
-                    && record
-                        .artifacts
-                        .iter()
-                        .map(|artifact| &artifact.path)
-                        .eq(planned.scripts.iter().map(|script| &script.artifact_path))
-            })
+        && target.matches_output(previous, &command_key)
         && output::verify_published(project_root, previous)?
     {
         verify_current_inputs(
             project_root,
             project,
             compiler_identity,
-            &target.decisions,
+            &decisions,
             &command_key,
         )?;
         // Carrier relocation can preserve the API and PEX while changing provenance.
@@ -321,7 +327,7 @@ pub fn build_project(
         project_root,
         project,
         compiler_identity,
-        &target.decisions,
+        &decisions,
         &command_key,
     )?;
     if cancelled.load(Ordering::Relaxed) {

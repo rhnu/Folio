@@ -3,8 +3,8 @@ use folio_hir::{MemberNamespace, UnaryOperator};
 use folio_mir::{SlotId, Terminator};
 
 use super::{
-    BinaryOperator, Decision, ExprId, ExpressionFact, ExpressionKind, FunctionLowerer, Op, Outcome,
-    Symbol, Type, UnaryOp, Value, binary_op, literal, target_type,
+    BinaryOperator, BinaryOperatorToken, ExprId, ExpressionFact, ExpressionKind, Feature,
+    FunctionLowerer, Op, Symbol, Type, UnaryOp, Value, literal, target_type,
 };
 
 impl FunctionLowerer<'_> {
@@ -64,7 +64,7 @@ impl FunctionLowerer<'_> {
                 operator,
                 left,
                 right,
-            } if matches!(operator, BinaryOperator::And | BinaryOperator::Or) => {
+            } if matches!(operator.kind, BinaryOperator::And | BinaryOperator::Or) => {
                 self.short_circuit_expression(expr, *operator, *left, *right)?
             },
             ExpressionKind::Binary {
@@ -88,6 +88,7 @@ impl FunctionLowerer<'_> {
             },
             ExpressionKind::ArrayLength { array, .. } => {
                 let array = self.expr(*array)?;
+                self.select(Feature::ArrayLength, expr.span)?;
                 let dest = self.temp(&Type::Int, expr.span)?;
                 self.emit(Op::ArrayLength { dest, array }, expr.span);
                 Value::Slot(dest)
@@ -125,13 +126,7 @@ impl FunctionLowerer<'_> {
             }
             let dest = self.temp(target, expr.span)?;
             self.emit(Op::Cast(dest, value), expr.span);
-            self.decisions.push(Decision {
-                feature: "implicit-conversion",
-                outcome: Outcome::Lowered {
-                    rule: "explicit-cast",
-                },
-                source: expr.span,
-            });
+            self.select(Feature::ImplicitConversion, expr.span)?;
             Some(Value::Slot(dest))
         } else {
             Some(value)
@@ -147,11 +142,7 @@ impl FunctionLowerer<'_> {
     ) -> Option<Value> {
         Some({
             if operator == UnaryOperator::Positive {
-                self.decisions.push(Decision {
-                    feature: "unary-plus",
-                    outcome: Outcome::Lowered { rule: "identity" },
-                    source: expr.span,
-                });
+                self.select(Feature::UnaryPlus, expr.span)?;
             }
             let signed_literal = if operator == UnaryOperator::Negative && expr.ty == Type::Int {
                 match &self.body[operand].kind {
@@ -214,7 +205,7 @@ impl FunctionLowerer<'_> {
     fn short_circuit_expression(
         &mut self,
         expr: &ExpressionFact,
-        operator: BinaryOperator,
+        operator: BinaryOperatorToken,
         left: ExprId,
         right: ExprId,
     ) -> Option<Value> {
@@ -224,7 +215,7 @@ impl FunctionLowerer<'_> {
             self.emit(Op::Assign(dest, left_value), self.body[left].span);
             let right_block = self.flow.reserve();
             let end = self.flow.reserve();
-            let (when_true, when_false) = if operator == BinaryOperator::Or {
+            let (when_true, when_false) = if operator.kind == BinaryOperator::Or {
                 (end, right_block)
             } else {
                 (right_block, end)
@@ -242,13 +233,7 @@ impl FunctionLowerer<'_> {
             self.emit(Op::Assign(dest, right_value), self.body[right].span);
             self.flow.terminate(Terminator::Goto(end), expr.span);
             self.flow.enter(end);
-            self.decisions.push(Decision {
-                feature: "short-circuit-boolean",
-                outcome: Outcome::Lowered {
-                    rule: "conditional-branch",
-                },
-                source: expr.span,
-            });
+            self.select(Feature::ShortCircuitBoolean, operator.span)?;
             Value::Slot(dest)
         })
     }
@@ -257,7 +242,7 @@ impl FunctionLowerer<'_> {
     fn binary_expression(
         &mut self,
         expr: &ExpressionFact,
-        operator: BinaryOperator,
+        operator: BinaryOperatorToken,
         left: ExprId,
         right: ExprId,
     ) -> Option<Value> {
@@ -266,14 +251,7 @@ impl FunctionLowerer<'_> {
             let operand_ty = self.body[left].result_type();
             let left_value = self.capture(left_value, operand_ty, self.body[left].span)?;
             let right_value = self.expr(right)?;
-            let Some(op) = binary_op(operator, operand_ty) else {
-                self.issue(
-                    "target.binary-operator",
-                    format!("unsupported binary operator {operator:?}"),
-                    expr.span,
-                );
-                return None;
-            };
+            let op = self.binary(operator, operand_ty, "target.binary-operator")?;
             let dest = self.temp(&expr.ty, expr.span)?;
             self.emit(
                 Op::Binary {
@@ -284,7 +262,7 @@ impl FunctionLowerer<'_> {
                 },
                 expr.span,
             );
-            if operator == BinaryOperator::NotEqual {
+            if operator.kind == BinaryOperator::NotEqual {
                 let inverted = self.temp(&Type::Bool, expr.span)?;
                 self.emit(
                     Op::Unary {
@@ -340,6 +318,7 @@ impl FunctionLowerer<'_> {
                 );
                 return None;
             }
+            self.select(Feature::ArrayCreation, expr.span)?;
             let dest = self.temp(&expr.ty, expr.span)?;
             self.emit(
                 Op::ArrayCreate {

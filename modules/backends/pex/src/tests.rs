@@ -22,7 +22,7 @@ fn script() -> Script {
         variables: vec![],
         external_slots: vec![],
         properties: vec![],
-        functions: Vec::from(folio_mir::skyrim::state_methods(source())),
+        functions: Vec::from(folio_mir::state_methods(TargetAbi::SkyrimSe, source())),
         state_names: vec![],
         source: source(),
         decisions: vec![],
@@ -55,12 +55,13 @@ fn decoded(script: &Script) -> PexFile {
 }
 
 #[test]
-fn read_only_format_versions_are_rejected_for_output() {
-    let mut input = script();
-    input.target.pex_minor = 1;
-    let errors = emit(&input, &EmissionOptions::default()).unwrap_err();
-    assert_eq!(errors[0].code, "pex.target");
-    assert_eq!(errors[0].primary, Some(input.source));
+fn skyrim_se_emits_the_skyrim_layout_at_version_3_2() {
+    use folio_format_pex::PexVersion;
+    let output = decoded(&script());
+    let header = output.header();
+    assert_eq!(header.target(), PexTarget::Skyrim);
+    assert_eq!(header.pex_version(), PexVersion::new(3, 2));
+    assert!(header.target().supports_pex_version(PexVersion::new(3, 1)));
 }
 
 #[test]

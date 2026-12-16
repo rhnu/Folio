@@ -317,7 +317,8 @@ impl Scope<'_> {
             SyntaxKind::OrOr => BinaryOperator::Or,
             _ => return None,
         };
-        let ty = self.binary_type(operator, left, right, location);
+        let operator = operator.at(token_span(self.file, &token));
+        let ty = self.binary_type(operator.kind, left, right, operator.span);
         Some((
             ty,
             None,

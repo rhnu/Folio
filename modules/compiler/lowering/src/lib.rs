@@ -5,14 +5,25 @@ use std::collections::{BTreeSet, HashMap};
 use folio_diagnostics::{Diagnostic, Severity};
 use folio_hir::{ExpressionFact, ExpressionKind, MemberFact, MemberKind, Statement, Symbol, Type};
 use folio_mir::{
-    BinaryOp, Decision, ExternalSlot, Function, Local, Op, Outcome, Property, Script, SlotId,
+    BinaryOp, Decision, ExternalSlot, Function, Local, Op, Property, Script, SlotId,
     Type as MirType, UnaryOp, Value, Variable,
 };
-use folio_profiles::{FlagScope, TargetProfile, UserFlag};
+use folio_profiles::{Feature, FlagScope, TargetAbi, TargetProfile, Unsupported, UserFlag};
 use folio_source::SourceSpan;
 
 fn reject(code: &str, message: impl Into<String>, source: SourceSpan) -> Diagnostic {
     Diagnostic::new(code, Severity::Error, message).at(source)
+}
+
+fn select(abi: TargetAbi, feature: Feature, source: SourceSpan) -> Result<Decision, Diagnostic> {
+    match abi.select(feature) {
+        Ok(selection) => Ok(Decision { selection, source }),
+        Err(Unsupported::FloatRemainder) => Err(reject(
+            "target.float-remainder",
+            "Skyrim supports remainder only for two Int operands",
+            source,
+        )),
+    }
 }
 
 fn target_type(ty: &Type) -> Option<MirType> {
@@ -113,7 +124,7 @@ pub fn lower_script(
 /// Returns cancellation or the complete diagnostics for a rejected script.
 #[tracing::instrument(skip_all, fields(
     script = source.name.as_ref().map_or("<missing>", |name| name.text.as_str()),
-    target = target.id
+    target = target.id()
 ))]
 pub fn try_lower_script(
     source: &folio_hir::Script,
@@ -129,12 +140,13 @@ pub fn try_lower_script(
         errors.push(Diagnostic::new(
             "target.unimplemented",
             Severity::Error,
-            format!("no backend for {}", target.id),
+            format!("no backend for {}", target.id()),
         ));
         return Err(LoweringError::Rejected(errors));
     }
-    let definitions = source
-        .dialect
+    let definitions = target
+        .abi
+        .flag_dialect()
         .standard_flags()
         .iter()
         .map(|flag| UserFlag {
@@ -210,6 +222,8 @@ fn script_header(
             name.span,
         )]));
     };
+    let methods = select(target.abi, Feature::StateMethods, name.span)
+        .map_err(|issue| LoweringError::Rejected(vec![issue]))?;
     Ok(Script {
         target,
         flag_table,
@@ -233,14 +247,14 @@ fn script_header(
         variables: Vec::new(),
         external_slots: external_slots(source, errors),
         properties: Vec::new(),
-        functions: Vec::from(folio_mir::skyrim::state_methods(name.span)),
+        functions: Vec::from(folio_mir::state_methods(target.abi, name.span)),
         state_names: source
             .states
             .iter()
             .map(|state| state.name.clone())
             .collect(),
         source: name.span,
-        decisions: Vec::new(),
+        decisions: vec![methods],
     })
 }
 

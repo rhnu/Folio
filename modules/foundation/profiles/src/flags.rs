@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::PapyrusDialect;
+use crate::{PapyrusDialect, TargetAbi};
 
 /// A declaration category for metadata flags.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -87,6 +87,15 @@ impl std::fmt::Display for UserFlagError {
 }
 
 impl std::error::Error for UserFlagError {}
+
+impl TargetAbi {
+    /// The receiving VM fixes the standard flag slots and the names in its flag table.
+    pub const fn flag_dialect(self) -> PapyrusDialect {
+        match self {
+            Self::SkyrimSe => PapyrusDialect::Skyrim,
+        }
+    }
+}
 
 impl PapyrusDialect {
     pub const fn standard_flags(self) -> &'static [StandardFlag] {

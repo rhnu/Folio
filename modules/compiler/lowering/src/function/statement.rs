@@ -3,8 +3,8 @@ use folio_hir::{Place as BoundPlace, StmtId};
 use folio_mir::Terminator;
 
 use super::{
-    BinaryOperator, Decision, ExprId, ExpressionFact, ExpressionKind, FunctionLowerer, Op, Outcome,
-    SlotId, SourceSpan, Statement, Type, Value, binary_op, literal,
+    BinaryOperatorToken, ExprId, ExpressionFact, ExpressionKind, Feature, FunctionLowerer, Op,
+    SlotId, SourceSpan, Statement, Type, Value, literal,
 };
 
 /// The address of a place after evaluating its receiver and index, if any.
@@ -164,7 +164,7 @@ impl FunctionLowerer<'_> {
         span: SourceSpan,
         target: &ExpressionFact,
         value: ExprId,
-        compound: Option<BinaryOperator>,
+        compound: Option<BinaryOperatorToken>,
     ) {
         let place = self.evaluate_place(target, true);
         let Some(place) = place else {
@@ -193,32 +193,25 @@ impl FunctionLowerer<'_> {
             let Some(dest) = self.temp(&target.ty, target.span) else {
                 return;
             };
-            if let Some(binary) = binary_op(operator, &target.ty) {
-                self.emit(
-                    Op::Binary {
-                        operator: binary,
-                        dest,
-                        left: prior,
-                        right: result,
-                    },
-                    span,
-                );
-                result = Value::Slot(dest);
-                self.decisions.push(Decision {
-                    feature: "compound-assignment",
-                    outcome: Outcome::Lowered {
-                        rule: "read-compute-write",
-                    },
-                    source: span,
-                });
-            } else {
-                self.issue(
-                    "target.compound-operator",
-                    format!("unsupported compound operator {operator:?}"),
-                    span,
-                );
+            let Some(binary) = self.binary(operator, &target.ty, "target.compound-operator") else {
+                return;
+            };
+            if self
+                .select(Feature::CompoundAssignment, operator.span)
+                .is_none()
+            {
                 return;
             }
+            self.emit(
+                Op::Binary {
+                    operator: binary,
+                    dest,
+                    left: prior,
+                    right: result,
+                },
+                operator.span,
+            );
+            result = Value::Slot(dest);
         }
         match place {
             Place::Constant(_) => self.issue(

@@ -18,6 +18,8 @@ Salsa reuses queries within a process; the disk cache reuses artifacts across pr
 
 Disk fingerprints cover compiler identity, root source text, normalized APIs of selected declarations, dependency entry order and provider selection, target rules, user flags, and settings that affect output. Parameter defaults and unknown API facts are part of the declaration API digest.
 
+The [command fingerprint](../../modules/project/build/src/fingerprint.rs) includes the target ABI and limits, PEX game ID and write version, and structured feature selections in script-key order. Each selection carries the operation, the selected representation and byte range within its script. Internal file numbers, diagnostic text and Rust debug formatting are outside this identity.
+
 Configured user flags contribute their names, explicit or allocated bit indexes, and declaration scopes to semantic identity. Allocation is deterministic, reserves the standard Hidden/Conditional bits, and checks names, scopes, and bit conflicts before generation. Lowering carries the complete flag table in MIR alongside the masks. MIR validation checks for conflicting definitions and uses of undefined bits before the backend writes the table.
 
 Provenance labels, historical source locations, declaration documentation, carrier encoding, semantically irrelevant script or member ordering, and absolute host paths are excluded from the API digest. Root source text still contributes in full. Invalidation remains conservative: one changed semantic input may rebuild the entire build instance. Corrupt cache entries or mismatched digests are discarded and rebuilt.

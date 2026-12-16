@@ -44,7 +44,7 @@ fn comparison(nodes: &mut BodyNodes, ty: Type, reversed: bool, start: usize) -> 
     nodes.push_expr(value(
         Type::Bool,
         ExpressionKind::Binary {
-            operator: BinaryOperator::NotEqual,
+            operator: BinaryOperator::NotEqual.at(at(start)),
             left,
             right,
         },

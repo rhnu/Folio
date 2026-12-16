@@ -25,7 +25,10 @@ fn script(ops: Vec<Op>) -> Script {
         variables: vec![],
         properties: vec![],
         functions: {
-            let mut functions = Vec::from(folio_mir::skyrim::state_methods(source(0)));
+            let mut functions = Vec::from(folio_mir::state_methods(
+                folio_profiles::TargetAbi::SkyrimSe,
+                source(0),
+            ));
             functions.push(Function {
                 name: "Run".into(),
                 state: String::new(),

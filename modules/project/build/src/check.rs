@@ -32,7 +32,7 @@ pub(crate) fn analyze(
     let context = project.context();
     let view = snapshot.view();
     tracing::debug!(
-        target = context.target.id,
+        target = context.target.id(),
         dialect = context.dialect.as_str(),
         fill_missing_arguments = context.fill_missing_arguments,
         debug_info = context.build.debug_info,

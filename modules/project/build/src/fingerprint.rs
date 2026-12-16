@@ -4,7 +4,26 @@ use folio_project_model::SourceId;
 use folio_project_resolve::ResolvedProject;
 
 /// Bump when key inputs or cache representation change.
-pub const CACHE_SCHEMA: u32 = 7;
+pub const CACHE_SCHEMA: u32 = 8;
+
+/// Use a logical script key and byte range. File IDs belong to a single analysis view.
+#[derive(serde::Serialize)]
+pub struct DecisionKey<'a> {
+    pub script: &'a str,
+    pub selection: folio_profiles::Selection,
+    pub range: std::ops::Range<usize>,
+}
+
+impl<'a> DecisionKey<'a> {
+    pub fn new(script: &'a str, decision: &folio_mir::Decision) -> Self {
+        let span = decision.source.range;
+        Self {
+            script,
+            selection: decision.selection,
+            range: span.start..span.end,
+        }
+    }
+}
 
 /// Logical provider identity excludes host paths, carrier bytes and provenance.
 fn occurrence(source: &SourceId) -> Option<usize> {
@@ -23,7 +42,7 @@ fn occurrence(source: &SourceId) -> Option<usize> {
 pub fn command_fingerprint(
     project: &ResolvedProject,
     compiler_identity: &str,
-    target_decisions: &[String],
+    target_decisions: &[DecisionKey<'_>],
 ) -> String {
     let loaded = project.loaded();
     let root = &loaded.root.manifest;
@@ -72,12 +91,15 @@ pub fn command_fingerprint(
             )
         })
         .collect::<Vec<_>>();
+    let format = folio_backend_pex::format_for(context.target.abi);
+    let version = format.pex_version();
     let settings = (
         &root.name,
         &root.version,
         &root.source_path.value,
         context.dialect.as_str(),
         context.target,
+        (format.pex_game_id(), version.major(), version.minor()),
         &context.user_flags,
         context.fill_missing_arguments,
         &context.build,

@@ -65,7 +65,7 @@ fn consumes_generated_binary_operands_without_extra_copies() {
     let sum = body.expr(
         Type::Int,
         ExpressionKind::Binary {
-            operator: BinaryOperator::Add,
+            operator: BinaryOperator::Add.at(at()),
             left,
             right,
         },
@@ -186,7 +186,7 @@ fn string_addition_casts_numeric_operand_before_concat() {
         let concat = body.expr(
             Type::String,
             ExpressionKind::Binary {
-                operator: BinaryOperator::Add,
+                operator: BinaryOperator::Add.at(at()),
                 left,
                 right,
             },
@@ -210,7 +210,7 @@ fn short_circuit_preserves_result_and_skips_only_the_unselected_rhs() {
         let result = body.expr(
             Type::Bool,
             ExpressionKind::Binary {
-                operator,
+                operator: operator.at(at()),
                 left,
                 right,
             },
@@ -269,7 +269,7 @@ fn preserves_left_value_before_a_rhs_call_changes_its_storage() {
     let sum = body.expr(
         Type::Int,
         ExpressionKind::Binary {
-            operator: BinaryOperator::Add,
+            operator: BinaryOperator::Add.at(at()),
             left,
             right,
         },
@@ -294,7 +294,7 @@ fn compound_assignment_uses_old_value_before_rhs_side_effect() {
                 span: at(),
                 target,
                 value,
-                compound: Some(BinaryOperator::Add),
+                compound: Some(BinaryOperator::Add.at(at())),
             },
             Statement::Return {
                 span: at(),
@@ -321,7 +321,7 @@ fn string_compound_assignment_casts_numeric_rhs() {
                 span: at(),
                 target,
                 value,
-                compound: Some(BinaryOperator::Add),
+                compound: Some(BinaryOperator::Add.at(at())),
             },
             Statement::Return {
                 span: at(),
@@ -373,7 +373,7 @@ fn inequality_inverts_comparison() {
         let comparison = body.expr(
             Type::Bool,
             ExpressionKind::Binary {
-                operator: BinaryOperator::NotEqual,
+                operator: BinaryOperator::NotEqual.at(at()),
                 left,
                 right,
             },

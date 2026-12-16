@@ -4,7 +4,7 @@ mod common;
 use common::{function, script, source};
 use folio_mir::{
     BasicBlock, ExternalSlot, Function, FunctionOrigin, Instruction, Local, Op, Property, Script,
-    SlotId, Terminator, Type, ValidationErrorKind, Value, skyrim, validate,
+    SlotId, Terminator, Type, ValidationErrorKind, Value, state_methods, validate,
 };
 
 #[test]

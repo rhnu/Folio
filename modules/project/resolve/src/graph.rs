@@ -128,7 +128,7 @@ pub fn resolve(
     let metadata = Metadata {
         schema: METADATA_SCHEMA,
         root: root_id,
-        target: manifest.compilation.target.id.into(),
+        target: manifest.compilation.target.id().into(),
         profile: manifest.compilation.build.profile.clone(),
         fill_missing_arguments: manifest.compilation.fill_missing_arguments,
         debug_info: manifest.compilation.build.debug_info,
@@ -230,7 +230,7 @@ fn resolve_dependencies(
         });
         requirements.push(ExternalRequirement {
             package: id.clone(),
-            target: manifest.compilation.target.id.into(),
+            target: manifest.compilation.target.id().into(),
             abi: dependency.profile.clone(),
             reason: "dependency API requires an external runtime".into(),
         });

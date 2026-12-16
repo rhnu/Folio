@@ -135,13 +135,16 @@ impl Scope<'_> {
         let compound = node
             .children_with_tokens()
             .filter_map(rowan::NodeOrToken::into_token)
-            .find_map(|token| match token.kind() {
-                SyntaxKind::PlusEq => Some(BinaryOperator::Add),
-                SyntaxKind::MinusEq => Some(BinaryOperator::Subtract),
-                SyntaxKind::StarEq => Some(BinaryOperator::Multiply),
-                SyntaxKind::SlashEq => Some(BinaryOperator::Divide),
-                SyntaxKind::PercentEq => Some(BinaryOperator::Remainder),
-                _ => None,
+            .find_map(|token| {
+                let operator = match token.kind() {
+                    SyntaxKind::PlusEq => BinaryOperator::Add,
+                    SyntaxKind::MinusEq => BinaryOperator::Subtract,
+                    SyntaxKind::StarEq => BinaryOperator::Multiply,
+                    SyntaxKind::SlashEq => BinaryOperator::Divide,
+                    SyntaxKind::PercentEq => BinaryOperator::Remainder,
+                    _ => return None,
+                };
+                Some(operator.at(token_span(self.file, &token)))
             });
         let access = if compound.is_some() {
             Access::Update
@@ -164,7 +167,7 @@ impl Scope<'_> {
             return Statement::Error(at);
         }
         if let Some(operator) = compound {
-            let result = self.binary_type(operator, target, value, at);
+            let result = self.binary_type(operator.kind, target, value, operator.span);
             if !assignable(self.world, &result, &target_ty) {
                 self.issue(
                     "semantic.assignment-type",

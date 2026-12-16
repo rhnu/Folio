@@ -2,7 +2,9 @@
 use folio_hir::{Argument, CallTarget, Dispatch, Place};
 use folio_mir::SlotId;
 
-use super::{ExprId, ExpressionFact, ExpressionKind, FunctionLowerer, Op, Type, Value, literal};
+use super::{
+    ExprId, ExpressionFact, ExpressionKind, Feature, FunctionLowerer, Op, Type, Value, literal,
+};
 
 impl FunctionLowerer<'_> {
     /// Only a field read can be invalidated by a later argument. A getter or call
@@ -138,6 +140,7 @@ impl FunctionLowerer<'_> {
         let name = target.name.clone();
         let op = match &target.dispatch {
             Dispatch::ArrayFind { reverse, .. } => {
+                self.select(Feature::ArraySearch, expr.span)?;
                 let [value, start] = args.as_slice() else {
                     self.issue(
                         "lowering.array-call",
@@ -160,7 +163,10 @@ impl FunctionLowerer<'_> {
                 dest,
                 args,
             },
-            Dispatch::Parent => Op::CallParent { name, dest, args },
+            Dispatch::Parent => {
+                self.select(Feature::ParentDispatch, expr.span)?;
+                Op::CallParent { name, dest, args }
+            },
             Dispatch::Method { .. } => Op::CallMethod {
                 name,
                 receiver: receiver?,

@@ -39,7 +39,25 @@ Analysis checks declaration default values independently of call sites, property
 
 The current generation target is the Skyrim SE Papyrus ABI. After type and context checks, each feature use is implemented directly, lowered equivalently, or rejected. Visible APIs, runtime requirements, target instruction capabilities, and build settings remain separate concerns.
 
-The [target profile](../../modules/foundation/profiles/src/lib.rs) owns the generation limits for Skyrim SE PEX 3.2.
+The [target profile](../../modules/foundation/profiles/src/lib.rs) selects an ABI and its table limits.
+The [capability rules](../../modules/foundation/profiles/src/capabilities.rs) select a representation for
+each target-sensitive feature. A successful decision carries the feature, implementation and source span.
+Binary and compound operators retain the exact token for target rejections. A rejection stops generation
+for this script. SDK declarations cannot add instructions or change these choices.
+
+| Skyrim SE operation | Representation | Basis |
+| --- | --- | --- |
+| Mutable Auto property, parent call | Auto backing field, direct parent dispatch | [Property and dispatch contracts](../papyrus/runtime.md) |
+| Array creation, length and search | Direct operations with a literal creation bound | [Array rules](../papyrus.md) and [VM capacities](../papyrus/runtime.md#runtime-capacities) |
+| Integer remainder | Direct integer opcode | [Operator rules](../papyrus.md) |
+| State methods and AutoReadOnly | Generated state callbacks and constant getter | [Runtime and saved storage](../papyrus/runtime.md) |
+| Implicit conversion and unary plus | Explicit cast and identity | [Language rules and Folio policy](../papyrus.md) |
+| Short-circuit Boolean and compound assignment | Conditional edges and a single read, computation and write | [Evaluation order](#evaluation-order) |
+| Float remainder, including `%=` | Rejected at the operator | [Unspecified Float remainder](../papyrus.md) and no corresponding Skyrim opcode |
+
+The [backend](../../modules/backends/pex/src/lib.rs) maps the ABI to a layout in the independent
+[codec](../../modules/formats/pex/src/lib.rs). The build plan and header use that layout's write version.
+Reading a version does not select it for generation.
 The source bound on array creation is independent of the size of an array returned by a runtime API.
 The [language reference](../papyrus.md) and [dialect reference](../papyrus/dialects.md) describe the source rules.
 

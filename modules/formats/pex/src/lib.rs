@@ -34,22 +34,40 @@ pub enum PexTarget {
 }
 
 impl PexTarget {
-    pub const fn skyrim() -> Self { Self::Skyrim }
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Skyrim => "skyrim",
+        }
+    }
 
-    pub const fn skyrim_se() -> Self { Self::Skyrim }
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Skyrim => "Skyrim",
+        }
+    }
 
-    pub const fn id(self) -> &'static str { "skyrim" }
+    pub const fn pex_game_id(self) -> u16 {
+        match self {
+            Self::Skyrim => SKYRIM_GAME_ID,
+        }
+    }
 
-    pub const fn display_name(self) -> &'static str { "Skyrim" }
+    pub const fn pex_version(self) -> PexVersion {
+        match self {
+            Self::Skyrim => SKYRIM_WRITE_VERSION,
+        }
+    }
 
-    pub const fn pex_game_id(self) -> u16 { SKYRIM_GAME_ID }
-
-    pub const fn pex_version(self) -> PexVersion { SKYRIM_WRITE_VERSION }
-
-    pub const fn endianness(self) -> Endianness { Endianness::Big }
+    pub const fn endianness(self) -> Endianness {
+        match self {
+            Self::Skyrim => Endianness::Big,
+        }
+    }
 
     pub const fn supports_pex_version(self, version: PexVersion) -> bool {
-        version.major == 3 && (version.minor == 1 || version.minor == 2)
+        match self {
+            Self::Skyrim => version.major == 3 && matches!(version.minor, 1 | 2),
+        }
     }
 
     pub const fn from_pex_game_id(id: u16) -> Option<Self> {

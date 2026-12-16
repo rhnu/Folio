@@ -1,6 +1,6 @@
 //! Target-legalized, source-mapped operations with typed storage and explicit control flow.
 
-use folio_profiles::TargetProfile;
+use folio_profiles::{Selection, TargetAbi, TargetProfile};
 use folio_source::SourceSpan;
 
 /// ABI type selected by target lowering. A semantic error cannot be represented.
@@ -308,17 +308,25 @@ impl Script {
 /// Per-use target selection for explainable build plans.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Decision {
-    pub feature: &'static str,
-    pub outcome: Outcome,
+    pub selection: Selection,
     pub source: SourceSpan,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    Native,
-    Lowered { rule: &'static str },
+/// Runtime declarations shared by lowering and the MIR verifier.
+pub fn state_methods(abi: TargetAbi, source: SourceSpan) -> [Function; 2] {
+    match abi {
+        TargetAbi::SkyrimSe => skyrim::state_methods(source),
+    }
 }
 
-pub mod skyrim;
+pub fn is_state_method(abi: TargetAbi, name: &str) -> bool {
+    match abi {
+        TargetAbi::SkyrimSe => skyrim::STATE_METHODS
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case(name)),
+    }
+}
+
+mod skyrim;
 mod validation;
 pub use validation::{Capacity, ValidationError, ValidationErrorKind, validate};

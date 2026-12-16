@@ -263,7 +263,7 @@ pub fn validate(script: &Script) -> Result<(), Vec<ValidationError>> {
         function::validate(script, &layout, function, &mut errors);
     }
     tracing::debug!(phase = "mir.validate", script = %script.name,
-        target = script.target.id, functions = script.functions.len(),
+        target = script.target.id(), functions = script.functions.len(),
         errors = errors.len(), "validated MIR storage and control flow");
     if errors.is_empty() {
         Ok(())

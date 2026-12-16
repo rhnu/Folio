@@ -166,6 +166,19 @@ pub enum BinaryOperator {
     Or,
 }
 
+/// Both binary expressions and compound updates retain the exact operator location.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BinaryOperatorToken {
+    pub kind: BinaryOperator,
+    pub span: SourceSpan,
+}
+
+impl BinaryOperator {
+    pub const fn at(self, span: SourceSpan) -> BinaryOperatorToken {
+        BinaryOperatorToken { kind: self, span }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExpressionKind {
     Missing,
@@ -186,7 +199,7 @@ pub enum ExpressionKind {
         operand: ExprId,
     },
     Binary {
-        operator: BinaryOperator,
+        operator: BinaryOperatorToken,
         left: ExprId,
         right: ExprId,
     },
@@ -222,7 +235,7 @@ pub enum Statement {
         span: SourceSpan,
         target: ExprId,
         value: ExprId,
-        compound: Option<BinaryOperator>,
+        compound: Option<BinaryOperatorToken>,
     },
     Expression(ExprId),
     If {
