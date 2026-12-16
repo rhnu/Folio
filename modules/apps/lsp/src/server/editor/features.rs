@@ -1,7 +1,7 @@
 //! Completion, signatures, lenses, hints, and verified workspace edits.
 use super::{
     Arc, BTreeMap, FileId, Instant, PositionIndex, QueryContext, QueryResult, Symbol, TextRange,
-    Value, empty_answer, json, path_to_uri, presentation, range_json, requests,
+    Value, empty_answer, json, presentation, range_json, requests,
 };
 
 impl QueryContext {
@@ -12,7 +12,7 @@ impl QueryContext {
                 folio_ide::workspace_symbols(view, params["query"].as_str().unwrap_or(""))
                     .iter()
                     .filter_map(|item| Some(json!({"name":item.name,"kind":item.kind,
-                    "location":presentation::source_location(view,item.span,self.encoding)?,
+                    "location":self.source_location(item.span)?,
                     "containerName":item.container})))
                     .collect::<Vec<_>>()
             ));
@@ -196,22 +196,32 @@ impl QueryContext {
             .map_err(|error| (-32602, error.to_string()))?;
         let mut grouped = BTreeMap::<FileId, Vec<Value>>::new();
         for edit in edits {
-            let Some(location) = presentation::source_location(view, edit.span, self.encoding)
-            else {
-                return Err((
-                    -32602,
-                    "rename target is not an editable project source".into(),
-                ));
-            };
+            let range = view
+                .analysis
+                .text(edit.span.file)
+                .and_then(|text| folio_ide::range(text, edit.span.range, self.encoding))
+                .ok_or_else(|| (-32602, String::from("invalid rename range")))?;
             grouped
                 .entry(edit.span.file)
                 .or_default()
-                .push(json!({"range":location["range"],"newText":edit.replacement}));
+                .push(json!({"range":range_json(range),"newText":edit.replacement}));
         }
-        let documents = grouped.into_iter().map(|(file,edits)|json!({
-                    "textDocument":{"uri":path_to_uri(&view.sources[&file].canonical_path),"version":self.versions[&file]},
-                    "edits":edits
-                })).collect::<Vec<_>>();
+        let mut documents = Vec::with_capacity(grouped.len());
+        for (file, edits) in grouped {
+            let uri = self
+                .opened
+                .uri(&view.sources[&file].canonical_path)
+                .ok_or_else(|| {
+                    (
+                        -32801,
+                        String::from("rename target URI belongs to another open document"),
+                    )
+                })?;
+            documents.push(json!({
+                "textDocument":{"uri":uri,"version":self.versions.get(&file)},
+                "edits":edits
+            }));
+        }
         Ok(json!({"documentChanges":documents}))
     }
 

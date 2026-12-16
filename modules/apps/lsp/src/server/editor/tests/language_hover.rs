@@ -17,7 +17,7 @@ fn value(context: &QueryContext, uri: &str, text: &str, needle: &str) -> Value {
         .unwrap()
 }
 
-fn dependency(source: &str) -> QueryContext {
+pub(super) fn dependency(source: &str) -> QueryContext {
     let bundle = generate(
         GenerationOptions {
             source: "synthetic API",

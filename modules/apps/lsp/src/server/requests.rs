@@ -4,7 +4,7 @@ use folio_ide::{Position, PositionIndex};
 use folio_project_model::{DependencyKind, SourceId};
 use folio_source::TextRange;
 
-use super::{LspError, Metadata, Ordering, PositionEncoding, Server, Value, json, uri_to_path};
+use super::{LspError, Metadata, Ordering, PositionEncoding, Server, Value, json};
 use crate::protocol::range_json;
 
 impl Server {
@@ -13,7 +13,7 @@ impl Server {
         let Some(uri) = params["textDocument"]["uri"].as_str() else {
             return self.error(id, -32602, "missing document URI");
         };
-        let Some(path) = uri_to_path(uri) else {
+        let Some(path) = self.documents.opened.resolve(uri) else {
             return self.error(id, -32602, "invalid document URI");
         };
         if !path
@@ -22,11 +22,11 @@ impl Server {
         {
             return self.reply(id, &json!([]));
         }
-        let Some(source) = self.documents.text(&path) else {
+        let Some(source) = self.documents.files.text(&path) else {
             return self.reply(id, &json!([]));
         };
         let generation = self.generation.load(Ordering::SeqCst);
-        let version = self.documents.version(&path);
+        let version = self.documents.files.version(&path);
         let Some(dialect) = self.format_dialect else {
             return self.reply(id, &json!([]));
         };
@@ -38,7 +38,7 @@ impl Server {
             },
         };
         if generation != self.generation.load(Ordering::SeqCst)
-            || version != self.documents.version(&path)
+            || version != self.documents.files.version(&path)
         {
             return self.error(id, -32800, "request cancelled");
         }

@@ -12,6 +12,7 @@ use folio_project_resolve::{
 };
 
 use super::*;
+use crate::{protocol::path_to_uri, server::documents::SessionDocuments};
 
 mod language_hover;
 
@@ -163,7 +164,8 @@ fn context_project(
     let file = *project.documents.paths.values().next().unwrap();
     QueryContext {
         project,
-        versions: BTreeMap::from([(file, Some(7))]),
+        opened: OpenUris::default(),
+        versions: BTreeMap::from([(file, 7)]),
         encoding: PositionEncoding::Utf16,
         generation: 4,
         settings: settings::EditorSettings::default(),
@@ -178,6 +180,68 @@ fn query(context: &QueryContext, byte: usize) -> Value {
     let position = folio_ide::position(SOURCE, byte, context.encoding).unwrap();
     json!({"textDocument":{"uri":context.project.documents.uris.keys().next().unwrap()},
         "position":{"line":position.line,"character":position.character}})
+}
+
+#[test]
+fn opened_alias_owns_navigation_and_versioned_workspace_edits() {
+    let mut context = context();
+    let path = context
+        .project
+        .documents
+        .paths
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let uri = "file:///D:/link/My%20Demo.psc";
+    let mut documents = SessionDocuments::default();
+    documents
+        .open(uri, 7, Arc::from(SOURCE), |_| Some(path))
+        .unwrap();
+    context.opened = documents.opened;
+    let mut params = query(&context, SOURCE.rfind("left +").unwrap());
+    params["textDocument"]["uri"] = json!(uri);
+    let location = context.answer("textDocument/definition", &params).unwrap();
+    assert_eq!(location["uri"], uri);
+    params["newName"] = json!("first");
+    let result = context.answer("textDocument/rename", &params).unwrap();
+    assert_eq!(
+        result["documentChanges"][0]["textDocument"],
+        json!({"uri":uri,"version":7})
+    );
+}
+
+#[test]
+fn reopened_disk_path_does_not_capture_an_existing_dependency_buffer() {
+    let source = "ScriptName External\nFunction Run() Native\n";
+    let mut context = language_hover::dependency(source);
+    let uri = context
+        .project
+        .documents
+        .uris
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let path = context
+        .project
+        .documents
+        .external_paths
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let mut documents = SessionDocuments::default();
+    documents
+        .open(&uri, 7, Arc::from(source), |_| Some(path))
+        .unwrap();
+    context.opened = documents.opened;
+    assert_eq!(context.file(&uri), None);
+    assert_eq!(context.document_source(&uri).as_deref(), Some(source));
+    let symbols = context
+        .answer("workspace/symbol", &json!({"query":"Demo"}))
+        .unwrap();
+    assert_eq!(symbols, json!([]));
 }
 
 #[test]

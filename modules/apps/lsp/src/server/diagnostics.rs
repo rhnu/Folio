@@ -3,22 +3,30 @@ use folio_diagnostics::Severity;
 use folio_ide::PositionIndex;
 
 use super::{
-    BTreeMap, BTreeSet, Instant, LspError, Ordering, ProjectAnalysisView, Server, Value, json,
-    send, uri_to_path,
+    BTreeMap, Instant, LspError, Ordering, ProjectAnalysisView, Server, Value, json, send,
 };
-use crate::protocol::{path_to_uri, range_json};
+use crate::protocol::range_json;
 
 impl Server {
+    pub(super) fn send_diagnostics(
+        &self,
+        uri: &str,
+        version: Option<i32>,
+        diagnostics: &[Value],
+    ) -> Result<(), LspError> {
+        send(
+            &self.output,
+            &json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{
+                "uri":uri,"version":version,"diagnostics":diagnostics}}),
+        )
+    }
+
     pub(super) fn clear_view(&mut self) -> Result<(), LspError> {
         self.project = None;
         self.project_message = None;
-        for uri in &self.published {
-            send(
-                &self.output,
-                &json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"diagnostics":[]}}),
-            )?;
+        for uri in self.diagnostics.keys() {
+            self.send_diagnostics(uri, None, &[])?;
         }
-        self.published.clear();
         self.diagnostics.clear();
         self.refresh_editor()?;
         Ok(())
@@ -31,20 +39,11 @@ impl Server {
         diagnostics: Vec<folio_diagnostics::Diagnostic>,
     ) -> Result<(), LspError> {
         let started = Instant::now();
-        let current = view
-            .sources
-            .values()
-            .map(|source| path_to_uri(&source.canonical_path))
-            .collect::<BTreeSet<_>>();
-        let mut grouped: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-        for source in view.sources.values() {
-            grouped.insert(path_to_uri(&source.canonical_path), Vec::new());
-        }
         let mut project_messages = Vec::new();
-        let positions = view
+        let mut grouped = view
             .sources
             .iter()
-            .map(|(&file, source)| (file, PositionIndex::new(&source.text)))
+            .map(|(&file, source)| (file, (PositionIndex::new(&source.text), Vec::new())))
             .collect::<BTreeMap<_, _>>();
         tracing::debug!(
             generation,
@@ -58,10 +57,10 @@ impl Server {
                 project_messages.push(format!("{}: {}", diagnostic.code, diagnostic.message));
                 continue;
             };
-            let Some(source) = view.sources.get(&span.file) else {
+            let Some((positions, values)) = grouped.get_mut(&span.file) else {
                 continue;
             };
-            let Some(range) = positions[&span.file].range(span.range, self.encoding) else {
+            let Some(range) = positions.range(span.range, self.encoding) else {
                 continue;
             };
             let severity = match diagnostic.severity {
@@ -69,28 +68,33 @@ impl Server {
                 Severity::Warning => 2,
                 Severity::Info => 3,
             };
-            grouped.entry(path_to_uri(&source.canonical_path)).or_default().push(json!({"range": range_json(range), "severity":severity,"code":diagnostic.code,"source":"folio","message":diagnostic.message}));
+            values.push(json!({"range": range_json(range), "severity":severity,"code":diagnostic.code,"source":"folio","message":diagnostic.message}));
         }
-        for old in &self.published {
-            grouped.entry(old.clone()).or_default();
+        let current = grouped
+            .into_iter()
+            .filter_map(|(file, (_, values))| {
+                let path = &view.sources[&file].canonical_path;
+                let uri = self.documents.opened.uri(path)?.into_owned();
+                Some((uri, (self.documents.files.version(path), values)))
+            })
+            .collect::<BTreeMap<_, _>>();
+        // Clear old aliases first. Clients may normalize both spellings to one editor.
+        for old in self
+            .diagnostics
+            .keys()
+            .filter(|uri| !current.contains_key(*uri))
+        {
+            self.send_diagnostics(old, None, &[])?;
         }
-        for (uri, diagnostics) in &grouped {
+        let mut published = BTreeMap::new();
+        for (uri, (version, values)) in current {
             if self.generation.load(Ordering::SeqCst) != generation {
                 return Ok(());
             }
-            let version = uri_to_path(uri)
-                .as_ref()
-                .and_then(|path| self.documents.version(path));
-            send(
-                &self.output,
-                &json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":uri,"version":version,"diagnostics":diagnostics}}),
-            )?;
+            self.send_diagnostics(&uri, version, &values)?;
+            published.insert(uri, values);
         }
-        self.diagnostics = grouped
-            .into_iter()
-            .filter(|(uri, _)| current.contains(uri))
-            .collect();
-        self.published = current;
+        self.diagnostics = published;
         let project_message = (!project_messages.is_empty()).then(|| project_messages.join("\n"));
         if project_message != self.project_message {
             if let Some(message) = &project_message {

@@ -5,10 +5,10 @@ use folio_source::{SourceSpan, TextRange};
 
 use super::{
     Arc, BTreeMap, BTreeSet, FileId, Instant, LspError, Mutex, Ordering, PositionEncoding, Server,
-    Value, json, presentation, project::EditorProject, requests, scheduling, send, settings,
-    uri_to_path,
+    Value, documents::OpenUris, json, presentation, project::EditorProject, requests, scheduling,
+    send, settings, uri_to_path,
 };
-use crate::protocol::{parse_position, path_to_uri, range_json};
+use crate::protocol::{parse_position, range_json};
 
 mod completions;
 mod features;
@@ -18,7 +18,8 @@ pub(super) use completions::CompletionCache;
 #[derive(Clone)]
 pub(super) struct QueryContext {
     project: EditorProject,
-    versions: BTreeMap<FileId, Option<i32>>,
+    opened: OpenUris,
+    versions: BTreeMap<FileId, i32>,
     encoding: PositionEncoding,
     generation: u64,
     settings: settings::EditorSettings,
@@ -241,11 +242,15 @@ impl Server {
         let project = self.project.as_ref()?;
         Some(QueryContext {
             project: project.clone(),
-            versions: project
+            opened: self.documents.opened.clone(),
+            versions: self
                 .documents
-                .paths
-                .iter()
-                .map(|(path, file)| (*file, self.documents.version(path)))
+                .opened
+                .paths()
+                .filter_map(|path| {
+                    let file = *project.documents.paths.get(path)?;
+                    Some((file, self.documents.files.version(path)?))
+                })
                 .collect(),
             encoding: self.encoding,
             generation: self.generation.load(Ordering::SeqCst),
@@ -346,6 +351,9 @@ impl QueryContext {
     }
 
     fn file(&self, uri: &str) -> Option<FileId> {
+        if let Some(path) = self.opened.path(uri) {
+            return self.project.documents.paths.get(path).copied();
+        }
         if let Some(file) = self.project.documents.uris.get(uri) {
             return Some(*file);
         }
@@ -370,11 +378,17 @@ impl QueryContext {
         Some((file, byte))
     }
 
+    fn source_location(&self, span: SourceSpan) -> Option<Value> {
+        let source = self.project.view.sources.get(&span.file)?;
+        let uri = self.opened.uri(&source.canonical_path)?;
+        let range = folio_ide::range(&source.text, span.range, self.encoding)?;
+        Some(json!({"uri":uri,"range":range_json(range)}))
+    }
+
     fn locations(&self, spans: &[SourceSpan]) -> Vec<Value> {
-        let view = &self.project.view;
         spans
             .iter()
-            .filter_map(|span| presentation::source_location(view, *span, self.encoding))
+            .filter_map(|span| self.source_location(*span))
             .collect()
     }
 
@@ -383,10 +397,14 @@ impl QueryContext {
             return self.declaration_text(&owner).map(Arc::from);
         }
         let documents = &self.project.documents;
-        let owner = documents
-            .external_uris
-            .get(uri)
-            .or_else(|| documents.external_paths.get(&uri_to_path(uri)?))?;
+        let owner = if let Some(path) = self.opened.path(uri) {
+            documents.external_paths.get(path)?
+        } else {
+            documents
+                .external_uris
+                .get(uri)
+                .or_else(|| documents.external_paths.get(&uri_to_path(uri)?))?
+        };
         Some(self.project.declaration_source(owner)?.1)
     }
 

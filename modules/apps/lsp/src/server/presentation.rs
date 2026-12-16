@@ -3,10 +3,9 @@ use std::fmt::Write as _;
 
 use folio_hir::Symbol;
 use folio_papyrus::PapyrusDialect;
-use folio_source::SourceSpan;
 
-use super::{PositionEncoding, ProjectAnalysisView, Value, json, settings};
-use crate::protocol::{path_to_uri, percent_decode, range_json};
+use super::{Value, settings};
+use crate::protocol::percent_decode;
 
 /// Escape user-authored prose before placing it inside trusted navigation Markdown.
 pub(super) fn prose(value: &str) -> String {
@@ -203,18 +202,6 @@ fn append_reference(text: &mut String, url: &str, markdown: bool) {
         ("Creation Kit reference (Skyrim): ", "")
     };
     write!(text, "{prefix}{url}{suffix}").expect("formatting into String cannot fail");
-}
-
-pub(super) fn source_location(
-    view: &ProjectAnalysisView,
-    span: SourceSpan,
-    encoding: PositionEncoding,
-) -> Option<Value> {
-    let source = view.sources.get(&span.file)?;
-    let text = view.analysis.text(span.file)?;
-    Some(
-        json!({"uri":path_to_uri(&source.canonical_path),"range":range_json(folio_ide::range(text, span.range, encoding)?)}),
-    )
 }
 
 pub(super) fn virtual_uri(owner: &str) -> String {

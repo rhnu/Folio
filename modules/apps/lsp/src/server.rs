@@ -10,7 +10,7 @@ use std::{
 };
 
 use folio_build::ProjectAnalysisView;
-use folio_ide::{Documents, PositionEncoding};
+use folio_ide::PositionEncoding;
 use folio_papyrus::PapyrusDialect;
 use folio_project_model::Metadata;
 use folio_project_resolve::io::FolioHome;
@@ -19,11 +19,12 @@ use serde_json::{Value, json};
 
 use super::{
     LspError,
-    protocol::{Output, negotiate_encoding, parse_range, send, uri_to_path},
+    protocol::{Output, canonical_or_parent, negotiate_encoding, parse_range, send, uri_to_path},
 };
 
 mod capabilities;
 mod diagnostics;
+mod documents;
 mod editor;
 mod loading;
 mod presentation;
@@ -38,7 +39,7 @@ pub(super) struct Server {
     home: FolioHome,
     manifest_path: Option<PathBuf>,
     output: Output,
-    documents: Documents,
+    documents: documents::SessionDocuments,
     project: Option<project::EditorProject>,
     format_dialect: Option<PapyrusDialect>,
     loader: Option<loading::Loader>,
@@ -47,7 +48,6 @@ pub(super) struct Server {
     queries: scheduling::QueryPool,
     completions: editor::CompletionCache,
     deferred: VecDeque<editor::DeferredQuery>,
-    published: BTreeSet<String>,
     diagnostics: BTreeMap<String, Vec<Value>>,
     watchers: Option<Value>,
     project_message: Option<String>,
@@ -74,7 +74,7 @@ impl Server {
             home,
             manifest_path,
             output,
-            documents: Documents::default(),
+            documents: documents::SessionDocuments::default(),
             project: None,
             format_dialect: None,
             loader: None,
@@ -83,7 +83,6 @@ impl Server {
             queries: scheduling::QueryPool::new(),
             completions: editor::CompletionCache::default(),
             deferred: VecDeque::new(),
-            published: BTreeSet::new(),
             diagnostics: BTreeMap::new(),
             watchers: None,
             project_message: None,
@@ -196,13 +195,11 @@ impl Server {
 
     /// Restore the disk-backed view when the client closes a buffer.
     fn close_notification(&mut self, params: &Value) -> Result<(), LspError> {
-        if let Some(uri) = params["textDocument"]["uri"].as_str()
-            && let Some(path) = uri_to_path(uri)
-        {
-            if let Err(error) = self.documents.close(&path) {
-                tracing::warn!(?error, uri, "ignored document close");
-            } else {
-                self.close_document(&path)?;
+        if let Some(uri) = params["textDocument"]["uri"].as_str() {
+            match self.documents.close(uri) {
+                // Refresh disk even if the original file and its parent have vanished.
+                Ok(()) => self.reload_report(true)?,
+                Err(error) => tracing::warn!(?error, uri, "ignored document close"),
             }
         }
         Ok(())
@@ -269,12 +266,12 @@ impl Server {
             params["textDocument"]["uri"].as_str(),
             params["textDocument"]["version"].as_i64(),
             params["textDocument"]["text"].as_str(),
-        ) && let (Some(path), Ok(version)) = (uri_to_path(uri), i32::try_from(version))
+        ) && let Ok(version) = i32::try_from(version)
+            && let Some(path) =
+                self.documents
+                    .open(uri, version, Arc::from(text), canonical_or_parent)
         {
-            match self.documents.open(&path, version, Arc::from(text)) {
-                Ok(()) => self.update_document(&path)?,
-                Err(error) => tracing::warn!(?error, uri, "ignored document open"),
-            }
+            self.update_document(&path)?;
         }
         Ok(())
     }
@@ -285,7 +282,7 @@ impl Server {
             params["textDocument"]["uri"].as_str(),
             params["textDocument"]["version"].as_i64(),
             params["contentChanges"].as_array(),
-        ) && let (Some(path), Ok(version)) = (uri_to_path(uri), i32::try_from(version))
+        ) && let Ok(version) = i32::try_from(version)
         {
             let parsed = changes
                 .iter()
@@ -300,11 +297,8 @@ impl Server {
                 })
                 .collect::<Vec<_>>();
             if parsed.len() == changes.len() {
-                match self
-                    .documents
-                    .change(&path, version, &parsed, self.encoding)
-                {
-                    Ok(()) => self.update_document(&path)?,
+                match self.documents.change(uri, version, &parsed, self.encoding) {
+                    Ok(path) => self.update_document(&path)?,
                     Err(error) => {
                         tracing::warn!(?error, uri, "ignored document change");
                     },

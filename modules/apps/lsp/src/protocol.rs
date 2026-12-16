@@ -96,8 +96,12 @@ pub(super) fn range_json(range: Range) -> Value {
     json!({"start":{"line":range.start.line,"character":range.start.character},"end":{"line":range.end.line,"character":range.end.character}})
 }
 
-/// Converts local file URIs without treating percent escapes as source text.
 pub(super) fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    canonical_or_parent(&file_uri_path(uri)?)
+}
+
+/// Decode the client spelling independently of the current filesystem.
+pub(super) fn file_uri_path(uri: &str) -> Option<PathBuf> {
     let encoded = uri.strip_prefix("file://")?;
     let decoded = percent_decode(encoded)?;
     #[cfg(windows)]
@@ -106,15 +110,15 @@ pub(super) fn uri_to_path(uri: &str) -> Option<PathBuf> {
             .strip_prefix('/')
             .unwrap_or(&decoded)
             .replace('/', "\\");
-        canonical_or_parent(Path::new(&path))
+        Some(path.into())
     }
     #[cfg(not(windows))]
     {
-        canonical_or_parent(Path::new(&decoded))
+        Some(decoded.into())
     }
 }
 
-fn canonical_or_parent(path: &Path) -> Option<PathBuf> {
+pub(super) fn canonical_or_parent(path: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(path).ok().or_else(|| {
         let parent = std::fs::canonicalize(path.parent()?).ok()?;
         Some(parent.join(path.file_name()?))

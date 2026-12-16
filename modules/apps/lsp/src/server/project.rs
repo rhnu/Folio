@@ -85,9 +85,10 @@ impl Server {
                     .collect();
                 for source in prepared.disk_sources {
                     self.documents
+                        .files
                         .disk_update(source.canonical_path, source.text);
                 }
-                self.documents.retain_disk_paths(&disk_paths);
+                self.documents.files.retain_disk_paths(&disk_paths);
                 let files = prepared.project.documents.paths.len();
                 self.publish(&prepared.project.view, generation, prepared.diagnostics)?;
                 self.format_dialect = Some(prepared.project.resolved.context().dialect);
@@ -119,15 +120,20 @@ impl Server {
 
     /// Broad client watchers may report unrelated project JSON and generated output.
     pub(super) fn file_event_relevant(&self, uri: &Value) -> bool {
-        let Some(path) = uri.as_str().and_then(uri_to_path) else {
-            // A deleted subtree may no longer have a canonicalizable parent.
-            // Conservatively refresh instead of leaving stale dependency inputs.
-            return uri.as_str().is_some_and(|uri| uri.starts_with("file://"));
+        let Some(uri) = uri.as_str().filter(|uri| uri.starts_with("file://")) else {
+            return false;
         };
         let Some(project) = &self.project else {
             return true;
         };
-        relevant_path(&path, &project.resolved.loaded().watch_plan)
+        let plan = &project.resolved.loaded().watch_plan;
+        // A save through a redirected link may affect either path. A vanished
+        // directory may also make the current disk path impossible to resolve.
+        self.documents
+            .opened
+            .path(uri)
+            .is_some_and(|path| relevant_path(path, plan))
+            || uri_to_path(uri).is_none_or(|path| relevant_path(&path, plan))
     }
 
     /// Coalesce bursts while invalidating obsolete workers immediately.
@@ -145,7 +151,7 @@ impl Server {
         self.status("loading", "queued", "Loading project", None)
     }
 
-    pub(super) fn update_document(&mut self, path: &Path) -> Result<(), LspError> {
+    pub(super) fn update_document(&mut self, path: &PathBuf) -> Result<(), LspError> {
         let unchanged = !self.loading
             && self.project.as_ref().is_some_and(|project| {
                 project
@@ -153,25 +159,18 @@ impl Server {
                     .paths
                     .get(path)
                     .and_then(|file| project.view.analysis.text(*file))
-                    .is_some_and(|text| Some(text) == self.documents.text(&path.to_path_buf()))
+                    .is_some_and(|text| Some(text) == self.documents.files.text(path))
             });
-        if unchanged {
-            let uri = path_to_uri(path);
-            if let Some(diagnostics) = self.diagnostics.get(&uri) {
-                send(
-                    &self.output,
-                    &json!({"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{
-                    "uri":uri,"version":self.documents.version(&path.to_path_buf()),"diagnostics":diagnostics}}),
-                )?;
-            }
-            return Ok(());
+        // An unchanged buffer opened under a different URI still requires a
+        // publication to retire diagnostics for its previous spelling.
+        if unchanged
+            && let Some(uri) = self.documents.opened.uri(path)
+            && uri == path_to_uri(path)
+            && let Some(diagnostics) = self.diagnostics.get(uri.as_ref())
+        {
+            return self.send_diagnostics(&uri, self.documents.files.version(path), diagnostics);
         }
         self.reload_report(false)
-    }
-
-    pub(super) fn close_document(&mut self, _path: &Path) -> Result<(), LspError> {
-        // The worker rereads disk, including new/deleted files and discarded dependency buffers.
-        self.reload_report(true)
     }
 
     fn status(
@@ -238,6 +237,7 @@ impl Server {
                 refresh_disk,
                 overlays: self
                     .documents
+                    .files
                     .overlays()
                     .map(|(path, text)| (path.clone(), Arc::clone(text)))
                     .collect(),

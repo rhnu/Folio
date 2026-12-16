@@ -2,8 +2,8 @@
 use folio_hir::SymbolKey;
 
 use super::{
-    QueryContext, QueryResult, Symbol, TextRange, Value, json, parse_position, path_to_uri,
-    presentation, range_json, requests,
+    QueryContext, QueryResult, Symbol, TextRange, Value, json, parse_position, presentation,
+    range_json, requests,
 };
 
 impl QueryContext {
@@ -73,7 +73,7 @@ impl QueryContext {
     pub(super) fn declaration_location(&self, symbol: &Symbol) -> Option<Value> {
         let view = &self.project.view;
         if let Some(span) = folio_ide::definition_of(view, symbol) {
-            return presentation::source_location(view, span, self.encoding);
+            return self.source_location(span);
         }
         let owner = folio_ide::symbol_script(symbol)?;
         if let Some((path, text)) = self.project.declaration_source(owner)
@@ -84,7 +84,7 @@ impl QueryContext {
             )
         {
             return Some(
-                json!({"uri":path_to_uri(&path),"range":range_json(folio_ide::range(&text, range, self.encoding)?)}),
+                json!({"uri":self.opened.uri(&path)?,"range":range_json(folio_ide::range(&text, range, self.encoding)?)}),
             );
         }
         if !self.virtual_documents {
