@@ -1,18 +1,23 @@
 //! Statement boundaries and control-flow bodies retain the shared lossless parser state.
 use rowan::Language;
 
-use super::{Parser, SyntaxErrorKind, SyntaxKind};
+use super::{MAX_NESTING, Parser, SyntaxErrorKind, SyntaxKind};
 
 impl Parser<'_> {
     pub(super) fn statement(&mut self) {
         self.start(SyntaxKind::Statement);
-        if self.at_keyword("if") {
-            self.if_statement();
-            self.finish();
-            return;
-        }
-        if self.at_keyword("while") {
-            self.while_statement();
+        if self.at_keyword("if") || self.at_keyword("while") {
+            if self.control_depth == MAX_NESTING {
+                self.skip_control_statement();
+            } else {
+                self.control_depth += 1;
+                if self.at_keyword("if") {
+                    self.if_statement();
+                } else {
+                    self.while_statement();
+                }
+                self.control_depth -= 1;
+            }
             self.finish();
             return;
         }
@@ -28,7 +33,7 @@ impl Parser<'_> {
             self.start(SyntaxKind::ReturnStmt);
             self.bump_keyword("return");
             if !self.at_line_end() {
-                self.expression(0);
+                self.expression();
             }
             self.finish();
         } else if self.starts_variable() {
@@ -37,7 +42,7 @@ impl Parser<'_> {
             return;
         } else if !self.at_line_end() {
             let checkpoint = self.builder.checkpoint();
-            self.expression(0);
+            self.expression();
             if matches!(
                 self.kind(),
                 Some(
@@ -55,7 +60,7 @@ impl Parser<'_> {
                 );
                 self.trivia();
                 self.bump();
-                self.expression(0);
+                self.expression();
                 self.finish();
             }
         }
@@ -66,22 +71,22 @@ impl Parser<'_> {
     fn if_statement(&mut self) {
         self.start(SyntaxKind::IfStmt);
         self.bump_keyword("if");
-        self.expression(0);
+        self.expression();
         self.line_tail();
-        self.control_block(&["elseif", "else", "endif"]);
+        self.control_block();
         while self.at_keyword("elseif") {
             self.start(SyntaxKind::ElseIfClause);
             self.bump_keyword("elseif");
-            self.expression(0);
+            self.expression();
             self.line_tail();
-            self.control_block(&["elseif", "else", "endif"]);
+            self.control_block();
             self.finish();
         }
         if self.at_keyword("else") {
             self.start(SyntaxKind::ElseClause);
             self.bump_keyword("else");
             self.line_tail();
-            self.control_block(&["endif"]);
+            self.control_block();
             self.finish();
         }
         if self.bump_keyword("endif") {
@@ -95,9 +100,9 @@ impl Parser<'_> {
     fn while_statement(&mut self) {
         self.start(SyntaxKind::WhileStmt);
         self.bump_keyword("while");
-        self.expression(0);
+        self.expression();
         self.line_tail();
-        self.control_block(&["endwhile"]);
+        self.control_block();
         if self.bump_keyword("endwhile") {
             self.line_tail();
         } else {
@@ -106,34 +111,61 @@ impl Parser<'_> {
         self.finish();
     }
 
+    fn ends_body(&self) -> bool {
+        self.done()
+            || [
+                "endfunction",
+                "endevent",
+                "endstate",
+                "endproperty",
+                "scriptname",
+                "event",
+            ]
+            .iter()
+            .any(|word| self.at_keyword(word))
+            || self.starts_function()
+            || self.starts_state()
+            || self.starts_property()
+    }
+
     /// Leave enclosing terminators and new declarations for their owning parser frame.
-    fn control_block(&mut self, terminators: &[&str]) {
+    fn control_block(&mut self) {
         self.start(SyntaxKind::Block);
         loop {
             self.eat_blank();
-            if self.done()
-                || terminators.iter().any(|word| self.at_keyword(word))
-                || [
-                    "endfunction",
-                    "endevent",
-                    "endstate",
-                    "endproperty",
-                    "else",
-                    "elseif",
-                    "endif",
-                    "endwhile",
-                ]
-                .iter()
-                .any(|word| self.at_keyword(word))
-                || self.at_keyword("scriptname")
-                || self.starts_function()
-                || self.starts_state()
-                || self.starts_property()
-                || self.at_keyword("event")
+            if self.ends_body()
+                || ["else", "elseif", "endif", "endwhile"]
+                    .iter()
+                    .any(|word| self.at_keyword(word))
             {
                 break;
             }
             self.statement();
+        }
+        self.finish();
+    }
+
+    /// Skip one whole over-nested statement without recursing into its body.
+    fn skip_control_statement(&mut self) {
+        self.nesting_error();
+        self.start(SyntaxKind::Error);
+        let mut depth = 0usize;
+        loop {
+            self.eat_blank();
+            if self.ends_body() {
+                break;
+            }
+            if self.at_keyword("if") || self.at_keyword("while") {
+                depth += 1;
+            } else if self.at_keyword("endif") || self.at_keyword("endwhile") {
+                depth -= 1;
+            }
+            while !self.done() && !self.newline_like(self.cursor) {
+                self.bump();
+            }
+            if depth == 0 {
+                break;
+            }
         }
         self.finish();
     }

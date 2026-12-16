@@ -216,6 +216,7 @@ pub enum SyntaxErrorKind {
     UnexpectedText,
     ExpectedDeclaration,
     UnsupportedStatement,
+    NestingLimit,
     ReturnOutsideFunction,
 }
 

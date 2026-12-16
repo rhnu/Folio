@@ -58,6 +58,26 @@ fn target_checks_reject_an_out_of_range_size_at_its_literal_even_with_an_invalid
 }
 
 #[test]
+fn depth_rejection_reaches_the_shared_check_without_publishing_truncated_mir() {
+    let expression = format!("1{}", " + 1".repeat(129));
+    let text = format!(
+        "ScriptName Root\nInt Function Sample()\n Return {expression}\nEndFunction\nFunction Next() Native\n"
+    );
+    let project = support::fixture(&text, "Root").resolve().unwrap();
+    let snapshot = ProjectAnalysis::new().sync_project(&project).unwrap();
+    let (_, diagnostics) = analyze(&snapshot, &|| false, |_, _, _| {
+        panic!("truncated expression emitted")
+    })
+    .unwrap();
+    let issue = diagnostics
+        .iter()
+        .find(|issue| issue.code == "papyrus.syntax")
+        .unwrap();
+    let at = issue.primary.unwrap().range;
+    assert_eq!(&text[at.start..at.end], "+");
+}
+
+#[test]
 fn unsupported_remainder_reports_the_exact_operator_in_both_forms() {
     let source = "ScriptName Root\nFunction F(Float x)\n Float y = x % 2\n x %= 2.5\nEndFunction\n";
     let project = support::fixture(source, "Root").resolve().unwrap();

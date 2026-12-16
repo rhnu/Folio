@@ -10,6 +10,7 @@ pub fn parse(source: &str, dialect: PapyrusDialect) -> Parse {
         dialect,
         tokens: lex(source, dialect),
         cursor: 0,
+        control_depth: 0,
         builder: GreenNodeBuilder::new(),
         errors: Vec::new(),
     };
@@ -88,11 +89,16 @@ pub fn parse(source: &str, dialect: PapyrusDialect) -> Parse {
 mod expressions;
 mod statements;
 
+/// Limit the depth carried into recursive CST, semantic and lowering visitors.
+/// This is a compiler resource bound, independent of Papyrus VM table sizes.
+const MAX_NESTING: usize = 128;
+
 struct Parser<'a> {
     source: &'a str,
     dialect: PapyrusDialect,
     tokens: Vec<LexToken>,
     cursor: usize,
+    control_depth: usize,
     builder: GreenNodeBuilder<'static>,
     errors: Vec<SyntaxError>,
 }
@@ -392,7 +398,7 @@ impl Parser<'_> {
         self.bump_keyword("property");
         self.name("expected property name");
         if self.bump_kind(SyntaxKind::Equals) {
-            self.expression(0);
+            self.expression();
         }
         let automatic = self.at_keyword("auto") || self.at_keyword("autoreadonly");
         self.flags();
@@ -513,7 +519,7 @@ impl Parser<'_> {
         self.type_ref();
         self.name("expected variable name");
         if self.bump_kind(SyntaxKind::Equals) {
-            self.expression(0);
+            self.expression();
         }
         self.flags();
         self.line_tail();
@@ -536,7 +542,7 @@ impl Parser<'_> {
             self.type_ref();
             self.name("expected parameter name");
             if self.bump_kind(SyntaxKind::Equals) {
-                self.expression(0);
+                self.expression();
             }
             self.finish();
             if self.cursor == before {
@@ -575,6 +581,13 @@ impl Parser<'_> {
         if self.at_line_end() && !self.done() {
             self.bump();
         }
+    }
+
+    fn nesting_error(&mut self) {
+        self.issue(
+            SyntaxErrorKind::NestingLimit,
+            &format!("Folio supports up to {MAX_NESTING} nested control and expression levels"),
+        );
     }
 
     fn error_line(&mut self, kind: SyntaxErrorKind, message: &str) {

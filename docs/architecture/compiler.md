@@ -6,6 +6,12 @@ Folio receives consistent project inputs containing file identities, source text
 
 The Papyrus frontend combines a handwritten scanner, recursive descent parsing, and Pratt expression parsing. Its Rowan CST preserves tokens, whitespace, comments, and error ranges. AST access allows required nodes to be absent while a document is being edited. Continuations may have trailing comments; casts parse a type suffix at the documented precedence. Header, documentation placement, reserved-name, modifier, and declaration-shape checks retain the source locations needed by diagnostics.
 
+Folio limits the combined nesting of control statements and expression operators to 128 levels.
+The [parser](../../modules/languages/papyrus/src/parser/expressions.rs) tracks both recursive operands and
+the tree height of left-associated and postfix chains. Parallel arguments, same-level branches and consecutive
+statements share no cumulative cost. Excess input is retained in an error node up to the next enclosing delimiter,
+logical line or declaration boundary. This resource limit protects recursive visitors and is local to Folio.
+
 Declaration summaries are independent of function body contents. [Source and API declarations](../../modules/compiler/analysis/src/semantic/pipeline.rs) distinguish variable, property and callable namespaces. [Symbol keys](../../modules/compiler/hir/src/lib.rs) preserve the owning script, state, accessor and local declaration identity while normalizing case for comparisons. Source spelling and locations remain available for presentation.
 
 Each [HIR body](../../modules/compiler/hir/src/body.rs) refers to a single member signature. Statements and expressions have body-local IDs. Queries, lint and lowering visit the same expression nodes, including implicit conversions. Resolved places distinguish frame storage, script fields, Auto backing storage, accessor calls and array elements. A call records its dispatch, receiver, argument labels, source order, parameter positions and applied defaults. An unresolved argument retains its position without shifting the bindings of later arguments.

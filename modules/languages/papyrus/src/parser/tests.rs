@@ -21,6 +21,79 @@ fn accepts_commented_continuations_and_complete_native_headers() {
 }
 
 #[test]
+fn nesting_recovery_preserves_text_and_the_next_declaration() {
+    let deep = MAX_NESTING + 2;
+    for expression in [
+        format!("{}1{}", "(".repeat(deep), ")".repeat(deep)),
+        format!("{}True", "!".repeat(deep)),
+        format!("x{}", ".Field".repeat(deep)),
+        format!("1{}", " + 1".repeat(deep)),
+        format!("{}1{}", "F(".repeat(deep), ")".repeat(deep)),
+        format!("data{}", "[0]".repeat(deep)),
+        format!("x{}", " as Demo".repeat(deep)),
+    ] {
+        let source = format!(
+            "ScriptName Demo\nFunction Run()\n F({expression}, 42)\nEndFunction\nFunction Next() Native\n"
+        );
+        let result = parsed(&source);
+        let [issue] = result.errors.as_slice() else {
+            panic!("unexpected diagnostics: {:?}", result.errors)
+        };
+        assert_eq!(issue.kind, SyntaxErrorKind::NestingLimit);
+        assert!(issue.range.start < issue.range.end);
+        let root = result.syntax();
+        assert!(
+            root.descendants()
+                .any(|node| node.kind() == SyntaxKind::LiteralExpr
+                    && node.text().to_string().trim() == "42")
+        );
+        assert_eq!(
+            root.children()
+                .filter(|node| node.kind() == SyntaxKind::FunctionDecl)
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
+fn nested_controls_share_the_expression_limit_but_siblings_do_not() {
+    let open = "If True\n".repeat(MAX_NESTING);
+    let close = "EndIf\n".repeat(MAX_NESTING);
+    for (statement, excessive) in [
+        ("Return True", false),
+        ("Return !True", true),
+        ("While True\n If True\n Return\n EndIf\nEndWhile", true),
+    ] {
+        let source = format!(
+            "ScriptName Demo\nFunction Run()\n{open}{statement}\n{close}EndFunction\nFunction Next() Native\n"
+        );
+        let result = parsed(&source);
+        assert_eq!(
+            result.errors.len(),
+            usize::from(excessive),
+            "{:?}",
+            result.errors
+        );
+        if excessive {
+            assert_eq!(result.errors[0].kind, SyntaxErrorKind::NestingLimit);
+        }
+        assert_eq!(
+            result
+                .syntax()
+                .children()
+                .filter(|node| node.kind() == SyntaxKind::FunctionDecl)
+                .count(),
+            2
+        );
+    }
+    let arguments = "a, ".repeat(MAX_NESTING + 1);
+    let expression = format!("F({arguments}a)");
+    let source = format!("ScriptName Demo\nFunction Run()\n{expression}\nEndFunction\n");
+    assert_eq!(parsed(&source).errors, []);
+}
+
+#[test]
 fn rejects_reserved_names_in_every_declaration_position() {
     for body in [
         "ScriptName Length\n",

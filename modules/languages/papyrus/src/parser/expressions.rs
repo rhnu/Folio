@@ -1,82 +1,92 @@
 use rowan::Language;
 
-use super::{Parser, SyntaxErrorKind, SyntaxKind};
+use super::{MAX_NESTING, Parser, SyntaxErrorKind, SyntaxKind};
 
 impl Parser<'_> {
-    pub(super) fn expression(&mut self, min_binding_power: u8) {
+    pub(super) fn expression(&mut self) { self.subexpression(0, MAX_NESTING - self.control_depth); }
+
+    /// Return the height of the parsed expression. Pratt parsing loops over
+    /// left-associative and postfix chains, but their CST still grows deeper.
+    fn subexpression(&mut self, min_power: u8, remaining: usize) -> usize {
         self.trivia();
         let checkpoint = self.builder.checkpoint();
-        if !self.expression_prefix() {
-            return;
-        }
-        loop {
-            if self.kind() == Some(SyntaxKind::Dot) {
-                self.builder.start_node_at(
-                    checkpoint,
-                    crate::PapyrusLanguage::kind_to_raw(SyntaxKind::MemberExpr),
-                );
-                self.bump_kind(SyntaxKind::Dot);
-                self.expect_kind(SyntaxKind::Ident, "expected member name");
-                self.finish();
-                continue;
-            }
-            if self.kind() == Some(SyntaxKind::LBracket) {
-                self.builder.start_node_at(
-                    checkpoint,
-                    crate::PapyrusLanguage::kind_to_raw(SyntaxKind::IndexExpr),
-                );
-                self.bump_kind(SyntaxKind::LBracket);
-                self.expression(0);
-                self.expect_kind(SyntaxKind::RBracket, "expected ]");
-                self.finish();
-                continue;
-            }
-            if self.kind() == Some(SyntaxKind::LParen) {
-                self.builder.start_node_at(
-                    checkpoint,
-                    crate::PapyrusLanguage::kind_to_raw(SyntaxKind::CallExpr),
-                );
-                self.call_arguments();
-                self.finish();
-                continue;
-            }
-            let (left, right) = match self.kind() {
-                Some(SyntaxKind::Star | SyntaxKind::Slash | SyntaxKind::Percent) => (11, 12),
-                Some(SyntaxKind::Plus | SyntaxKind::Minus) => (9, 10),
-                Some(
-                    SyntaxKind::Less
-                    | SyntaxKind::Greater
-                    | SyntaxKind::LessEq
-                    | SyntaxKind::GreaterEq
-                    | SyntaxKind::EqEq
-                    | SyntaxKind::NotEq,
-                ) => (7, 8),
-                Some(SyntaxKind::Ident) if self.at_keyword("as") => (15, 16),
-                Some(SyntaxKind::AndAnd) => (3, 4),
-                Some(SyntaxKind::OrOr) => (1, 2),
-                _ => break,
-            };
-            if left < min_binding_power {
+        let Some(mut height) = self.expression_prefix(remaining) else {
+            return 0;
+        };
+        while let Some((kind, power)) = self.extension(min_power) {
+            if height >= remaining {
+                self.skip_expression();
                 break;
             }
-            self.builder.start_node_at(
-                checkpoint,
-                crate::PapyrusLanguage::kind_to_raw(SyntaxKind::BinaryExpr),
-            );
+            self.builder
+                .start_node_at(checkpoint, crate::PapyrusLanguage::kind_to_raw(kind));
             self.trivia();
             let cast = self.at_keyword("as");
             self.bump();
-            if cast {
-                self.type_ref();
-            } else {
-                self.expression(right);
-            }
+            let child = match kind {
+                SyntaxKind::MemberExpr => {
+                    self.expect_kind(SyntaxKind::Ident, "expected member name");
+                    0
+                },
+                SyntaxKind::IndexExpr => {
+                    let index = self.subexpression(0, remaining - 1);
+                    self.expect_kind(SyntaxKind::RBracket, "expected ]");
+                    index
+                },
+                SyntaxKind::CallExpr => self.call_arguments(remaining - 1),
+                _ if cast => {
+                    self.type_ref();
+                    0
+                },
+                _ => self.subexpression(power, remaining - 1),
+            };
+            height = height.max(child) + 1;
             self.finish();
         }
+        height
     }
 
-    fn call_arguments(&mut self) {
-        self.bump_kind(SyntaxKind::LParen);
+    fn extension(&self, min_power: u8) -> Option<(SyntaxKind, u8)> {
+        use SyntaxKind::{BinaryExpr, CallExpr, IndexExpr, MemberExpr};
+        let (kind, power) = match self.kind()? {
+            SyntaxKind::Dot => (MemberExpr, 17),
+            SyntaxKind::LBracket => (IndexExpr, 17),
+            SyntaxKind::LParen => (CallExpr, 17),
+            SyntaxKind::Star | SyntaxKind::Slash | SyntaxKind::Percent => (BinaryExpr, 11),
+            SyntaxKind::Plus | SyntaxKind::Minus => (BinaryExpr, 9),
+            SyntaxKind::Less
+            | SyntaxKind::Greater
+            | SyntaxKind::LessEq
+            | SyntaxKind::GreaterEq
+            | SyntaxKind::EqEq
+            | SyntaxKind::NotEq => (BinaryExpr, 7),
+            SyntaxKind::Ident if self.at_keyword("as") => (BinaryExpr, 15),
+            SyntaxKind::AndAnd => (BinaryExpr, 3),
+            SyntaxKind::OrOr => (BinaryExpr, 1),
+            _ => return None,
+        };
+        (power >= min_power).then_some((kind, power + 1))
+    }
+
+    /// Keep the outer argument separator or closing delimiter for its caller.
+    fn skip_expression(&mut self) {
+        self.nesting_error();
+        self.start(SyntaxKind::Error);
+        let mut open = 0usize;
+        while !self.done() && !self.newline_like(self.cursor) {
+            match self.tokens[self.cursor].kind {
+                SyntaxKind::RParen | SyntaxKind::RBracket | SyntaxKind::Comma if open == 0 => break,
+                SyntaxKind::LParen | SyntaxKind::LBracket => open += 1,
+                SyntaxKind::RParen | SyntaxKind::RBracket => open -= 1,
+                _ => {},
+            }
+            self.bump();
+        }
+        self.finish();
+    }
+
+    fn call_arguments(&mut self, remaining: usize) -> usize {
+        let mut height = 0;
         while !self.done() && self.kind() != Some(SyntaxKind::RParen) && !self.at_line_end() {
             let before = self.cursor;
             let argument = self.builder.checkpoint();
@@ -84,7 +94,7 @@ impl Parser<'_> {
                 let token = self.tokens[index];
                 token.kind == SyntaxKind::Ident && !token.is_keyword
             });
-            self.expression(0);
+            height = height.max(self.subexpression(0, remaining));
             if self.kind() == Some(SyntaxKind::Equals) {
                 if label.is_none_or(|start| start + 1 != self.cursor) {
                     self.issue(
@@ -97,7 +107,7 @@ impl Parser<'_> {
                     crate::PapyrusLanguage::kind_to_raw(SyntaxKind::NamedArgument),
                 );
                 self.bump_kind(SyntaxKind::Equals);
-                self.expression(0);
+                height = height.max(self.subexpression(0, remaining));
                 self.finish();
             }
             if self.cursor == before || !self.bump_kind(SyntaxKind::Comma) {
@@ -112,15 +122,27 @@ impl Parser<'_> {
             }
         }
         self.expect_kind(SyntaxKind::RParen, "expected )");
+        height
     }
 
     /// Parse the expression operand before postfix and binary binding.
-    fn expression_prefix(&mut self) -> bool {
-        match self.kind() {
+    fn expression_prefix(&mut self, remaining: usize) -> Option<usize> {
+        let kind = self.kind();
+        if remaining == 0
+            && (matches!(
+                kind,
+                Some(SyntaxKind::Plus | SyntaxKind::Minus | SyntaxKind::Bang | SyntaxKind::LParen)
+            ) || self.at_keyword("new"))
+        {
+            self.skip_expression();
+            return None;
+        }
+        let mut height = 0;
+        match kind {
             Some(SyntaxKind::Plus | SyntaxKind::Minus | SyntaxKind::Bang) => {
                 self.start(SyntaxKind::UnaryExpr);
                 self.bump();
-                self.expression(13);
+                height = 1 + self.subexpression(13, remaining - 1);
                 self.finish();
             },
             Some(SyntaxKind::Ident) if self.at_keyword("new") => {
@@ -128,7 +150,7 @@ impl Parser<'_> {
                 self.bump_keyword("new");
                 self.type_name("expected array element type");
                 self.expect_kind(SyntaxKind::LBracket, "expected [");
-                self.expression(0);
+                height = 1 + self.subexpression(0, remaining - 1);
                 self.expect_kind(SyntaxKind::RBracket, "expected ]");
                 self.finish();
             },
@@ -154,15 +176,15 @@ impl Parser<'_> {
             Some(SyntaxKind::LParen) => {
                 self.start(SyntaxKind::ParenExpr);
                 self.bump();
-                self.expression(0);
+                height = 1 + self.subexpression(0, remaining - 1);
                 self.expect_kind(SyntaxKind::RParen, "expected )");
                 self.finish();
             },
             _ => {
                 self.issue_missing(SyntaxErrorKind::ExpectedExpression, "expected expression");
-                return false;
+                return None;
             },
         }
-        true
+        Some(height)
     }
 }
