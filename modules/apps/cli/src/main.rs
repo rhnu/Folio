@@ -193,6 +193,7 @@ impl CliError {
                 LoadError::Manifest(_)
                 | LoadError::Declaration { .. }
                 | LoadError::SourceDeclarations { .. }
+                | LoadError::PscDeclarations { .. }
                 | LoadError::PexDeclarations { .. }
                 | LoadError::ExperimentalDependency { .. }
                 | LoadError::Resolve(_)
@@ -249,7 +250,7 @@ fn project_error_code(error: &LoadError) -> &'static str {
             ManifestErrorKind::InvalidValue { .. } => "MANIFEST003",
         },
         LoadError::Declaration { .. } => "DECL001",
-        LoadError::SourceDeclarations { .. } => "PSC001",
+        LoadError::SourceDeclarations { .. } | LoadError::PscDeclarations { .. } => "PSC001",
         LoadError::PexDeclarations { .. } => "PEX001",
         LoadError::ExperimentalDependency { .. } => "PEX002",
         LoadError::Resolve(resolve) => match &resolve.kind {

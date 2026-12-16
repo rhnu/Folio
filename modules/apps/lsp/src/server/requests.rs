@@ -1,7 +1,6 @@
 //! Formatting and symbol requests with the existing cancellation and scheduling.
 use folio_format::format_source;
 use folio_ide::{Position, PositionIndex};
-use folio_papyrus::PapyrusDialect;
 use folio_project_model::{DependencyKind, SourceId};
 use folio_source::TextRange;
 
@@ -28,7 +27,10 @@ impl Server {
         };
         let generation = self.generation.load(Ordering::SeqCst);
         let version = self.documents.version(&path);
-        let formatted = match format_source(source, PapyrusDialect::Skyrim) {
+        let Some(dialect) = self.format_dialect else {
+            return self.reply(id, &json!([]));
+        };
+        let formatted = match format_source(source, dialect) {
             Ok(formatted) => formatted,
             Err(error) => {
                 tracing::debug!(?error, uri, "document formatting rejected");

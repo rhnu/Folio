@@ -182,6 +182,8 @@ pub struct Function {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Script {
     pub target: TargetProfile,
+    /// Complete metadata table, including the dialect's built-in flags.
+    pub flag_table: Vec<(String, u8)>,
     pub name: String,
     pub parent: String,
     pub flags: u32,

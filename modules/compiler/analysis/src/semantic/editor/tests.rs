@@ -188,7 +188,7 @@ fn external_view(text: &str, declarations: &[u8]) -> AnalysisView {
 #[test]
 fn filtered_unicode_member_still_shadows_an_ascii_script_name() {
     let text = "ScriptName User Extends Api\nFunction Run()\nEndFunction\n";
-    let declarations = r#"{"format":"folio-declarations","schema":1,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Api","members":[{"name":"\u212aept","kind":"property","ty":"Int","access":{"kind":"auto"}}]},{"name":"Kept","members":[]}]}"#;
+    let declarations = r#"{"format":"folio-declarations","schema":2,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Api","members":[{"name":"\u212aept","kind":"property","ty":"Int","access":{"kind":"auto"}}]},{"name":"Kept","members":[]}]}"#;
     let view = external_view(text, declarations.as_bytes());
     let at = text.find("EndFunction").unwrap();
     let filtered = view
@@ -212,7 +212,7 @@ fn filtered_unicode_member_still_shadows_an_ascii_script_name() {
 #[test]
 fn filtered_unicode_import_still_participates_in_ambiguity() {
     let text = "ScriptName User\nImport One\nImport Two\nFunction Run()\nEndFunction\n";
-    let declarations = r#"{"format":"folio-declarations","schema":1,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"One","members":[{"name":"Kept","kind":"function","return_type":"Int","global":true}]},{"name":"Two","members":[{"name":"\u212aept","kind":"function","return_type":"Int","global":true}]}]}"#;
+    let declarations = r#"{"format":"folio-declarations","schema":2,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"One","members":[{"name":"Kept","kind":"function","return_type":"Int","global":true}]},{"name":"Two","members":[{"name":"\u212aept","kind":"function","return_type":"Int","global":true}]}]}"#;
     let view = external_view(text, declarations.as_bytes());
     let filtered = view
         .completion_candidates(

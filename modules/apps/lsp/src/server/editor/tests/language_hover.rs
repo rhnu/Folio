@@ -1,8 +1,4 @@
 use folio_declaration_tools::{GenerationOptions, SourceInput, generate};
-use folio_project_model::{
-    DeclarationLocation, DeclaredScript, DependencyKind, LoadedDependency, LoadedRoot, SourceId,
-};
-use folio_project_resolve::io::{FolioHome, InputSnapshot, WatchPlan};
 
 use super::*;
 
@@ -25,6 +21,7 @@ fn dependency(source: &str) -> QueryContext {
     let bundle = generate(
         GenerationOptions {
             source: "synthetic API",
+            dialect: PapyrusDialect::Skyrim,
         },
         &[SourceInput {
             path: "External.psc",
@@ -32,69 +29,21 @@ fn dependency(source: &str) -> QueryContext {
         }],
     )
     .unwrap();
-    let mut context = context_with(vec![bundle.clone()]);
-    let manifest = folio_project_resolve::manifest::parse("folio.toml",
-        "[package]\nname='demo'\nversion='0.1.0'\n[languages.papyrus]\ndialect='skyrim'\nextensions=['psc']\n[build]\ntarget='skyrim-se'\nprofile='dev'\nemit=['pex']\n[[dependencies]]\nname='api'\nkind='psc'\npath='../api'\n").unwrap();
-    let dependency = LoadedDependency {
-        source_key: "dependency:0".into(),
-        source_id: SourceId::Dependency {
-            index: 0,
-            kind: DependencyKind::Psc,
-            path: "../api".into(),
-            digest: folio_format_declarations::semantic_digest(&bundle),
-        },
-        kind: DependencyKind::Psc,
-        name: "api".into(),
-        declared_path: "../api".into(),
-        canonical_path: PathBuf::from("D:/synthetic/api"),
-        declaration: manifest.dependencies[0].path.span.clone(),
-        profile: bundle.profile.clone(),
-        scripts: vec![DeclaredScript {
-            name: "External".into(),
-            location: DeclarationLocation {
-                carrier_path: "../api".into(),
-                script_name: "External".into(),
-                source_path: Some("External.psc".into()),
-                line: Some(1),
-                column: Some(1),
-            },
-        }],
-    };
-    let root = LoadedRoot {
-        source_key: "root".into(),
-        source_id: SourceId::Project,
-        manifest,
-        source_files: Vec::new(),
-    };
-    let metadata =
-        folio_project_resolve::resolve(&root, std::slice::from_ref(&dependency)).unwrap();
-    context.loaded = Some(
-        LoadedProject {
-            root_key: "root".into(),
-            root,
-            dependencies: vec![dependency],
-            declaration_bundles: BTreeMap::from([("dependency:0".into(), Arc::new(bundle))]),
-            source_inputs: Vec::new(),
-            input_snapshots: vec![InputSnapshot::File {
-                path: PathBuf::from("D:/synthetic/api/External.psc"),
-                bytes: Arc::from(source.as_bytes()),
-            }],
-            watch_plan: WatchPlan::default(),
-            folio_home: FolioHome {
-                path: PathBuf::from("D:/synthetic/home"),
-            },
-        }
-        .into(),
-    );
-    context.metadata = Some(Arc::new(metadata));
-    context
+    context_project(SOURCE, Some(bundle), Some(source))
 }
 
 #[test]
 fn language_help_renders_examples_references_and_exact_encoded_ranges() {
     let source = "ScriptName Demo\r\nFunction Run()\r\n String label = \"雪🦊\"\r\n If True\r\n EndIf\r\nEndFunction\r\n";
-    let mut context = context_source(source, Vec::new());
-    let uri = context.uris.keys().next().unwrap().clone();
+    let mut context = context_source(source);
+    let uri = context
+        .project
+        .documents
+        .uris
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
     let result = value(&context, &uri, source, "If True");
     let hover = result["contents"]["value"].as_str().unwrap();
     assert!(hover.starts_with("Skyrim Papyrus\n\n~~~papyrus\nIf\n~~~"));
@@ -117,8 +66,15 @@ fn language_help_renders_examples_references_and_exact_encoded_ranges() {
 #[test]
 fn documentation_and_details_settings_apply_independently_and_plaintext_has_urls() {
     let source = "ScriptName Demo\nInt Property Count = 42 Auto\n";
-    let mut context = context_source(source, Vec::new());
-    let uri = context.uris.keys().next().unwrap().clone();
+    let mut context = context_source(source);
+    let uri = context
+        .project
+        .documents
+        .uris
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
     context.settings.hover.details = false;
     let result = value(&context, &uri, source, "Int");
     let hover = result["contents"]["value"].as_str().unwrap();
@@ -149,8 +105,8 @@ fn documentation_and_details_settings_apply_independently_and_plaintext_has_urls
 #[test]
 fn string_values_cannot_inject_trusted_markdown_actions() {
     let source = "ScriptName Demo\nString Property Text = \"[run](command:evil) <img>\" Auto\n";
-    let context = context_source(source, Vec::new());
-    let uri = context.uris.keys().next().unwrap();
+    let context = context_source(source);
+    let uri = context.project.documents.uris.keys().next().unwrap();
     let result = value(&context, uri, source, "\"[run]");
     let hover = result["contents"]["value"].as_str().unwrap();
     assert!(hover.contains(r"\[run\]\(command:evil\)"));
@@ -166,7 +122,7 @@ fn selected_psc_and_virtual_declarations_share_language_help_and_preserve_member
     let psc_uri = path_to_uri(&PathBuf::from("D:/synthetic/api/External.psc"));
     let virtual_uri = presentation::virtual_uri("External");
     let virtual_text = context.document_source(&virtual_uri).unwrap();
-    for (uri, text) in [(&psc_uri, source), (&virtual_uri, virtual_text.as_str())] {
+    for (uri, text) in [(&psc_uri, source), (&virtual_uri, virtual_text.as_ref())] {
         for needle in ["ScriptName", "Int", "42", "Auto", "Native"] {
             let result = value(&context, uri, text, needle);
             assert_ne!(result, Value::Null, "{uri}: {needle}");
@@ -183,10 +139,16 @@ fn selected_psc_and_virtual_declarations_share_language_help_and_preserve_member
         assert!(!hover.contains("Creation Kit reference"));
     }
     let changed = source.replace("42", "7");
-    context.overlays.insert(
-        PathBuf::from("D:/synthetic/api/External.psc"),
-        Arc::from(changed.as_str()),
-    );
+    let revision = context
+        .project
+        .resolved
+        .with_overlays(BTreeMap::from([(
+            PathBuf::from("D:/synthetic/api/External.psc"),
+            Arc::from(changed.as_str()),
+        )]))
+        .unwrap();
+    let snapshot = ProjectAnalysis::new().sync_project(&revision).unwrap();
+    context.project = EditorProject::new(&snapshot);
     let result = value(&context, &psc_uri, &changed, "7");
     assert!(
         result["contents"]["value"]
@@ -202,8 +164,8 @@ fn unsupported_document_and_comment_locations_have_no_hover() {
     let result = context.answer("textDocument/hover", &json!({"textDocument":{"uri":"folio-declaration:/Missing.psc"},"position":{"line":0,"character":0}})).unwrap();
     assert_eq!(result, Value::Null);
     let source = "ScriptName Demo\nFunction Run()\n ; If Int\n Int value = 2 + 3\nEndFunction\n";
-    let context = context_source(source, Vec::new());
-    let uri = context.uris.keys().next().unwrap();
+    let context = context_source(source);
+    let uri = context.project.documents.uris.keys().next().unwrap();
     assert_eq!(value(&context, uri, source, "If Int"), Value::Null);
     assert_eq!(value(&context, uri, source, " +"), Value::Null);
 }

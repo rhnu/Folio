@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+folio-profiles = { path = "../../foundation/profiles" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 flate2.workspace = true

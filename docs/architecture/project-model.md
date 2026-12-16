@@ -6,6 +6,14 @@
 
 The manifest uses the current release's fields and defaults, has no schema version, and rejects unknown fields. The supported language is Skyrim Papyrus, the build target is `skyrim-se`, and the output format is PEX.
 
+The [manifest reader](../../modules/project/resolve/src/manifest.rs) resolves the
+source dialect, compatible target, flag allocation, argument policy and build
+options into a typed [compilation context](../../modules/project/model/src/domain.rs).
+[Project resolution](../../modules/project/resolve/src/io/project.rs) selects
+whole scripts and applies editor buffers before exposing a revision.
+The [analysis snapshot](../../modules/project/build/src/lib.rs) ties those
+selections to the exact text and external declarations used for queries.
+
 The [Papyrus dialect reference](../papyrus/dialects.md) also documents Fallout and Starfield language requirements. Those reference sections do not add accepted manifest dialects or targets. A declaration dependency cannot enable another game's grammar or ABI.
 
 ```toml
@@ -137,7 +145,7 @@ The extractor rejects structurally malformed PEX and unsupported formats. It log
 
 ## Declaration model
 
-The declaration writer uses schema 2. Readers accept schema 1 JSON and its original binary tuple layout as well as schema 2. JSON contains a format identifier, schema version, language/ABI profile, generation provenance, and scripts. Provenance does not determine package identity or runtime capability.
+The declaration reader and writer share one schema, version 2, for JSON and binary input. JSON contains a format identifier, schema version, language/ABI profile, generation provenance, and scripts. Provenance does not determine package identity or runtime capability.
 
 ```json
 {
@@ -168,9 +176,9 @@ The declaration writer uses schema 2. Readers accept schema 1 JSON and its origi
 
 `origin.source` is a portable descriptive label. The source generator also writes `input_digest`, covering sorted relative input paths and decoded source text. Script records can include inheritance, native status, flags, imports, states, members, and relative source locations. Those locations record generation history; consumers must not treat them as navigable paths on their machine. The semantic layer resolves type names.
 
-Schema 2 adds optional `documentation` to scripts, states, and members. PSC extraction accepts `{ ... }` documentation immediately after script, property, and function headers; event documentation is a Folio extension. Source state, variable, inline, and statement documentation is rejected. Carrier state documentation remains representable. PEX extraction preserves existing script, property, and callable documentation strings. It does not invent documentation for states or variables, callable kinds, or parameter defaults.
+Schema 2 supports optional `documentation` for scripts, states, and members. PSC extraction accepts `{ ... }` documentation immediately after script, property, and function headers; event documentation is a Folio extension. Source state, variable, inline, and statement documentation is rejected. Carrier state documentation remains representable. PEX extraction preserves existing script, property, and callable documentation strings. It does not invent documentation for states or variables, callable kinds, or parameter defaults.
 
-Old carriers remain usable but cannot supply documentation they never retained. Regenerate from the original PSC inputs to add it. Encoding a schema 1 model writes schema 2; older Folio readers require an upgrade before consuming new carriers. Documentation and a schema-only upgrade are excluded from semantic API identity.
+Documentation is excluded from semantic API identity. The selected declaration profile determines type spelling and array shape for fields, properties, results and parameters. Names from an external carrier retain their spelling. The project resolves nominal types against the selected scripts.
 
 Member variants retain facts appropriate to `function`, `event`, `unknown-callable`, `property`, or `variable`. Omitting a function's `return_type` means it returns no value. Property `access` is `auto`, `auto-read-only`, or `manual` with `readable` and `writable` fields. Parameter defaults are `required`, `literal` with Papyrus literal text, or `unknown`. An omitted `default` means `required`. Parameter order is semantically significant. Literal defaults may precede required parameters; carriers preserve each parameter's order and default status without supplying new defaults or requiring a schema change.
 
@@ -196,7 +204,7 @@ The decoder checks lengths, the digest, complete stream consumption, structure, 
 
 Array ordering and tag definitions belong to `modules/formats/declarations`. Rust memory layout is not the file protocol.
 
-Schema 2 appends documentation fields to the script, state, and member arrays. Schema 1 is decoded with its own exact tuple definitions; missing fields are not inferred by accepting truncated schema 2 arrays.
+Script, state and member arrays end with their documentation fields. The binary reader enforces the declared tuple shapes and validates the decoded model.
 
 ## Generating declarations
 

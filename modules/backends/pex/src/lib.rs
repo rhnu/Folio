@@ -1,6 +1,6 @@
 //! Skyrim PEX emission from validated, target-legal MIR.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use folio_diagnostics::{Diagnostic, Severity};
 use folio_format_pex::{
@@ -22,7 +22,6 @@ pub struct EmissionOptions {
     pub compilation_time: u64,
     pub debug_info: bool,
     pub source_text: BTreeMap<FileId, String>,
-    pub user_flags: Vec<(String, u8)>,
 }
 
 /// Encode one script after target legalization and MIR validation.
@@ -195,62 +194,15 @@ impl<'a> Emitter<'a> {
         })
     }
 
-    /// Populate and validate the flag table before emitting any object members.
+    /// Preserve the exact allocation used to compute all metadata masks.
     fn user_flags(&mut self, source: SourceSpan) -> Result<(), Diagnostic> {
-        let mut represented_flags = 0b11u32;
-        let mut flag_names = BTreeSet::from(["hidden".to_owned(), "conditional".to_owned()]);
-        for (flag_name, bit_index) in [("Hidden", 0), ("Conditional", 1)] {
-            let flag_name = self.intern(flag_name, source)?;
-            self.file.user_flags.push(PexUserFlag {
-                name: flag_name,
-                bit_index,
-            });
-        }
-        for (flag_name, bit_index) in &self.options.user_flags {
-            if !flag_names.insert(flag_name.to_ascii_lowercase()) {
-                return Err(error(
-                    source,
-                    "pex.flag",
-                    "duplicate or reserved user flag name",
-                ));
-            }
-            let mask = 1u32
-                .checked_shl(u32::from(*bit_index))
-                .ok_or_else(|| error(source, "pex.flag", "user flag bit must be below 32"))?;
-            if represented_flags & mask != 0 {
-                return Err(error(source, "pex.flag", "duplicate user flag bit"));
-            }
-            represented_flags |= mask;
-            let name = self.intern(flag_name, source)?;
+        for (flag, bit_index) in &self.script.flag_table {
+            let name = self.intern(flag, source)?;
             self.file.user_flags.push(PexUserFlag {
                 name,
                 bit_index: *bit_index,
             });
         }
-        let used_flags = self.script.flags
-            | self
-                .script
-                .variables
-                .iter()
-                .fold(0, |bits, var| bits | var.flags)
-            | self
-                .script
-                .functions
-                .iter()
-                .fold(0, |bits, fun| bits | fun.flags)
-            | self.script.properties.iter().fold(0, |bits, prop| {
-                bits | prop.flags
-                    | prop.getter.as_ref().map_or(0, |fun| fun.flags)
-                    | prop.setter.as_ref().map_or(0, |fun| fun.flags)
-            });
-        if used_flags & !represented_flags != 0 {
-            return Err(error(
-                source,
-                "pex.flag",
-                "MIR uses user flag bits missing from the PEX flag table",
-            ));
-        }
-
         Ok(())
     }
 

@@ -72,7 +72,7 @@ kind = "psc"
 path = "../OtherMod/Source/Scripts"
 ```
 
-`decl` accepts JSON and binary `.fdecl` files. `repo` resolves declarations under the user's `.folio/repo`; an absolute `FOLIO_HOME` changes that location. Generate CK and SKSE declarations from your own local sources and select them explicitly. PEX directory dependencies require `[experimental] pex-dependencies = true` and expose only API facts recoverable from the binary. See [Projects and dependencies](docs/architecture/project-model.md) for configuration, generation commands, and limitations.
+`decl` accepts schema 2 declarations in JSON and binary `.fdecl` files. `repo` resolves declarations under the user's `.folio/repo`; an absolute `FOLIO_HOME` changes that location. Generate CK and SKSE declarations from your own local sources and select them explicitly. PEX directory dependencies require `[experimental] pex-dependencies = true` and expose only API facts recoverable from the binary. See [Projects and dependencies](docs/architecture/project-model.md) for configuration, generation commands, and limitations.
 
 ## Language and editor support
 

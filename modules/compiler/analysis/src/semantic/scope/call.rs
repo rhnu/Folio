@@ -13,7 +13,25 @@ impl Scope<'_> {
         names: &[Option<String>],
         location: SourceSpan,
     ) -> CheckedCall {
+        if !matches!(
+            callee.kind,
+            ExpressionKind::Reference(_) | ExpressionKind::Member { .. }
+        ) {
+            self.issue(
+                "semantic.not-callable",
+                "a call must name a function or event directly",
+                callee.span,
+            );
+            return CheckedCall::error();
+        }
         let Some(binding) = &callee.binding else {
+            if callee.ty != Type::Error {
+                self.issue(
+                    "semantic.not-callable",
+                    "expression is not callable",
+                    callee.span,
+                );
+            }
             return CheckedCall::error();
         };
         let member = match &binding.symbol {
@@ -52,6 +70,17 @@ impl Scope<'_> {
             self.issue("semantic.not-callable", "member is not callable", location);
             return CheckedCall::error();
         }
+        self.bind_arguments(member, args, names, location, binding.symbol.clone())
+    }
+
+    fn bind_arguments(
+        &mut self,
+        member: &MemberInfo,
+        args: &mut [ExpressionFact],
+        names: &[Option<String>],
+        location: SourceSpan,
+        symbol: Symbol,
+    ) -> CheckedCall {
         let mut bound = Vec::new();
         let mut used = BTreeSet::new();
         let mut saw_named = false;
@@ -98,7 +127,7 @@ impl Scope<'_> {
         let defaults = self.call_defaults(&member.parameters, &used, location);
         CheckedCall {
             result: member.ty.clone(),
-            target: Some(binding.symbol.clone()),
+            target: Some(symbol),
             ordinals: bound,
             defaults,
         }
@@ -147,46 +176,7 @@ impl Scope<'_> {
             writable: true,
             definition: None,
         };
-        self.check_intrinsic_call(&intrinsic, args, names, location, symbol)
-    }
-
-    fn check_intrinsic_call(
-        &mut self,
-        member: &MemberInfo,
-        args: &mut [ExpressionFact],
-        names: &[Option<String>],
-        location: SourceSpan,
-        symbol: Symbol,
-    ) -> CheckedCall {
-        let mut bound = Vec::new();
-        let mut used = BTreeSet::new();
-        for (index, (arg, name)) in args.iter_mut().zip(names).enumerate() {
-            let ordinal = name.as_ref().map_or(Some(index), |name| {
-                member
-                    .parameters
-                    .iter()
-                    .position(|(parameter, ..)| parameter.eq_ignore_ascii_case(name))
-            });
-            let Some(ordinal) = ordinal
-                .filter(|ordinal| *ordinal < member.parameters.len() && used.insert(*ordinal))
-            else {
-                self.issue(
-                    "semantic.unknown-argument",
-                    "invalid intrinsic argument",
-                    arg.span,
-                );
-                continue;
-            };
-            self.expect(arg, &member.parameters[ordinal].1, "semantic.argument-type");
-            bound.push(ordinal);
-        }
-        let defaults = self.call_defaults(&member.parameters, &used, location);
-        CheckedCall {
-            result: member.ty.clone(),
-            target: Some(symbol),
-            ordinals: bound,
-            defaults,
-        }
+        self.bind_arguments(&intrinsic, args, names, location, symbol)
     }
 
     /// Returns declaration-order values for omitted parameters and reports each required gap.

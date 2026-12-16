@@ -78,7 +78,9 @@ impl FunctionLowerer<'_> {
                 let value = self.expr(owner).ok_or(())?;
                 if matches!(value, Value::Identifier(_)) {
                     let instruction = self.function.instructions.len();
-                    let copied = self.capture(value.clone(), &owner.ty, owner.span);
+                    let copied = self
+                        .capture(value.clone(), &owner.ty, owner.span)
+                        .ok_or(())?;
                     if copied != value {
                         captures.push(CallCapture {
                             instruction,
@@ -155,11 +157,9 @@ impl FunctionLowerer<'_> {
             // Keep an early copy until later argument effects are known.
             let passed = if matches!(value, Value::Identifier(_)) {
                 let copied = self.temp(
-                    &argument
-                        .conversion
-                        .clone()
-                        .unwrap_or_else(|| argument.ty.clone()),
-                );
+                    argument.conversion.as_ref().unwrap_or(&argument.ty),
+                    argument.span,
+                )?;
                 let instruction = self.function.instructions.len();
                 self.emit(Op::Assign(copied.clone(), value.clone()), argument.span);
                 captures.push(CallCapture {
@@ -235,7 +235,7 @@ impl FunctionLowerer<'_> {
             self.call_arguments(expr, arguments, ordinals, defaults, &mut captures)?;
         self.simplify_call_captures(&captures, &mut ordered, &mut receiver);
         let args: Vec<Value> = ordered.into_iter().flatten().collect();
-        let dest = self.temp(&expr.ty);
+        let dest = self.temp(&expr.ty, expr.span)?;
         let op = if matches!(&binding.symbol, Symbol::Intrinsic { name } if name.eq_ignore_ascii_case("Find") || name.eq_ignore_ascii_case("RFind"))
         {
             let Some(array) = receiver else {

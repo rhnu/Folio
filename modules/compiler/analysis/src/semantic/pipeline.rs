@@ -3,8 +3,8 @@ use super::{
     AnalysisCancelled, AnalysisView, Arc, BTreeMap, Declaration, DeclarationFact, Diagnostic,
     FileAnalysis, FileId, HashSet, HirMemberKind, MemberFact, MemberInfo, MemberKind, NameRef,
     ParameterFact, RelatedLocation, Script, ScriptInfo, Severity, SourceSpan, StateFact, Symbol,
-    SyntaxKind, SyntaxNode, TextRange, Type, WorkingAnalysis, World, diagnostic, direct_expression,
-    enclosing_name, key, member_from_source, name_token, source_declaration_node, token_span,
+    SyntaxKind, SyntaxNode, TextRange, WorkingAnalysis, World, diagnostic, enclosing_name, key,
+    member_from_source, name_token, source_declaration_node, token_span,
 };
 
 /// Collect source scripts before the next analysis phase.
@@ -20,7 +20,10 @@ pub(super) fn collect_source_scripts(
             return Err(AnalysisCancelled);
         }
         let mut file_analysis = FileAnalysis {
-            script: Script::default(),
+            script: Script {
+                dialect: view.dialect(file).expect("source file has a dialect"),
+                ..Script::default()
+            },
             diagnostics: Vec::new(),
         };
         if let Some(parse) = view.parse(file) {
@@ -93,6 +96,7 @@ pub(super) fn collect_source_scripts(
                         world.scripts.insert(
                             key(name),
                             Arc::new(ScriptInfo {
+                                dialect: file_analysis.script.dialect,
                                 name: name.clone(),
                                 parent: parent.clone(),
                                 definition: Some(name_span),
@@ -119,6 +123,9 @@ pub(super) fn collect_external_scripts(
     analysis: &mut WorkingAnalysis,
     world: &mut World,
 ) -> Result<(), AnalysisCancelled> {
+    analysis
+        .project_diagnostics
+        .extend(view.external_declarations.diagnostics.iter().cloned());
     for external in &view.external_declarations.entries {
         if cancelled() {
             return Err(AnalysisCancelled);
@@ -203,68 +210,86 @@ pub(super) fn collect_source_members(
             let Some(node) = source_declaration_node(view, file, item.range) else {
                 continue;
             };
-            if enclosing_name(&node, SyntaxKind::PropertyDecl, "property").is_some() {
-                continue;
-            }
-            if let Some(member) = member_from_source(file, &node, &item.declaration) {
-                let script = world
-                    .scripts
-                    .get_mut(script_key)
-                    .expect("source script exists");
-                let script = Arc::make_mut(script);
-                let member_key = key(&member.name);
-                let state = enclosing_name(&node, SyntaxKind::StateDecl, "state");
-                let table = if let Some(state) = &state {
-                    script.states.entry(key(state)).or_default()
-                } else {
-                    &mut script.members
-                };
-                if let Some(previous) = table.get(&member_key) {
-                    let mut error = diagnostic(
-                        "semantic.duplicate-member",
-                        format!("duplicate member {}", member.name),
-                        member
-                            .definition
-                            .expect("source members retain declaration spans"),
-                    );
-                    if let Some(location) = previous.definition {
-                        error.related.push(RelatedLocation {
-                            span: location,
-                            message: "previous member".into(),
-                        });
-                    }
-                    file_analysis.diagnostics.push(error);
+            let script = world
+                .scripts
+                .get_mut(script_key)
+                .expect("source script exists");
+            let script = Arc::make_mut(script);
+            if let Some(member) = member_from_source(file, &node, &item.declaration, script.dialect)
+            {
+                if let Some(property) = enclosing_name(&node, SyntaxKind::PropertyDecl, "property")
+                {
+                    let mut accessor =
+                        source_member_fact(&node, &item.declaration, &script.name, &member);
+                    accessor.symbol = Symbol::PropertyAccessor {
+                        script: script.name.clone(),
+                        property,
+                        name: member.name,
+                    };
+                    file_analysis.script.members.push(accessor);
                     continue;
                 }
-                table.insert(member_key, member.clone());
-                file_analysis.script.declarations.push(DeclarationFact {
-                    symbol: if let Some(state) = state {
-                        Symbol::StateMember {
-                            script: script.name.clone(),
-                            state,
-                            name: member.name.clone(),
-                        }
-                    } else {
-                        Symbol::Member {
-                            script: script.name.clone(),
-                            name: member.name.clone(),
-                        }
-                    },
-                    ty: member.ty.clone(),
-                    span: member
-                        .definition
-                        .expect("source members retain declaration spans"),
-                });
-                file_analysis.script.members.push(source_member_fact(
-                    &node,
-                    &item.declaration,
-                    &script.name,
-                    &member,
-                ));
+                register_source_member(script, file_analysis, &node, &item.declaration, member);
             }
         }
     }
     Ok(())
+}
+
+fn register_source_member(
+    script: &mut ScriptInfo,
+    file_analysis: &mut FileAnalysis,
+    node: &SyntaxNode,
+    declaration: &Declaration,
+    member: MemberInfo,
+) {
+    let member_key = key(&member.name);
+    let state = enclosing_name(node, SyntaxKind::StateDecl, "state");
+    let table = if let Some(state) = &state {
+        script.states.entry(key(state)).or_default()
+    } else {
+        &mut script.members
+    };
+    if let Some(previous) = table.get(&member_key) {
+        let mut error = diagnostic(
+            "semantic.duplicate-member",
+            format!("duplicate member {}", member.name),
+            member
+                .definition
+                .expect("source members retain declaration spans"),
+        );
+        if let Some(location) = previous.definition {
+            error.related.push(RelatedLocation {
+                span: location,
+                message: "previous member".into(),
+            });
+        }
+        file_analysis.diagnostics.push(error);
+        return;
+    }
+    file_analysis.script.declarations.push(DeclarationFact {
+        symbol: if let Some(state) = state {
+            Symbol::StateMember {
+                script: script.name.clone(),
+                state,
+                name: member.name.clone(),
+            }
+        } else {
+            Symbol::Member {
+                script: script.name.clone(),
+                name: member.name.clone(),
+            }
+        },
+        ty: member.ty.clone(),
+        span: member
+            .definition
+            .expect("source members retain declaration spans"),
+    });
+    file_analysis
+        .script
+        .members
+        .push(source_member_fact(node, declaration, &script.name, &member));
+    table.insert(member_key, member);
 }
 
 /// Preserve the source member shape and origin independently of signature indexing.
@@ -286,14 +311,15 @@ fn source_member_fact(
             name: member.name.clone(),
         }
     };
-    let (kind, flags, parameters) = source_member_shape(
-        declaration,
+    let (kind, flags) = source_member_shape(declaration);
+    let parameters = parameter_facts(
+        member,
         member
             .definition
             .expect("source members retain declaration spans"),
     );
-    let initial_literal =
-        direct_expression(node).and_then(|expr| folio_papyrus::constant_literal_text(&expr));
+    let initial_literal = folio_papyrus::declaration_initializer(node)
+        .and_then(|expr| folio_papyrus::constant_literal_text(&expr));
     MemberFact {
         symbol: source_symbol,
         kind,
@@ -339,9 +365,9 @@ pub(super) fn export_inherited_members(
                     Symbol::Member { name, .. } => (
                         key(name),
                         parent
-                            .members
+                            .callable_overloads
                             .get(&key(name))
-                            .or_else(|| parent.callable_overloads.get(&key(name))),
+                            .or_else(|| parent.members.get(&key(name))),
                     ),
                     Symbol::StateMember { state, name, .. } => (
                         format!("{}:{}", key(state), key(name)),
@@ -499,74 +525,48 @@ pub(super) fn export_referenced_members(
 }
 
 /// Convert source declaration metadata into the shared HIR member shape.
-fn source_member_shape(
-    declaration: &Declaration,
-    at: SourceSpan,
-) -> (HirMemberKind, Vec<String>, Vec<ParameterFact>) {
+fn source_member_shape(declaration: &Declaration) -> (HirMemberKind, Vec<String>) {
     match declaration {
-        Declaration::Variable { flags, .. } => (HirMemberKind::Variable, flags.clone(), Vec::new()),
-        Declaration::Property { flags, .. } => (
-            HirMemberKind::Property {
-                auto: flags.iter().any(|flag| {
-                    flag.eq_ignore_ascii_case("auto") || flag.eq_ignore_ascii_case("autoreadonly")
-                }),
-                read_only: flags
-                    .iter()
-                    .any(|flag| flag.eq_ignore_ascii_case("autoreadonly")),
-            },
-            flags.clone(),
-            Vec::new(),
-        ),
-        Declaration::Function {
-            parameters,
-            modifiers,
-            ..
-        } => (
+        Declaration::Variable { flags, .. } => (HirMemberKind::Variable, flags.clone()),
+        Declaration::Property { flags, .. } => {
+            let read_only = flags
+                .iter()
+                .any(|flag| flag.eq_ignore_ascii_case("autoreadonly"));
+            (
+                HirMemberKind::Property {
+                    auto: read_only || flags.iter().any(|flag| flag.eq_ignore_ascii_case("auto")),
+                    read_only,
+                },
+                flags.clone(),
+            )
+        },
+        Declaration::Function { modifiers, .. } | Declaration::Event { modifiers, .. } => (
             HirMemberKind::Function {
-                event: false,
+                event: matches!(declaration, Declaration::Event { .. }),
                 global: modifiers
                     .iter()
-                    .any(|modifier| modifier.eq_ignore_ascii_case("global")),
+                    .any(|flag| flag.eq_ignore_ascii_case("global")),
                 native: modifiers
                     .iter()
-                    .any(|modifier| modifier.eq_ignore_ascii_case("native")),
+                    .any(|flag| flag.eq_ignore_ascii_case("native")),
             },
             modifiers.clone(),
-            parameters
-                .iter()
-                .map(|parameter| ParameterFact {
-                    name: parameter.name.clone(),
-                    ty: Type::from_spelling(&parameter.ty),
-                    default_literal: parameter.default.clone(),
-                    span: at,
-                })
-                .collect(),
-        ),
-        Declaration::Event {
-            parameters,
-            modifiers,
-            ..
-        } => (
-            HirMemberKind::Function {
-                event: true,
-                global: false,
-                native: modifiers
-                    .iter()
-                    .any(|modifier| modifier.eq_ignore_ascii_case("native")),
-            },
-            modifiers.clone(),
-            parameters
-                .iter()
-                .map(|parameter| ParameterFact {
-                    name: parameter.name.clone(),
-                    ty: Type::from_spelling(&parameter.ty),
-                    default_literal: parameter.default.clone(),
-                    span: at,
-                })
-                .collect(),
         ),
         _ => unreachable!(),
     }
+}
+
+fn parameter_facts(member: &MemberInfo, at: SourceSpan) -> Vec<ParameterFact> {
+    member
+        .parameters
+        .iter()
+        .map(|(name, ty, default)| ParameterFact {
+            name: name.clone(),
+            ty: ty.clone(),
+            default_literal: default.literal().map(str::to_owned),
+            span: at,
+        })
+        .collect()
 }
 
 /// Project external declaration facts without reopening API source data.
@@ -588,16 +588,7 @@ fn external_member_fact(member: &super::MemberInfo, symbol: Symbol, at: SourceSp
             },
         },
         ty: member.ty.clone(),
-        parameters: member
-            .parameters
-            .iter()
-            .map(|(name, ty, default)| ParameterFact {
-                name: name.clone(),
-                ty: ty.clone(),
-                default_literal: default.literal().map(str::to_owned),
-                span: at,
-            })
-            .collect(),
+        parameters: parameter_facts(member, at),
         flags: Vec::new(),
         initial_literal: None,
         span: at,

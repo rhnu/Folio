@@ -15,6 +15,7 @@ pub(crate) struct ExternalDeclarations {
     pub(crate) bundles: Vec<DeclarationBundle>,
     index: BTreeMap<String, (usize, usize)>,
     pub(super) entries: Vec<ExternalEntry>,
+    pub(super) diagnostics: Vec<Diagnostic>,
     validation: Mutex<Option<ExternalValidation>>,
 }
 
@@ -37,14 +38,25 @@ impl ExternalDeclarations {
     pub(crate) fn new(bundles: Vec<DeclarationBundle>) -> Self {
         let mut index = BTreeMap::new();
         let mut entries = Vec::new();
+        let mut issues = Vec::new();
         for (bundle_index, bundle) in bundles.iter().enumerate() {
+            let Some(dialect) =
+                folio_papyrus::PapyrusDialect::from_declaration_profile(&bundle.profile)
+            else {
+                issues.push(Diagnostic::new(
+                    "semantic.declaration-profile",
+                    super::Severity::Error,
+                    format!("unsupported declaration profile {}", bundle.profile),
+                ));
+                continue;
+            };
             for (script_index, script) in bundle.scripts.iter().enumerate() {
                 index
                     .entry(key(&script.name))
                     .or_insert((bundle_index, script_index));
-                let info = Arc::new(script_from_external(script));
+                let info = Arc::new(script_from_external(script, dialect));
                 let mut diagnostics = Vec::new();
-                validate_external_initializers(script, &mut diagnostics);
+                validate_external_initializers(script, dialect, &mut diagnostics);
                 validate_external_defaults(&info, &mut diagnostics);
                 entries.push(ExternalEntry { info, diagnostics });
             }
@@ -58,6 +70,7 @@ impl ExternalDeclarations {
             bundles,
             index,
             entries,
+            diagnostics: issues,
             validation: Mutex::default(),
         }
     }

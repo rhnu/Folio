@@ -11,7 +11,6 @@ pub use validation::validate;
 
 pub const FORMAT: &str = "folio-declarations";
 pub const SCHEMA_VERSION: u32 = 2;
-pub const PROFILE: &str = "papyrus-skyrim";
 
 /// API identity excludes provenance and ordering of unordered declarations.
 /// Callers validate inputs before using this identity; parameter order is retained.
@@ -19,11 +18,32 @@ pub const PROFILE: &str = "papyrus-skyrim";
 /// # Panics
 /// Panics if declaration facts cannot be serialized as JSON.
 pub fn semantic_digest(bundle: &DeclarationBundle) -> String {
-    let mut normalized = bundle.clone();
-    normalized.schema = SCHEMA_VERSION;
-    normalized.origin = Origin {
-        source: String::new(),
-        input_digest: None,
+    selected_semantic_digest(bundle, |_| true)
+}
+
+/// Hash only the scripts that actually supply APIs to a project.
+/// Selection uses the caller's provider decisions before copying declaration data.
+///
+/// # Panics
+/// Panics if declaration facts cannot be serialized as JSON.
+pub fn selected_semantic_digest(
+    bundle: &DeclarationBundle,
+    selected: impl Fn(&Script) -> bool,
+) -> String {
+    let mut normalized = DeclarationBundle {
+        format: bundle.format.clone(),
+        schema: bundle.schema,
+        profile: bundle.profile.clone(),
+        origin: Origin {
+            source: String::new(),
+            input_digest: None,
+        },
+        scripts: bundle
+            .scripts
+            .iter()
+            .filter(|script| selected(script))
+            .cloned()
+            .collect(),
     };
     for script in &mut normalized.scripts {
         script.source = None;
@@ -55,3 +75,6 @@ fn normalize_members(members: &mut [Member]) {
     }
     members.sort_by_key(|member| (member.name.to_ascii_lowercase(), member.kind()));
 }
+
+#[cfg(test)]
+mod tests;

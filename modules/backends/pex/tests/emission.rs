@@ -17,6 +17,7 @@ fn script(ops: Vec<Op>) -> Script {
         name: "Sample".into(),
         parent: String::new(),
         flags: 0,
+        flag_table: vec![("Hidden".into(), 0), ("Conditional".into(), 1)],
         auto_state: String::new(),
         variables: vec![],
         properties: vec![],
@@ -228,11 +229,8 @@ fn readonly_constant_property_uses_literal_getter_without_auto_write_flag() {
 
 #[test]
 fn rejects_custom_flag_that_reuses_builtin_name() {
-    let script = script(vec![Op::Return(Value::None)]);
-    let options = EmissionOptions {
-        user_flags: vec![("hidden".into(), 2)],
-        ..EmissionOptions::default()
-    };
-    let errors = emit(&script, &options).unwrap_err();
-    assert_eq!(errors[0].code, "pex.flag");
+    let mut script = script(vec![Op::Return(Value::None)]);
+    script.flag_table.push(("hidden".into(), 2));
+    let errors = emit(&script, &EmissionOptions::default()).unwrap_err();
+    assert_eq!(errors[0].code, "pex.mir");
 }

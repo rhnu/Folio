@@ -36,26 +36,7 @@ impl Parser<'_> {
                     checkpoint,
                     crate::PapyrusLanguage::kind_to_raw(SyntaxKind::CallExpr),
                 );
-                self.bump_kind(SyntaxKind::LParen);
-                while !self.done() && self.kind() != Some(SyntaxKind::RParen) && !self.at_line_end()
-                {
-                    let before = self.cursor;
-                    let argument = self.builder.checkpoint();
-                    self.expression(0);
-                    if self.kind() == Some(SyntaxKind::Equals) {
-                        self.builder.start_node_at(
-                            argument,
-                            crate::PapyrusLanguage::kind_to_raw(SyntaxKind::NamedArgument),
-                        );
-                        self.bump_kind(SyntaxKind::Equals);
-                        self.expression(0);
-                        self.finish();
-                    }
-                    if self.cursor == before || !self.bump_kind(SyntaxKind::Comma) {
-                        break;
-                    }
-                }
-                self.expect_kind(SyntaxKind::RParen, "expected )");
+                self.call_arguments();
                 self.finish();
                 continue;
             }
@@ -92,6 +73,45 @@ impl Parser<'_> {
             }
             self.finish();
         }
+    }
+
+    fn call_arguments(&mut self) {
+        self.bump_kind(SyntaxKind::LParen);
+        while !self.done() && self.kind() != Some(SyntaxKind::RParen) && !self.at_line_end() {
+            let before = self.cursor;
+            let argument = self.builder.checkpoint();
+            let label = self.significant().filter(|&index| {
+                let token = self.tokens[index];
+                token.kind == SyntaxKind::Ident && !token.is_keyword
+            });
+            self.expression(0);
+            if self.kind() == Some(SyntaxKind::Equals) {
+                if label.is_none_or(|start| start + 1 != self.cursor) {
+                    self.issue(
+                        SyntaxErrorKind::UnexpectedText,
+                        "expected a parameter name before =",
+                    );
+                }
+                self.builder.start_node_at(
+                    argument,
+                    crate::PapyrusLanguage::kind_to_raw(SyntaxKind::NamedArgument),
+                );
+                self.bump_kind(SyntaxKind::Equals);
+                self.expression(0);
+                self.finish();
+            }
+            if self.cursor == before || !self.bump_kind(SyntaxKind::Comma) {
+                break;
+            }
+            if self.kind() == Some(SyntaxKind::RParen) {
+                self.issue_missing(
+                    SyntaxErrorKind::ExpectedExpression,
+                    "expected argument after comma",
+                );
+                break;
+            }
+        }
+        self.expect_kind(SyntaxKind::RParen, "expected )");
     }
 
     /// Parse the expression operand before postfix and binary binding.

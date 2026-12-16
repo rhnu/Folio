@@ -6,9 +6,7 @@ use super::{
 
 impl QueryContext {
     pub(super) fn navigation(&self, method: &str, params: &Value) -> QueryResult {
-        let Some(view) = &self.view else {
-            return Ok(Value::Null);
-        };
+        let view = &self.project.view;
         if method == "folio/declarationContent" {
             let Some(owner) = params["uri"].as_str().and_then(presentation::virtual_owner) else {
                 return Err((-32602, "invalid declaration document URI".into()));
@@ -53,12 +51,9 @@ impl QueryContext {
     }
 
     pub(super) fn declaration_text(&self, owner: &str) -> Option<String> {
-        let document = folio_ide::declaration_document(self.view.as_ref()?, owner)?;
-        let origin = self
-            .metadata
-            .as_ref()
-            .and_then(|metadata| requests::symbol_origin(metadata, owner))
-            .unwrap_or_default();
+        let document = folio_ide::declaration_document(&self.project.view, owner)?;
+        let origin =
+            requests::symbol_origin(self.project.resolved.metadata(), owner).unwrap_or_default();
         Some(format!(
             "; {owner} · {}\n; Read-only API of the selected provider.\n\n{}",
             origin.replace(['\r', '\n'], " "),
@@ -67,22 +62,24 @@ impl QueryContext {
     }
 
     pub(super) fn implementation_locations(&self, symbol: &Symbol) -> Vec<Value> {
-        folio_ide::implementation_symbols(self.view.as_ref().expect("query view"), symbol)
+        folio_ide::implementation_symbols(&self.project.view, symbol)
             .iter()
             .filter_map(|symbol| self.declaration_location(symbol))
             .collect()
     }
 
     pub(super) fn declaration_location(&self, symbol: &Symbol) -> Option<Value> {
-        let view = self.view.as_ref()?;
+        let view = &self.project.view;
         if let Some(span) = folio_ide::definition_of(view, symbol) {
             return presentation::source_location(view, span, self.encoding);
         }
         let owner = folio_ide::symbol_script(symbol)?;
-        if let (Some(metadata), Some(loaded)) = (&self.metadata, &self.loaded)
-            && let Some((path, text)) =
-                presentation::external_source(metadata, loaded, owner, &self.overlays)
-            && let Some(range) = folio_ide::external_declaration_range(&text, symbol)
+        if let Some((path, text)) = self.project.declaration_source(owner)
+            && let Some(range) = folio_ide::external_declaration_range(
+                &text,
+                symbol,
+                self.project.resolved.context().dialect,
+            )
         {
             return Some(
                 json!({"uri":path_to_uri(&path),"range":range_json(folio_ide::range(&text, range, self.encoding)?)}),
@@ -108,8 +105,9 @@ impl QueryContext {
     }
 
     fn hover(&self, params: &Value) -> Option<Value> {
-        let view = self.view.as_ref()?;
+        let view = &self.project.view;
         let uri = params["textDocument"]["uri"].as_str()?;
+        let dialect = self.project.resolved.context().dialect;
         let (item, range) = if let Some((file, byte)) = self.at(params) {
             let item = folio_ide::hover(view, file, byte)?;
             let range =
@@ -119,36 +117,22 @@ impl QueryContext {
             let text = self.document_source(uri)?;
             let byte =
                 folio_ide::offset(&text, parse_position(&params["position"])?, self.encoding)?;
-            // Selected PSC and virtual declarations use the project's implemented dialect.
-            let dialect = if let Some(loaded) = &self.loaded {
-                match loaded.root.manifest.dialect.to_ascii_lowercase().as_str() {
-                    "skyrim" => Some(folio_papyrus::PapyrusDialect::Skyrim),
-                    _ => None,
-                }
-            } else {
-                view.analysis
-                    .file_ids()
-                    .find_map(|file| view.analysis.dialect(file))
-            };
-            let language =
-                dialect.and_then(|dialect| folio_ide::language_hover(&text, dialect, byte));
-            if let Some(symbol) = self.occurrence(params)
+            if let Some(symbol) = self.external_symbol(uri, &text, byte)
                 && let Some(item) = folio_ide::hover_symbol(view, &symbol)
             {
-                let token = folio_papyrus::lex(&text)
+                let token = folio_papyrus::lex(&text, dialect)
                     .into_iter()
                     .find(|token| token.range.start <= byte && byte < token.range.end)?;
                 (item, folio_ide::range(&text, token.range, self.encoding)?)
             } else {
-                let (item, range) = language?;
+                let (item, range) = folio_ide::language_hover(&text, dialect, byte)?;
                 (item, folio_ide::range(&text, range, self.encoding)?)
             }
         };
-        let origin = item.owner_script.as_ref().and_then(|owner| {
-            self.metadata
-                .as_ref()
-                .and_then(|metadata| requests::symbol_origin(metadata, owner))
-        });
+        let origin = item
+            .owner_script
+            .as_ref()
+            .and_then(|owner| requests::symbol_origin(self.project.resolved.metadata(), owner));
         let links = if self.settings.hover.details {
             item.symbol
                 .as_ref()
@@ -158,7 +142,7 @@ impl QueryContext {
         };
         Some(json!({
             "contents":{"kind":if self.markdown { "markdown" } else { "plaintext" },
-                "value":presentation::hover_text(&item,origin.as_deref(),&self.settings,self.markdown,&links)},
+                "value":presentation::hover_text(&item,origin.as_deref(),&self.settings,self.markdown,&links,dialect)},
             "range":range_json(range)
         }))
     }
@@ -196,7 +180,7 @@ impl QueryContext {
             ));
         }
         if self.commands {
-            let view = self.view.as_ref().expect("query view");
+            let view = &self.project.view;
             let references = folio_ide::references_of(view, symbol, false);
             let references = self.locations(&references);
             let implementations = self.implementation_locations(symbol);

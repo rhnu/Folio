@@ -120,7 +120,9 @@ fn selected_external_descendants_and_state_implementations_are_included() {
     host.set_external_declarations(vec![DeclarationBundle {
         format: folio_format_declarations::FORMAT.into(),
         schema: folio_format_declarations::SCHEMA_VERSION,
-        profile: folio_format_declarations::PROFILE.into(),
+        profile: folio_papyrus::PapyrusDialect::Skyrim
+            .declaration_profile()
+            .into(),
         origin: Origin {
             source: "Synthetic".into(),
             input_digest: None,

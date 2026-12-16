@@ -1,4 +1,5 @@
 use super::*;
+use crate::SCHEMA_VERSION;
 
 fn payload(member: WireMember) -> Vec<u8> {
     rmp_serde::to_vec(&Bundle(
@@ -47,7 +48,7 @@ fn rejects_unknown_schema_tags_and_irrelevant_facts() {
             )],
             None,
         );
-        assert!(decode(&payload(member), SCHEMA_VERSION).is_err());
+        assert!(decode(&payload(member)).is_err());
     }
     let property = WireMember(
         "Value".into(),
@@ -60,16 +61,16 @@ fn rejects_unknown_schema_tags_and_irrelevant_facts() {
         vec![],
         None,
     );
-    assert!(decode(&payload(property), SCHEMA_VERSION).is_err());
+    assert!(decode(&payload(property)).is_err());
 }
 
 #[test]
 fn rejects_incorrect_fixed_array_lengths_and_tail_values() {
     // The schema contract requires all five bundle fields, including nil digest.
-    let short = rmp_serde::to_vec(&(1u32, "papyrus-skyrim", "fixture")).unwrap();
-    assert!(decode(&short, 1).is_err());
+    let short = rmp_serde::to_vec(&(SCHEMA_VERSION, "papyrus-skyrim", "fixture")).unwrap();
+    assert!(decode(&short).is_err());
     let long = rmp_serde::to_vec(&(
-        1u32,
+        SCHEMA_VERSION,
         "papyrus-skyrim",
         "fixture",
         None::<String>,
@@ -77,9 +78,9 @@ fn rejects_incorrect_fixed_array_lengths_and_tail_values() {
         0u8,
     ))
     .unwrap();
-    assert!(decode(&long, 1).is_err());
+    assert!(decode(&long).is_err());
     let mut tail = rmp_serde::to_vec(&(
-        1u32,
+        SCHEMA_VERSION,
         "papyrus-skyrim",
         "fixture",
         None::<String>,
@@ -87,5 +88,5 @@ fn rejects_incorrect_fixed_array_lengths_and_tail_values() {
     ))
     .unwrap();
     tail.push(0xC0);
-    assert!(decode(&tail, 1).is_err());
+    assert!(decode(&tail).is_err());
 }

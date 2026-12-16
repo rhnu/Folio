@@ -7,12 +7,15 @@ use std::{
 };
 
 use folio_diagnostics::{Diagnostic, Severity};
-use folio_project_model::Metadata;
-use folio_project_resolve::{LoadedProject, io::load_and_resolve_with_home};
+use folio_project_resolve::{
+    ResolvedProject,
+    io::{LoadError, load_and_resolve_with_home, verify_snapshots},
+};
+use folio_source::FileId;
 use tracing::{debug, info, warn};
 
 use crate::{
-    ProjectAnalysisView,
+    ProjectAnalysisView, ProjectSnapshot, check,
     fingerprint::{command_fingerprint, unit_fingerprint},
     output::{
         self, ArtifactRecord, CacheDecision, ExternalRecord, OutputError, SuccessRecord, UnitRecord,
@@ -26,7 +29,8 @@ pub enum BuildError {
     Diagnostics(Vec<Diagnostic>),
     MissingSemantic(String),
     InvalidSelection(String),
-    InputsChanged(String),
+    InputsChanged,
+    VerifyInputs(Box<LoadError>),
     Output(OutputError),
     Cancelled,
 }
@@ -42,126 +46,70 @@ impl std::fmt::Display for BuildError {
                 write!(f, "no semantic model for selected script {script}")
             },
             Self::InvalidSelection(reason) => write!(f, "incomplete build selection: {reason}"),
-            Self::InputsChanged(reason) => write!(f, "build inputs changed: {reason}"),
+            Self::InputsChanged => write!(
+                f,
+                "workspace or dependency snapshot changed before publication"
+            ),
+            Self::VerifyInputs(cause) => write!(f, "cannot verify build inputs: {cause}"),
             Self::Output(cause) => write!(f, "{cause}"),
             Self::Cancelled => write!(f, "build cancelled"),
         }
     }
 }
 
-impl std::error::Error for BuildError {}
+impl std::error::Error for BuildError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Plan(cause) => Some(cause),
+            Self::VerifyInputs(cause) => Some(cause.as_ref()),
+            Self::Output(cause) => Some(cause),
+            _ => None,
+        }
+    }
+}
 
 impl From<OutputError> for BuildError {
     fn from(value: OutputError) -> Self { Self::Output(value) }
 }
 
-/// Target plan retains validated MIR for emission and records decisions in the key.
-pub struct TargetPlan {
-    pub project: ProjectPlan,
-    pub scripts: BTreeMap<String, folio_mir::Script>,
-    pub decisions: Vec<String>,
-    pub user_flags: Vec<(String, u8)>,
+/// Only artifact generation retains MIR and target decisions after validation.
+struct TargetPlan {
+    project: ProjectPlan,
+    scripts: BTreeMap<String, (FileId, folio_mir::Script)>,
+    decisions: Vec<String>,
+    diagnostics: Vec<Diagnostic>,
 }
 
-/// Analyze all selected providers, then perform target legality checks before I/O.
-///
-/// # Errors
-/// Returns an error for invalid project selection, semantic diagnostics, unsupported target features, or missing semantic models.
-pub fn target_plan(
-    project: &LoadedProject,
-    metadata: &Metadata,
-    view: &ProjectAnalysisView,
+fn target_plan(
+    snapshot: &ProjectSnapshot,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<TargetPlan, BuildError> {
-    target_plan_with_cancel(project, metadata, view, None)
-}
-
-fn target_plan_with_cancel(
-    project: &LoadedProject,
-    metadata: &Metadata,
-    view: &ProjectAnalysisView,
-    cancelled: Option<&AtomicBool>,
-) -> Result<TargetPlan, BuildError> {
-    debug!(
-        target = %metadata.target,
-        fill_missing_arguments = metadata.fill_missing_arguments,
-        debug_info = metadata.debug_info,
-        "selected compilation policies"
-    );
-    let plan = plan::project_plan(project, metadata).map_err(BuildError::Plan)?;
-    let target_profile = folio_profiles::TargetId::new(&metadata.target)
-        .and_then(|id| folio_profiles::TargetProfile::implemented(&id))
-        .ok_or_else(|| BuildError::Plan(PlanError::UnsupportedTarget(metadata.target.clone())))?;
-    let diagnostics = view.diagnostics();
+    let mut scripts = BTreeMap::new();
+    let mut decisions = Vec::new();
+    let (project, diagnostics) = check::analyze(snapshot, cancelled, |script, file, mir| {
+        for decision in &mir.decisions {
+            decisions.push(format!(
+                "{script}:{}:{:?}:{}:{}",
+                decision.feature,
+                decision.outcome,
+                decision.source.range.start,
+                decision.source.range.end
+            ));
+        }
+        scripts.insert(script.to_owned(), (file, mir));
+    })?;
     if diagnostics
         .iter()
-        .any(|item| item.severity == Severity::Error)
+        .any(|issue| issue.severity == Severity::Error)
     {
         return Err(BuildError::Diagnostics(diagnostics));
     }
-    let mut scripts = BTreeMap::new();
-    let mut decisions = Vec::new();
-    let mut lowering_errors = Vec::new();
-    let resolved_flags =
-        folio_profiles::resolve_user_flags(&metadata.user_flags, target_profile.max_user_flag_bit)
-            .map_err(|reason| BuildError::Plan(PlanError::InvalidUserFlags(reason)))?;
-    let user_flags = resolved_flags
-        .iter()
-        .map(|flag| (flag.name.clone(), flag.bit.expect("resolved flag bit")))
-        .collect::<Vec<_>>();
-    for unit in &plan.units {
-        for script in &unit.scripts {
-            if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                return Err(BuildError::Cancelled);
-            }
-            let input = plan::source_input(project, &script.package.source, &script.source_path)
-                .ok_or_else(|| BuildError::MissingSemantic(script.script.clone()))?;
-            let file = view
-                .file_for(&input.package_key, &input.canonical_path)
-                .ok_or_else(|| BuildError::MissingSemantic(script.script.clone()))?;
-            let hir = view
-                .analysis
-                .hir(file)
-                .ok_or_else(|| BuildError::MissingSemantic(script.script.clone()))?;
-            match folio_lowering::lower_script(&hir, target_profile, &resolved_flags) {
-                Ok(mir) => {
-                    for decision in &mir.decisions {
-                        decisions.push(format!(
-                            "{}:{}:{:?}:{}:{}",
-                            script.script,
-                            decision.feature,
-                            decision.outcome,
-                            decision.source.range.start,
-                            decision.source.range.end
-                        ));
-                    }
-                    scripts.insert(script.script.clone(), mir);
-                },
-                Err(mut issues) => lowering_errors.append(&mut issues),
-            }
-        }
-    }
-    if !lowering_errors.is_empty() {
-        return Err(BuildError::Diagnostics(lowering_errors));
-    }
-    decisions.push(format!("user-flags:{user_flags:?}"));
     Ok(TargetPlan {
-        project: plan,
+        project,
         scripts,
         decisions,
-        user_flags,
+        diagnostics,
     })
-}
-
-/// Check analysis and target feasibility without encoding or writing artifacts.
-///
-/// # Errors
-/// Returns an error when analysis or target planning rejects the project.
-pub fn check_target(
-    project: &LoadedProject,
-    metadata: &Metadata,
-    view: &ProjectAnalysisView,
-) -> Result<(), BuildError> {
-    target_plan(project, metadata, view).map(|_| ())
 }
 
 /// A completed command result and cache explanations.
@@ -169,25 +117,29 @@ pub struct BuildOutcome {
     pub success: SuccessRecord,
     pub cache_decisions: Vec<(String, CacheDecision)>,
     pub unchanged: bool,
+    pub diagnostics: Vec<Diagnostic>,
 }
 
-fn snapshot_still_current(
+/// Recheck the physical selection separately from the API-based cache identity.
+/// An edited input cannot authorize publication even if its new API hashes identically.
+fn verify_current_inputs(
     project_root: &Path,
-    project: &LoadedProject,
-    metadata: &Metadata,
+    project: &ResolvedProject,
     compiler_identity: &str,
     decisions: &[String],
     command_key: &str,
-) -> Result<bool, BuildError> {
-    folio_project_resolve::io::verify_snapshots(&project.input_snapshots)
-        .map_err(|cause| BuildError::InputsChanged(cause.to_string()))?;
-    let (current, current_metadata) =
-        load_and_resolve_with_home(project_root, None, &project.folio_home)
-            .map_err(|cause| BuildError::InputsChanged(cause.to_string()))?;
-    Ok(current.input_snapshots == project.input_snapshots
-        && current_metadata.output == metadata.output
-        && command_fingerprint(&current, &current_metadata, compiler_identity, decisions)
-            == command_key)
+) -> Result<(), BuildError> {
+    let loaded = project.loaded();
+    let current = verify_snapshots(&loaded.input_snapshots)
+        .and_then(|()| load_and_resolve_with_home(project_root, None, &loaded.folio_home))
+        .map_err(|cause| BuildError::VerifyInputs(Box::new(cause)))?;
+    if current.loaded().input_snapshots != loaded.input_snapshots
+        || current.metadata().output != project.metadata().output
+        || command_fingerprint(&current, compiler_identity, decisions) != command_key
+    {
+        return Err(BuildError::InputsChanged);
+    }
+    Ok(())
 }
 
 /// A command may publish only when every planned unit and artifact has a staged owner.
@@ -236,7 +188,7 @@ pub fn prepare_success(
         }
         for (script, artifact) in planned.scripts.iter().zip(&completed.artifacts) {
             if artifact.kind != "pex"
-                || artifact.format != "pex-3.2-skyrim-se"
+                || artifact.format != planned.format
                 || artifact.path != script.artifact_path
                 || artifact.script != script.script
                 || artifact.source_package != script.package.name
@@ -277,25 +229,27 @@ pub fn prepare_success(
 ///
 /// # Panics
 /// Panics if a build unit lacks its root package version or a package source identity cannot be serialized.
-#[tracing::instrument(name = "project.build", skip_all, fields(package = %metadata.root.name, target = %metadata.target, revision = view.analysis.generation()))]
+#[tracing::instrument(name = "project.build", skip_all, fields(package = %snapshot.project().metadata().root.name, target = snapshot.project().context().target.id, revision = snapshot.view().analysis.generation()))]
 pub fn build_project(
-    project: &LoadedProject,
-    metadata: &Metadata,
-    view: &ProjectAnalysisView,
-    project_root: &Path,
+    snapshot: &ProjectSnapshot,
     compiler_identity: &str,
     cancelled: &AtomicBool,
 ) -> Result<BuildOutcome, BuildError> {
+    let project = snapshot.project();
+    let metadata = project.metadata();
+    let project_root = Path::new(&project.loaded().root_key)
+        .parent()
+        .ok_or_else(|| BuildError::InvalidSelection("manifest has no parent directory".into()))?;
     if compiler_identity.is_empty() {
         return Err(BuildError::InvalidSelection(
             "compiler identity is required".into(),
         ));
     }
-    let target = target_plan_with_cancel(project, metadata, view, Some(cancelled))?;
+    let target = target_plan(snapshot, &|| cancelled.load(Ordering::Relaxed))?;
     if cancelled.load(Ordering::Relaxed) {
         return Err(BuildError::Cancelled);
     }
-    let command_key = command_fingerprint(project, metadata, compiler_identity, &target.decisions);
+    let command_key = command_fingerprint(project, compiler_identity, &target.decisions);
     let (build_root, cache_root) = output::managed_paths(project_root)?;
     let _lock = output::BuildLock::acquire(&build_root)?;
     let prior = output::read_index(&build_root)?;
@@ -317,18 +271,13 @@ pub fn build_project(
             })
         && output::verify_published(project_root, previous)?
     {
-        if !snapshot_still_current(
+        verify_current_inputs(
             project_root,
             project,
-            metadata,
             compiler_identity,
             &target.decisions,
             &command_key,
-        )? {
-            return Err(BuildError::InputsChanged(
-                "workspace or dependency snapshot changed".into(),
-            ));
-        }
+        )?;
         // Carrier relocation can preserve the API and PEX while changing provenance.
         let success = prepare_success(
             &target.project,
@@ -349,12 +298,12 @@ pub fn build_project(
                 .map(|unit| (unit.id.clone(), CacheDecision::Hit))
                 .collect(),
             unchanged: true,
+            diagnostics: target.diagnostics,
         });
     }
     let context = BuildContext {
-        project,
-        metadata,
-        view,
+        view: snapshot.view(),
+        debug_info: project.context().build.debug_info,
         target: &target,
         command_key: &command_key,
         cache_root: &cache_root,
@@ -368,31 +317,29 @@ pub fn build_project(
         cache_decisions.push((unit.id.clone(), decision));
     }
     let success = prepare_success(&target.project, units, cancelled.load(Ordering::Relaxed))?;
-    if !snapshot_still_current(
+    verify_current_inputs(
         project_root,
         project,
-        metadata,
         compiler_identity,
         &target.decisions,
         &command_key,
-    )? {
-        return Err(BuildError::InputsChanged(
-            "workspace or dependency snapshot changed before publication".into(),
-        ));
+    )?;
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(BuildError::Cancelled);
     }
     output::publish_project(project_root, &build_root, prior.result.as_ref(), &success)?;
     Ok(BuildOutcome {
         success,
         cache_decisions,
         unchanged: false,
+        diagnostics: target.diagnostics,
     })
 }
 
 /// Shared immutable inputs used while generating and staging root build units.
 struct BuildContext<'a> {
-    project: &'a LoadedProject,
-    metadata: &'a Metadata,
     view: &'a ProjectAnalysisView,
+    debug_info: bool,
     target: &'a TargetPlan,
     command_key: &'a str,
     cache_root: &'a Path,
@@ -429,7 +376,7 @@ impl BuildContext<'_> {
                 .zip(&unit.scripts)
                 .all(|((artifact, _), script)| {
                     artifact.kind == "pex"
-                        && artifact.format == "pex-3.2-skyrim-se"
+                        && artifact.format == unit.format
                         && artifact.script == script.script
                         && artifact.source_package == script.package.name
                         && artifact.source_path == script.source_path
@@ -497,33 +444,26 @@ impl BuildContext<'_> {
             if self.cancelled.load(Ordering::Relaxed) {
                 return Err(BuildError::Cancelled);
             }
-            let mir = self
+            let (file, mir) = self
                 .target
                 .scripts
                 .get(&script.script)
                 .ok_or_else(|| BuildError::MissingSemantic(script.script.clone()))?;
-            let input =
-                plan::source_input(self.project, &script.package.source, &script.source_path)
-                    .ok_or_else(|| BuildError::MissingSemantic(script.script.clone()))?;
-            let file = self
-                .view
-                .file_for(&input.package_key, &input.canonical_path)
-                .ok_or_else(|| BuildError::MissingSemantic(script.script.clone()))?;
+            let input = &self.view.sources[file];
             let options = folio_backend_pex::EmissionOptions {
                 source_file_name: script.source_path.clone(),
                 user_name: String::new(),
                 computer_name: String::new(),
                 compilation_time: 0,
-                debug_info: self.metadata.debug_info,
-                source_text: BTreeMap::from([(file, input.text.to_string())]),
-                user_flags: self.target.user_flags.clone(),
+                debug_info: self.debug_info,
+                source_text: BTreeMap::from([(*file, input.text.to_string())]),
             };
             let bytes = folio_backend_pex::emit(mir, &options).map_err(BuildError::Diagnostics)?;
             let artifact = ArtifactRecord {
                 kind: "pex".into(),
                 path: script.artifact_path.clone(),
                 digest: blake3::hash(&bytes).to_hex().to_string(),
-                format: "pex-3.2-skyrim-se".into(),
+                format: unit.format.clone(),
                 script: script.script.clone(),
                 source_package: script.package.name.clone(),
                 source_path: script.source_path.clone(),

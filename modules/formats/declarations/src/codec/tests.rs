@@ -50,74 +50,8 @@ fn binary_checks_header_hash_truncation_and_trailing_data() {
 }
 
 #[test]
-fn schema_one_binary_keeps_its_exact_legacy_tuple_shape() {
-    let member = (
-        "Run",
-        0u8,
-        Vec::<String>::new(),
-        None::<String>,
-        2u8,
-        0u8,
-        None::<String>,
-        Vec::<(String, String, u8, Option<String>)>::new(),
-    );
-    let state = ("Busy", true, vec![member.clone()]);
-    let script = (
-        "Demo",
-        None::<String>,
-        false,
-        Vec::<String>::new(),
-        Vec::<String>::new(),
-        vec![member],
-        vec![state],
-        Some(("Demo.psc", 1u32, 1u32)),
-    );
-    let payload = rmp_serde::to_vec(&(
-        1u32,
-        "papyrus-skyrim",
-        "fixture",
-        None::<String>,
-        vec![script],
-    ))
-    .unwrap();
-    let mut encoder =
-        flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-    encoder.write_all(&payload).unwrap();
-    let compressed = encoder.finish().unwrap();
-    let mut carrier = MAGIC.to_vec();
-    carrier.extend_from_slice(&1u32.to_le_bytes());
-    carrier.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-    carrier.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
-    carrier.extend_from_slice(blake3::hash(&payload).as_bytes());
-    carrier.extend_from_slice(&compressed);
-    let bundle = decode(&carrier).unwrap();
-    assert_eq!(bundle.schema, 1);
-    assert_eq!(bundle.scripts[0].name, "Demo");
-    assert!(bundle.scripts[0].members[0].is_native());
-    assert!(bundle.scripts[0].states[0].auto);
-    assert_eq!(bundle.scripts[0].documentation, None);
-    assert_eq!(bundle.scripts[0].states[0].documentation, None);
-    assert_eq!(bundle.scripts[0].members[0].documentation, None);
-    for format in [DeclarationFormat::Json, DeclarationFormat::Binary] {
-        let upgraded = decode(&encode(&bundle, format).unwrap()).unwrap();
-        assert_eq!(upgraded.schema, SCHEMA_VERSION);
-        assert_eq!(
-            crate::semantic_digest(&bundle),
-            crate::semantic_digest(&upgraded)
-        );
-    }
-    // A legacy-layout payload falsely advertised as schema 2 must remain invalid.
-    carrier[8..12].copy_from_slice(&SCHEMA_VERSION.to_le_bytes());
-    assert!(decode(&carrier).is_err());
-    let mut carrier = encode(&bundle, DeclarationFormat::Binary).unwrap();
-    carrier[8..12].copy_from_slice(&1u32.to_le_bytes());
-    assert!(decode(&carrier).is_err());
-}
-
-#[test]
 fn documentation_round_trips_and_does_not_change_semantic_identity() {
-    let original = sample();
-    let mut bundle = original;
+    let mut bundle = sample();
     bundle.scripts[0].documentation = Some("Script docs\nSecond line".into());
     bundle.scripts[0].members[0].documentation = Some("Callable docs".into());
     bundle.scripts[0].states.push(crate::State {
@@ -137,9 +71,6 @@ fn documentation_round_trips_and_does_not_change_semantic_identity() {
     for format in [DeclarationFormat::Json, DeclarationFormat::Binary] {
         assert_eq!(decode(&encode(&bundle, format).unwrap()).unwrap(), bundle);
     }
-    bundle.schema = 1;
-    assert!(validate(&bundle).is_err());
-    bundle.schema = SCHEMA_VERSION;
     bundle.scripts[0].documentation = Some("x".repeat(crate::validation::MAX_STRING + 1));
     assert!(validate(&bundle).is_err());
     bundle.scripts[0].documentation = Some("   ".into());
@@ -147,11 +78,92 @@ fn documentation_round_trips_and_does_not_change_semantic_identity() {
 }
 
 #[test]
-fn schema_one_json_loads_without_documentation_and_rejects_new_fields() {
-    let legacy = br#"{"format":"folio-declarations","schema":1,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Demo"}]}"#;
-    let old = decode(legacy).unwrap();
-    assert_eq!(old.scripts[0].documentation, None);
-    let mut value = serde_json::from_slice::<serde_json::Value>(legacy).unwrap();
-    value["scripts"][0]["documentation"] = "New docs".into();
-    assert!(decode(&serde_json::to_vec(&value).unwrap()).is_err());
+fn invalid_type_shapes_are_rejected_at_the_declaring_slot() {
+    let mut bundle = sample();
+    let member = &mut bundle.scripts[0].members[0];
+    let crate::MemberData::UnknownCallable { parameters, .. } = &mut member.data else {
+        panic!("expected callable");
+    };
+    parameters[1].ty = "Int[][]".into();
+    // Use raw serializers to exercise both readers independently of encode's input checks.
+    for bytes in [
+        serde_json::to_vec(&bundle).unwrap(),
+        encode_binary(&bundle).unwrap(),
+    ] {
+        assert!(matches!(
+            decode(&bytes),
+            Err(DecodeError::Invalid { field, .. })
+                if field == "scripts[0].members[0].parameters[1].ty"
+        ));
+    }
+}
+
+#[test]
+fn type_checks_cover_storage_and_state_returns_without_reinterpreting_names() {
+    let mut bundle = sample();
+    // An external declaration may retain a name that cannot be spelled in source.
+    bundle.scripts[0].members[0].name = "\u{212a}ept".into();
+    let mut callable = bundle.scripts[0].members.remove(0);
+    let crate::MemberData::UnknownCallable { return_type, .. } = &mut callable.data else {
+        panic!("expected callable");
+    };
+    *return_type = Some("None".into());
+    bundle.scripts[0].states.push(crate::State {
+        name: "Busy".into(),
+        documentation: None,
+        auto: false,
+        members: vec![callable],
+    });
+    assert!(matches!(
+        validate(&bundle),
+        Err(DecodeError::Invalid { field, .. })
+            if field == "scripts[0].states[0].members[0].return_type"
+    ));
+    let crate::MemberData::UnknownCallable { return_type, .. } =
+        &mut bundle.scripts[0].states[0].members[0].data
+    else {
+        panic!("expected callable");
+    };
+    *return_type = None;
+    assert!(validate(&bundle).is_ok());
+    let crate::MemberData::Property { ty, .. } = &mut bundle.scripts[0].members[0].data else {
+        panic!("expected property");
+    };
+    *ty = "Int[][]".into();
+    assert!(matches!(
+        validate(&bundle),
+        Err(DecodeError::Invalid { field, .. }) if field == "scripts[0].members[0].ty"
+    ));
+}
+
+#[test]
+fn forward_type_references_and_unavailable_defaults_survive_round_trip() {
+    let mut bundle = sample();
+    let crate::MemberData::UnknownCallable {
+        return_type,
+        parameters,
+        ..
+    } = &mut bundle.scripts[0].members[0].data
+    else {
+        panic!("expected callable");
+    };
+    *return_type = Some("OtherScript[]".into());
+    parameters[0].ty = "OtherScript".into();
+    parameters[1].ty = "Int[]".into();
+    parameters[1].default = crate::ParameterDefault::Literal("None".into());
+    for format in [DeclarationFormat::Json, DeclarationFormat::Binary] {
+        let decoded = decode(&encode(&bundle, format).unwrap()).unwrap();
+        let member = &decoded.scripts[0].members[0];
+        assert_eq!(member.ty(), Some("OtherScript[]"));
+        assert_eq!(member.kind(), crate::MemberKind::UnknownCallable);
+        assert_eq!(
+            member.parameters()[0].default,
+            crate::ParameterDefault::Required
+        );
+        assert_eq!(member.parameters()[1].default.literal(), Some("None"));
+        assert_eq!(
+            member.parameters()[2].default,
+            crate::ParameterDefault::Unknown
+        );
+    }
 }

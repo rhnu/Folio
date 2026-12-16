@@ -2,13 +2,10 @@
 use std::fmt::Write as _;
 
 use folio_hir::Symbol;
-use folio_project_model::{DependencyKind, SourceId};
+use folio_papyrus::PapyrusDialect;
 use folio_source::SourceSpan;
 
-use super::{
-    Arc, BTreeMap, LoadedProject, Metadata, PathBuf, PositionEncoding, ProjectAnalysisView, Value,
-    json, settings,
-};
+use super::{PositionEncoding, ProjectAnalysisView, Value, json, settings};
 use crate::protocol::{path_to_uri, percent_decode, range_json};
 
 /// Escape user-authored prose before placing it inside trusted navigation Markdown.
@@ -50,22 +47,22 @@ pub(super) fn command_link(title: &str, command: &str, arguments: &Value) -> Str
 }
 
 /// A variable-length fence keeps literal defaults inside the highlighted code.
-fn code(value: &str) -> String {
-    let value = readable_declaration(value);
+fn code(value: &str, dialect: PapyrusDialect) -> String {
+    let value = readable_declaration(value, dialect);
     let longest = value.split(|ch| ch != '~').map(str::len).max().unwrap_or(0);
     let fence = "~".repeat(longest.max(2) + 1);
     format!("{fence}papyrus\n{value}\n{fence}")
 }
 
 /// Break long parameter lists at CST-equivalent token boundaries, never inside literals.
-fn readable_declaration(value: &str) -> String {
+fn readable_declaration(value: &str, dialect: PapyrusDialect) -> String {
     let mut lines = Vec::new();
     for line in value.lines() {
         if line.chars().count() <= 88 {
             lines.push(line.to_owned());
             continue;
         }
-        let tokens = folio_papyrus::lex(line);
+        let tokens = folio_papyrus::lex(line, dialect);
         let mut depth = 0usize;
         let mut open = None;
         let mut close = None;
@@ -122,10 +119,11 @@ pub(super) fn hover_text(
     settings: &settings::EditorSettings,
     markdown: bool,
     links: &[String],
+    dialect: PapyrusDialect,
 ) -> String {
     let mut context = item.owner_script.clone().unwrap_or_else(|| {
         match item.language.as_ref().map(|help| help.dialect) {
-            Some(folio_papyrus::PapyrusDialect::Skyrim) => "Skyrim Papyrus".into(),
+            Some(PapyrusDialect::Skyrim) => "Skyrim Papyrus".into(),
             None => "Papyrus".into(),
         }
     });
@@ -144,7 +142,7 @@ pub(super) fn hover_text(
         header.push(if markdown { prose(&context) } else { context });
     }
     header.push(if markdown {
-        code(&item.declaration)
+        code(&item.declaration, dialect)
     } else {
         item.declaration.clone()
     });
@@ -166,7 +164,7 @@ pub(super) fn hover_text(
             if let Some(example) = help.example {
                 text.push_str("\n\n");
                 text.push_str(&if markdown {
-                    code(example)
+                    code(example, help.dialect)
                 } else {
                     example.into()
                 });
@@ -230,45 +228,6 @@ pub(super) fn virtual_owner(uri: &str) -> Option<String> {
         .strip_suffix(".psc")?;
     let owner = percent_decode(encoded)?;
     (!owner.is_empty() && !owner.contains(['/', '\\', '?', '#'])).then_some(owner)
-}
-
-/// Retrieve only the resolver's verified PSC snapshot for the selected provider.
-pub(super) fn external_source(
-    metadata: &Metadata,
-    loaded: &LoadedProject,
-    owner: &str,
-    overlays: &BTreeMap<PathBuf, Arc<str>>,
-) -> Option<(PathBuf, String)> {
-    let selected = &metadata
-        .scripts
-        .iter()
-        .find(|item| item.script.eq_ignore_ascii_case(owner))?
-        .selected;
-    let dependency = loaded.dependencies.iter().find(|dependency| {
-        dependency.source_id == selected.package.source && dependency.kind == DependencyKind::Psc
-    })?;
-    let path = dependency
-        .canonical_path
-        .join(selected.declaration.as_ref()?.source_path.as_ref()?);
-    if let Some(text) = overlays.get(&path) {
-        return Some((path, text.to_string()));
-    }
-    let bytes = loaded
-        .input_snapshots
-        .iter()
-        .find_map(|snapshot| match snapshot {
-            folio_project_resolve::io::InputSnapshot::File {
-                path: candidate,
-                bytes,
-            } if candidate == &path => Some(bytes),
-            _ => None,
-        })?;
-    let SourceId::Dependency { index, .. } = dependency.source_id else {
-        return None;
-    };
-    let encoding = loaded.root.manifest.dependencies.get(index)?.encoding;
-    let text = folio_project_resolve::io::decode_source(bytes, encoding).ok()?;
-    Some((path, text))
 }
 
 #[cfg(test)]

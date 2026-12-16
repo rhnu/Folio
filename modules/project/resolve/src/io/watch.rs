@@ -1,8 +1,6 @@
 //! Watch inputs are planned before decoding any dependency carrier.
 
-use super::{
-    BTreeSet, DependencyKind, FolioHome, MANIFEST_FILE, Path, PathBuf, discover, fs, manifest, repo,
-};
+use super::{BTreeSet, DependencyKind, FolioHome, Path, PathBuf, discover, fs, repo};
 
 #[derive(Clone, Debug, Default)]
 pub struct WatchPlan {
@@ -11,58 +9,52 @@ pub struct WatchPlan {
     pub directories: Vec<PathBuf>,
 }
 
-/// Best effort plan remains useful even when the manifest or dependencies are invalid.
-pub fn watch_plan(start: &Path, explicit: Option<&Path>) -> WatchPlan {
-    let home = FolioHome::from_env().ok();
-    plan(start, explicit, home.as_ref())
-}
-
-pub fn watch_plan_with_home(start: &Path, explicit: Option<&Path>, home: &FolioHome) -> WatchPlan {
-    plan(start, explicit, Some(home))
-}
-
-fn plan(start: &Path, explicit: Option<&Path>, home: Option<&FolioHome>) -> WatchPlan {
+/// Retain recovery watches even when discovery or parsing failed.
+pub(super) fn unavailable(start: &Path, explicit: Option<&Path>) -> WatchPlan {
     let mut files = BTreeSet::new();
     let mut directories = BTreeSet::new();
-    let path = discover(start, explicit)
+    if let Some(path) = discover(start, explicit)
         .ok()
-        .or_else(|| explicit.map(absolute));
-    let Some(path) = path else {
-        add_directory(start, &mut directories);
-        return WatchPlan {
-            files: files.into_iter().collect(),
-            directories: directories.into_iter().collect(),
-        };
-    };
-    files.insert(path.clone());
-    let base = path.parent().unwrap_or(start);
-    if let Ok(text) = fs::read_to_string(&path)
-        && let Ok(manifest) = manifest::parse(MANIFEST_FILE, &text)
+        .or_else(|| explicit.map(absolute))
     {
-        let source_root = base.join(&manifest.source_path.value);
-        add_file(&source_root, &mut files, &mut directories);
-        add_directory(&source_root, &mut directories);
-        for dependency in manifest.dependencies {
-            match dependency.kind {
-                DependencyKind::Psc | DependencyKind::Pex => {
-                    let path = base.join(dependency.path.value);
-                    add_file(&path, &mut files, &mut directories);
-                    add_directory(&path, &mut directories);
-                },
-                DependencyKind::Decl => add_file(
-                    &base.join(dependency.path.value),
-                    &mut files,
-                    &mut directories,
-                ),
-                DependencyKind::Repo => {
-                    if let Some(home) = home {
-                        for candidate in repo::repo_candidates(&home.repo(), &dependency.path.value)
-                        {
-                            add_file(&candidate, &mut files, &mut directories);
-                        }
-                    }
-                },
-            }
+        add_file(&path, &mut files, &mut directories);
+    } else {
+        add_directory(start, &mut directories);
+    }
+    WatchPlan {
+        files: files.into_iter().collect(),
+        directories: directories.into_iter().collect(),
+    }
+}
+
+pub(super) fn for_manifest(
+    path: &Path,
+    base: &Path,
+    manifest: &folio_project_model::Manifest,
+    home: &FolioHome,
+) -> WatchPlan {
+    let mut files = BTreeSet::from([path.to_owned()]);
+    let mut directories = BTreeSet::new();
+    let source_root = base.join(&manifest.source_path.value);
+    add_file(&source_root, &mut files, &mut directories);
+    add_directory(&source_root, &mut directories);
+    for dependency in &manifest.dependencies {
+        match dependency.kind {
+            DependencyKind::Psc | DependencyKind::Pex => {
+                let path = base.join(&dependency.path.value);
+                add_file(&path, &mut files, &mut directories);
+                add_directory(&path, &mut directories);
+            },
+            DependencyKind::Decl => add_file(
+                &base.join(&dependency.path.value),
+                &mut files,
+                &mut directories,
+            ),
+            DependencyKind::Repo => {
+                for candidate in repo::repo_candidates(&home.repo(), &dependency.path.value) {
+                    add_file(&candidate, &mut files, &mut directories);
+                }
+            },
         }
     }
     WatchPlan {

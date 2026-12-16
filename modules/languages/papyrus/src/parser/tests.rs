@@ -80,6 +80,8 @@ fn documentation_requires_an_eligible_header_on_the_previous_line() {
 fn cast_and_comparison_grouping_produces_reference_values() {
     for (expression, expected) in [
         ("1 As Float + 2.0", 3.0),
+        ("1 \\ ; read the left side\r\n + 2", 3.0),
+        ("1 \\ ;/ note /;\n As Float * 3.0", 3.0),
         ("-2 As Float + 3.0", 1.0),
         ("2 == 3 < 4", 1.0),
         ("1 + 2 * 3 As Float", 7.0),
@@ -104,6 +106,38 @@ fn cast_and_comparison_grouping_produces_reference_values() {
     }
     let result = parsed("ScriptName Sample\nFunction Run()\nReturn value As Int[]\nEndFunction\n");
     assert!(result.errors.is_empty(), "{:?}", result.errors);
+}
+
+#[test]
+fn later_dialect_words_can_be_skyrim_names_in_statements() {
+    let result = parsed(
+        "ScriptName Sample\nFunction Run(Int Group)\nGroup = 1\nEndGroup(Group)\nEndFunction\n",
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+}
+
+#[test]
+fn arguments_require_an_identifier_label_and_a_value_after_each_comma() {
+    let valid = parsed(
+        "ScriptName Sample\nFunction Run()\nCall(name \\ ; label\n = 1, value = Tick())\nEndFunction\n",
+    );
+    assert!(valid.errors.is_empty(), "{:?}", valid.errors);
+    for call in [
+        "Call(Tick() = 1)",
+        "Call(1 = 2)",
+        "Call(True = 1)",
+        "Call(1,)",
+    ] {
+        let source = format!("ScriptName Sample\nFunction Run()\n{call}\nEndFunction\n");
+        assert!(!parsed(&source).errors.is_empty(), "{call}");
+    }
+    let bad_signature = parsed("ScriptName Sample\nFunction Run(Int x,) Native\n");
+    assert!(
+        bad_signature
+            .errors
+            .iter()
+            .any(|issue| { issue.kind == SyntaxErrorKind::Missing(SyntaxKind::Ident) })
+    );
 }
 
 // Independent evaluation makes parser grouping observable without copying binding powers.

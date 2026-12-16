@@ -1,5 +1,6 @@
 //! Offline, dialect-specific help for source language tokens and literal values.
 use folio_papyrus::{PapyrusDialect, SyntaxKind, SyntaxNode, SyntaxToken};
+use folio_profiles::{FlagScope, StandardFlag};
 use folio_source::TextRange;
 
 use crate::Hover;
@@ -25,7 +26,7 @@ pub fn language_hover(
         return None;
     }
     let parse = folio_papyrus::parse(text, dialect);
-    at(&parse.syntax(), dialect, byte)
+    at(&token_at(&parse.syntax(), byte)?, parse.dialect)
 }
 
 pub(crate) fn token_at(root: &SyntaxNode, byte: usize) -> Option<SyntaxToken> {
@@ -37,12 +38,7 @@ pub(crate) fn token_at(root: &SyntaxNode, byte: usize) -> Option<SyntaxToken> {
     (range.start <= byte && byte < range.end).then_some(token)
 }
 
-pub(crate) fn at(
-    root: &SyntaxNode,
-    dialect: PapyrusDialect,
-    byte: usize,
-) -> Option<(Hover, TextRange)> {
-    let token = token_at(root, byte)?;
+pub(crate) fn at(token: &SyntaxToken, dialect: PapyrusDialect) -> Option<(Hover, TextRange)> {
     let parent = token.parent()?;
     let word = token.text().to_ascii_lowercase();
     let literal = match token.kind() {
@@ -62,7 +58,9 @@ pub(crate) fn at(
                 catalog::skyrim(ty, parent.kind())?
             } else if token.kind() == SyntaxKind::Ident {
                 // Flags are not reserved identifiers. Only explain their declaration use.
-                if matches!(word.as_str(), "hidden" | "conditional") && !standard_flag(&token) {
+                if !dialect.is_keyword(&word)
+                    && !standard_flag(token, dialect.standard_flag(&word)?)
+                {
                     return None;
                 }
                 if matches!(word.as_str(), "self" | "parent")
@@ -76,7 +74,7 @@ pub(crate) fn at(
             }
         },
     };
-    let mut range = crate::symbols::token_range(&token);
+    let mut range = crate::symbols::token_range(token);
     let mut declaration = entry.title.to_owned();
     let mut details = Vec::new();
     let mut literal_valid = None;
@@ -168,12 +166,7 @@ fn negative_literal(literal: &SyntaxNode) -> Option<TextRange> {
     let sign = parent
         .children_with_tokens()
         .filter_map(folio_papyrus::SyntaxElement::into_token)
-        .find(|token| {
-            !matches!(
-                token.kind(),
-                SyntaxKind::Whitespace | SyntaxKind::Comment | SyntaxKind::Continuation
-            )
-        })?;
+        .find(|token| !token.kind().is_trivia())?;
     (sign.kind() == SyntaxKind::Minus).then(|| crate::symbols::token_range(&sign))
 }
 
@@ -187,28 +180,23 @@ fn integer_value(text: &str, negative: bool) -> Option<i32> {
 }
 
 /// The parser keeps flag words as Ident tokens, just like declaration names.
-fn standard_flag(token: &SyntaxToken) -> bool {
+fn standard_flag(token: &SyntaxToken, flag: &StandardFlag) -> bool {
     let Some(parent) = token.parent() else {
         return false;
     };
     let kind = parent.kind();
-    if !matches!(
-        kind,
-        SyntaxKind::ScriptDecl | SyntaxKind::PropertyDecl | SyntaxKind::VariableDecl
-    ) {
-        return false;
-    }
-    if kind == SyntaxKind::VariableDecl
-        && (token.text().eq_ignore_ascii_case("hidden")
-            || parent.ancestors().any(|node| {
-                matches!(
-                    node.kind(),
-                    SyntaxKind::FunctionDecl | SyntaxKind::EventDecl
-                )
-            }))
-    {
-        return false;
-    }
+    let scope = match kind {
+        SyntaxKind::ScriptDecl => FlagScope::Script,
+        SyntaxKind::PropertyDecl => FlagScope::Property,
+        SyntaxKind::VariableDecl
+            if parent
+                .parent()
+                .is_some_and(|node| node.kind() == SyntaxKind::Root) =>
+        {
+            FlagScope::Variable
+        },
+        _ => return false,
+    };
     let words = parent
         .children_with_tokens()
         .filter_map(folio_papyrus::SyntaxElement::into_token)
@@ -227,7 +215,11 @@ fn standard_flag(token: &SyntaxToken) -> bool {
         SyntaxKind::VariableDecl => 1,
         _ => return false,
     };
-    words.iter().skip(skip).any(|item| item == token)
+    let flags = words.get(skip..).unwrap_or_default();
+    let auto = flags
+        .iter()
+        .any(|item| item.text().eq_ignore_ascii_case("Auto"));
+    flags.contains(token) && scope.accepts(flag.scopes, auto)
 }
 
 #[cfg(test)]

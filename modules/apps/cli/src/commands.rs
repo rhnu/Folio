@@ -9,7 +9,8 @@ use std::{
 
 use clap::CommandFactory;
 use folio_build::{
-    ProjectAnalysis,
+    ProjectAnalysis, ProjectSnapshot,
+    check::check_target,
     execute::{self, BuildError},
     output,
 };
@@ -18,8 +19,10 @@ use folio_format::format_source;
 use folio_format_pex::PexDebugIssue;
 use folio_lint::{LintConfig, lint_script};
 use folio_papyrus::PapyrusDialect;
-use folio_project_model::Metadata;
-use folio_project_resolve::{LoadedProject, io::load_root_sources, load_and_resolve};
+use folio_project_resolve::{
+    io::{load_root_sources, manifest_dialect},
+    load_and_resolve,
+};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -41,18 +44,10 @@ fn run_fmt(
     write: bool,
 ) -> Result<ExitCode, CliError> {
     let roots = load_root_sources(cwd, manifest).map_err(CliError::Project)?;
-    if !roots.language.eq_ignore_ascii_case("papyrus")
-        || !roots.dialect.eq_ignore_ascii_case("skyrim")
-    {
-        return Err(CliError::Format(format!(
-            "unsupported formatter language/dialect: {}/{}",
-            roots.language, roots.dialect
-        )));
-    }
     let mut changes = Vec::new();
     let mut invalid = false;
     for source in roots.inputs {
-        match format_source(&source.text, PapyrusDialect::Skyrim) {
+        match format_source(&source.text, roots.dialect) {
             Ok(candidate) if candidate != source.text.as_ref() => {
                 changes.push((source.canonical_path, source.text, candidate));
             },
@@ -116,6 +111,7 @@ fn run_fmt(
 fn run_declarations_generate(
     source_root: &Path,
     source: &str,
+    dialect: PapyrusDialect,
     encoding: SourceEncoding,
     output: Option<&Path>,
     repo: Option<&str>,
@@ -140,8 +136,8 @@ fn run_declarations_generate(
             ));
         },
     };
-    let bundle =
-        generate_psc_directory(source_root, source, encoding).map_err(CliError::Project)?;
+    let bundle = generate_psc_directory(source_root, source, dialect, encoding)
+        .map_err(CliError::Project)?;
     let bytes = folio_format_declarations::encode(&bundle, format)
         .map_err(|error| CliError::Declarations(error.to_string()))?;
     let path = if let (Some(home), Some(key)) = (home, repo) {
@@ -284,7 +280,9 @@ fn run_command(
             let cwd = std::env::current_dir().map_err(CliError::CurrentDirectory)?;
             result = run_fmt(output, &cwd, manifest, write)?;
         },
-        Some(ProjectCommand::Declarations { command }) => run_declarations(output, command)?,
+        Some(ProjectCommand::Declarations { command }) => {
+            run_declarations(output, command, manifest)?;
+        },
         Some(command) => {
             result = run_project(output, &command, manifest)?;
         },
@@ -293,7 +291,11 @@ fn run_command(
 }
 
 /// Generate declarations or enumerate the selected local repository.
-fn run_declarations(output: &mut impl Write, command: DeclarationsCommand) -> Result<(), CliError> {
+fn run_declarations(
+    output: &mut impl Write,
+    command: DeclarationsCommand,
+    manifest: Option<&Path>,
+) -> Result<(), CliError> {
     match command {
         DeclarationsCommand::Generate {
             source_root,
@@ -303,9 +305,16 @@ fn run_declarations(output: &mut impl Write, command: DeclarationsCommand) -> Re
             repo,
             format,
         } => {
+            // Generation may be creating one of the project's own missing dependencies.
+            let dialect = manifest
+                .map(manifest_dialect)
+                .transpose()
+                .map_err(CliError::Project)?
+                .unwrap_or_default();
             let (count, path) = run_declarations_generate(
                 &source_root,
                 &source,
+                dialect,
                 encoding,
                 path.as_deref(),
                 repo.as_deref(),
@@ -342,8 +351,14 @@ fn run_project(
 ) -> Result<ExitCode, CliError> {
     let mut result = ExitCode::SUCCESS;
     let cwd = std::env::current_dir().map_err(CliError::CurrentDirectory)?;
-    let (loaded, metadata) = load_and_resolve(&cwd, manifest).map_err(CliError::Project)?;
-    let root = Path::new(&loaded.root_key)
+    let project = load_and_resolve(&cwd, manifest).map_err(CliError::Project)?;
+    let metadata = project.metadata();
+    let snapshot = || {
+        ProjectAnalysis::new()
+            .sync_project(&project)
+            .map_err(CliError::Analysis)
+    };
+    let root = Path::new(&project.loaded().root_key)
         .parent()
         .ok_or_else(|| CliError::ProjectCreation("manifest has no parent directory".into()))?;
     match command {
@@ -355,13 +370,13 @@ fn run_project(
             unreachable!("handled before project loading")
         },
         ProjectCommand::Check { format } => {
-            result = check_project(output, &loaded, &metadata, *format)?;
+            result = check_project(output, &snapshot()?, *format)?;
         },
         ProjectCommand::Lint { format } => {
-            result = lint_project(output, &loaded, &metadata, *format)?;
+            result = lint_project(output, &snapshot()?, *format)?;
         },
         ProjectCommand::Build { format } => {
-            result = build_project(output, &loaded, &metadata, *format, root)?;
+            result = build_project(output, &snapshot()?, *format)?;
         },
         ProjectCommand::Inspect { pex: None, format } => {
             result = inspect_project(output, root, *format)?;
@@ -371,111 +386,81 @@ fn run_project(
         },
         ProjectCommand::Metadata {
             format: OutputFormat::Json,
-        } => write_json(output, &metadata)?,
+        } => write_json(output, metadata)?,
         ProjectCommand::Metadata {
             format: OutputFormat::Text,
-        } => print_metadata(output, &metadata)?,
+        } => print_metadata(output, metadata)?,
         ProjectCommand::Tree {
             format: OutputFormat::Json,
-        } => write_json(output, &TreeView::from(&metadata))?,
+        } => write_json(output, &TreeView::from(metadata))?,
         ProjectCommand::Tree {
             format: OutputFormat::Text,
-        } => print_tree(output, &metadata)?,
+        } => print_tree(output, metadata)?,
     }
     Ok(result)
 }
 
-/// Execute the check operation using resolved project inputs.
+/// Check and build use the same semantic and target legality decisions.
 fn check_project(
     output: &mut impl Write,
-    loaded: &LoadedProject,
-    metadata: &Metadata,
+    snapshot: &ProjectSnapshot,
     format: OutputFormat,
 ) -> Result<ExitCode, CliError> {
-    let mut result = ExitCode::SUCCESS;
-    let mut service = ProjectAnalysis::new();
-    let view = service
-        .sync_project(loaded, metadata)
-        .map_err(CliError::Analysis)?;
-    let mut diagnostics = view.diagnostics();
-    if !diagnostics
-        .iter()
-        .any(|item| item.severity == Severity::Error)
-    {
-        match execute::check_target(loaded, metadata, &view) {
-            Ok(()) => {},
-            Err(BuildError::Diagnostics(mut issues)) => {
-                diagnostics.append(&mut issues);
-            },
-            Err(cause) => return Err(CliError::Build(cause)),
-        }
-    }
-    let report = CheckReport::new(&metadata.target, &view, &diagnostics);
-    match format {
-        OutputFormat::Json => write_json(output, &report)?,
-        OutputFormat::Text => print_check(output, &report, "check")?,
-    }
-    if diagnostics
-        .iter()
-        .any(|diagnostic| diagnostic.severity == Severity::Error)
-    {
-        result = ExitCode::from(2);
-    }
-    Ok(result)
+    let diagnostics = check_target(snapshot, &|| false).map_err(CliError::Build)?;
+    report_diagnostics(output, snapshot, format, "check", &diagnostics)
 }
 
-/// Execute the lint operation using resolved project inputs.
+/// Lint works on partial HIR and never changes whether a project can compile.
 fn lint_project(
     output: &mut impl Write,
-    loaded: &LoadedProject,
-    metadata: &Metadata,
+    snapshot: &ProjectSnapshot,
     format: OutputFormat,
 ) -> Result<ExitCode, CliError> {
-    let mut result = ExitCode::SUCCESS;
-    let root_manifest = &loaded.root.manifest;
-    let config = LintConfig::from_rules(&root_manifest.lint_rules)
-        .map_err(|error| CliError::Lint(error.to_string()))?;
-    let mut service = ProjectAnalysis::new();
-    let view = service
-        .sync_project(loaded, metadata)
-        .map_err(CliError::Analysis)?;
-    let mut diagnostics = Vec::new();
-    for (&file, source) in &view.sources {
-        if source.package_key != loaded.root_key {
-            continue;
-        }
-        if let Some(script) = view.analysis.hir(file) {
-            diagnostics.extend(lint_script(&script, &config));
-        }
-    }
-    let report = CheckReport::new(&metadata.target, &view, &diagnostics);
+    let rules = &snapshot.project().loaded().root.manifest.lint_rules;
+    let config =
+        LintConfig::from_rules(rules).map_err(|error| CliError::Lint(error.to_string()))?;
+    let view = snapshot.view();
+    let diagnostics = view
+        .analysis
+        .file_ids()
+        .filter_map(|file| view.analysis.hir(file))
+        .flat_map(|script| lint_script(&script, &config))
+        .collect::<Vec<_>>();
+    info!(diagnostics = diagnostics.len(), "project lint completed");
+    report_diagnostics(output, snapshot, format, "lint", &diagnostics)
+}
+
+fn report_diagnostics(
+    output: &mut impl Write,
+    snapshot: &ProjectSnapshot,
+    format: OutputFormat,
+    command: &str,
+    diagnostics: &[folio_diagnostics::Diagnostic],
+) -> Result<ExitCode, CliError> {
+    let report = CheckReport::new(snapshot, diagnostics);
     match format {
         OutputFormat::Json => write_json(output, &report)?,
-        OutputFormat::Text => print_check(output, &report, "lint")?,
+        OutputFormat::Text => print_check(output, &report, command)?,
     }
-    if diagnostics
-        .iter()
-        .any(|item| item.severity == Severity::Error)
-    {
-        result = ExitCode::from(2);
-    }
-    info!(diagnostics = diagnostics.len(), "project lint completed");
-    Ok(result)
+    Ok(
+        if diagnostics
+            .iter()
+            .any(|item| item.severity == Severity::Error)
+        {
+            ExitCode::from(2)
+        } else {
+            ExitCode::SUCCESS
+        },
+    )
 }
 
 /// Execute the build operation using resolved project inputs.
 fn build_project(
     output: &mut impl Write,
-    loaded: &LoadedProject,
-    metadata: &Metadata,
+    snapshot: &ProjectSnapshot,
     format: OutputFormat,
-    root: &Path,
 ) -> Result<ExitCode, CliError> {
     let mut result = ExitCode::SUCCESS;
-    let mut service = ProjectAnalysis::new();
-    let view = service
-        .sync_project(loaded, metadata)
-        .map_err(CliError::Analysis)?;
     let exe = std::env::current_exe().map_err(|cause| {
         CliError::ProjectCreation(format!("locate compiler executable: {cause}"))
     })?;
@@ -487,27 +472,15 @@ fn build_project(
     })?;
     let compiler_identity = blake3::hash(&executable_bytes).to_hex().to_string();
     let cancellation = AtomicBool::new(false);
-    match execute::build_project(
-        loaded,
-        metadata,
-        &view,
-        root,
-        &compiler_identity,
-        &cancellation,
-    ) {
+    match execute::build_project(snapshot, &compiler_identity, &cancellation) {
         Ok(outcome) => {
-            let warnings = view
-                .diagnostics()
-                .into_iter()
-                .filter(|item| item.severity != Severity::Error)
-                .collect::<Vec<_>>();
-            let report = CheckReport::new(&metadata.target, &view, &warnings);
+            let report = CheckReport::new(snapshot, &outcome.diagnostics);
             match format {
                 OutputFormat::Json => {
                     write_build_json(output, &outcome, &report)?;
                 },
                 OutputFormat::Text => {
-                    if !warnings.is_empty() {
+                    if !outcome.diagnostics.is_empty() {
                         print_check(output, &report, "build")?;
                     }
                     print_build(output, &outcome)?;
@@ -515,7 +488,7 @@ fn build_project(
             }
         },
         Err(BuildError::Diagnostics(issues)) => {
-            let report = CheckReport::new(&metadata.target, &view, &issues);
+            let report = CheckReport::new(snapshot, &issues);
             match format {
                 OutputFormat::Json => write_json(output, &report)?,
                 OutputFormat::Text => print_check(output, &report, "check")?,

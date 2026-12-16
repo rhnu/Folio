@@ -122,19 +122,19 @@ pub fn resolve(
         id: root_id.clone(),
         source_root: Some(manifest.source_path.value.clone()),
         source_files,
-        language: Some(manifest.language.clone()),
-        dialect: Some(manifest.dialect.clone()),
+        language: Some("papyrus".into()),
+        dialect: Some(manifest.compilation.dialect.as_str().into()),
     });
     let metadata = Metadata {
         schema: METADATA_SCHEMA,
         root: root_id,
-        target: manifest.target.clone(),
-        profile: manifest.profile.clone(),
-        fill_missing_arguments: manifest.fill_missing_arguments,
-        debug_info: manifest.debug_info,
+        target: manifest.compilation.target.id.into(),
+        profile: manifest.compilation.build.profile.clone(),
+        fill_missing_arguments: manifest.compilation.fill_missing_arguments,
+        debug_info: manifest.compilation.build.debug_info,
         source: manifest.source_path.value.clone(),
         output: manifest.output_path.value.clone(),
-        user_flags: manifest.user_flags.clone(),
+        user_flags: manifest.compilation.user_flags.clone(),
         packages,
         dependencies: edges,
         scripts: selections,
@@ -168,7 +168,7 @@ fn resolve_dependencies(
     let mut resolved_packages = Vec::new();
     let mut edges = Vec::new();
     let mut requirements = Vec::new();
-    let expected_profile = format!("papyrus-{}", manifest.dialect);
+    let expected_profile = manifest.compilation.dialect.declaration_profile();
     info!(
         dependency_count = dependencies.len(),
         "resolving dependency occurrences"
@@ -203,7 +203,7 @@ fn resolve_dependencies(
             return Err(error(
                 ResolveErrorKind::ProfileMismatch {
                     dependency: dependency.name.clone(),
-                    expected: expected_profile,
+                    expected: expected_profile.into(),
                     actual: dependency.profile.clone(),
                 },
                 Some(dependency.declaration.clone()),
@@ -225,12 +225,12 @@ fn resolve_dependencies(
             id: id.clone(),
             source_root: None,
             source_files: Vec::new(),
-            language: Some(manifest.language.clone()),
-            dialect: Some(manifest.dialect.clone()),
+            language: Some("papyrus".into()),
+            dialect: Some(manifest.compilation.dialect.as_str().into()),
         });
         requirements.push(ExternalRequirement {
             package: id.clone(),
-            target: manifest.target.clone(),
+            target: manifest.compilation.target.id.into(),
             abi: dependency.profile.clone(),
             reason: "dependency API requires an external runtime".into(),
         });

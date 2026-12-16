@@ -55,16 +55,16 @@ impl FunctionLowerer<'_> {
                     );
                     return None;
                 }
-                let dest = self.temp(target);
+                let dest = self.temp(target, expr.span)?;
                 self.emit(Op::Cast(dest.clone(), value), expr.span);
                 dest
             },
             ExpressionKind::Member { owner, name } => self.member_expression(expr, owner, name)?,
             ExpressionKind::Index { owner, index } => {
                 let array = self.expr(owner)?;
-                let array = self.capture(array, &owner.ty, owner.span);
+                let array = self.capture(array, &owner.ty, owner.span)?;
                 let index = self.expr(index)?;
-                let dest = self.temp(&expr.ty);
+                let dest = self.temp(&expr.ty, expr.span)?;
                 self.emit(
                     Op::ArrayGet {
                         dest: dest.clone(),
@@ -108,7 +108,7 @@ impl FunctionLowerer<'_> {
                 );
                 return None;
             }
-            let dest = self.temp(target);
+            let dest = self.temp(target, expr.span)?;
             self.emit(Op::Cast(dest.clone(), value), expr.span);
             self.decisions.push(Decision {
                 feature: "implicit-conversion",
@@ -180,7 +180,7 @@ impl FunctionLowerer<'_> {
                             return None;
                         },
                     };
-                    let dest = self.temp(&expr.ty);
+                    let dest = self.temp(&expr.ty, expr.span)?;
                     self.emit(
                         Op::Unary {
                             operator: op,
@@ -204,7 +204,7 @@ impl FunctionLowerer<'_> {
         right: &ExpressionFact,
     ) -> Option<Value> {
         Some({
-            let dest = self.temp(&Type::Bool);
+            let dest = self.temp(&Type::Bool, expr.span)?;
             let left_value = self.expr(left)?;
             self.emit(Op::Assign(dest.clone(), left_value), left.span);
             let end = self.label();
@@ -244,7 +244,7 @@ impl FunctionLowerer<'_> {
                 left_value,
                 left.conversion.as_ref().unwrap_or(&left.ty),
                 left.span,
-            );
+            )?;
             let right_value = self.expr(right)?;
             // The right operand is consumed immediately; no later expression can rewrite it.
             let mut right_value = right_value;
@@ -256,12 +256,12 @@ impl FunctionLowerer<'_> {
                 &left.ty
             };
             if operand_ty == &Type::Float && left.ty == Type::Int {
-                let dest = self.temp(&Type::Float);
+                let dest = self.temp(&Type::Float, expr.span)?;
                 self.emit(Op::Cast(dest.clone(), left_value), left.span);
                 left_value = dest;
             }
             if operand_ty == &Type::Float && right.ty == Type::Int {
-                let dest = self.temp(&Type::Float);
+                let dest = self.temp(&Type::Float, expr.span)?;
                 self.emit(Op::Cast(dest.clone(), right_value), right.span);
                 right_value = dest;
             }
@@ -273,7 +273,7 @@ impl FunctionLowerer<'_> {
                 );
                 return None;
             };
-            let dest = self.temp(&expr.ty);
+            let dest = self.temp(&expr.ty, expr.span)?;
             self.emit(
                 Op::Binary {
                     operator: op,
@@ -284,7 +284,7 @@ impl FunctionLowerer<'_> {
                 expr.span,
             );
             if operator == "!=" {
-                let inverted = self.temp(&Type::Bool);
+                let inverted = self.temp(&Type::Bool, expr.span)?;
                 self.emit(
                     Op::Unary {
                         operator: UnaryOp::Not,
@@ -338,7 +338,7 @@ impl FunctionLowerer<'_> {
             }
         }
         let receiver = self.expr(owner)?;
-        let dest = self.temp(&expr.ty);
+        let dest = self.temp(&expr.ty, expr.span)?;
         if matches!(owner.ty, Type::Array(_)) && name.text.eq_ignore_ascii_case("length") {
             self.emit(
                 Op::ArrayLength {
@@ -399,7 +399,7 @@ impl FunctionLowerer<'_> {
                 );
                 return None;
             }
-            let dest = self.temp(&expr.ty);
+            let dest = self.temp(&expr.ty, expr.span)?;
             self.emit(
                 Op::ArrayCreate {
                     dest: dest.clone(),
@@ -505,7 +505,7 @@ impl FunctionLowerer<'_> {
                     Value::Identifier(format!("::{name}_var"))
                 },
                 Some(MemberKind::Property { .. }) => {
-                    let dest = self.temp(&expr.ty);
+                    let dest = self.temp(&expr.ty, expr.span)?;
                     self.emit(
                         Op::PropertyGet {
                             name: name.to_owned(),

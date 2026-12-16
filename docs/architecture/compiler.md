@@ -20,6 +20,13 @@ External APIs use the shared declaration model; root sources retain their functi
 
 Contextual conversions are recorded in HIR for assignments, returns, arguments, and applicable operators. Explicit object casts require a shared ancestry chain. `Parent` has a restricted receiver identity rather than an ordinary object-value binding; legal inherited calls retain `CALLPARENT`. Integer values share a decoder across initializers, defaults, expressions, array lengths, and language help, including full-width 32-bit hexadecimal bit patterns and the decimal signed minimum. Unsigned hex spelling is interpreted as signed two's-complement bits (`0x80000000` is -2147483648, `0xFFFFFFFF` is -1), including before Int-to-Float widening. Decimal literals remain range checked. Explicitly minus-prefixed literals retain signed-magnitude limits; invalid direct signed literals cannot fall back to runtime negation of a separately decoded operand.
 
+An assignment must resolve to actual storage. Full property accessors retain
+their own signatures and native flags. A compound update requires both read
+and write access. Calls select a callable independently of a same-named
+external property. A call result cannot be invoked as another function.
+Skyrim state entry and exit handlers are parameterless instance events in
+both the empty state and named states.
+
 ## Diagnostics and generation gates
 
 Analysis preserves usable local HIR and diagnostics after errors so hover, definition queries, and lint can still work. Diagnostics contain stable codes, severity, file locations, and related locations where needed. Terminal and LSP adapters handle presentation.

@@ -12,7 +12,9 @@ use folio_hir::{
     MemberKind as HirMemberKind, NameRef, ParameterFact, Script, StateFact, Statement, Symbol,
     Type,
 };
-use folio_papyrus::{Declaration, SyntaxKind, SyntaxNode, SyntaxToken};
+use folio_papyrus::{
+    Declaration, PapyrusDialect, SyntaxKind, SyntaxNode, SyntaxToken, is_expression, type_text,
+};
 use folio_source::{FileId, SourceSpan, TextRange};
 
 use super::{AnalysisCancelled, AnalysisView};
@@ -65,6 +67,7 @@ struct PropertyForm {
 
 #[derive(Clone)]
 struct ScriptInfo {
+    dialect: PapyrusDialect,
     name: String,
     parent: Option<String>,
     definition: Option<SourceSpan>,
@@ -115,19 +118,6 @@ fn name_token(node: &SyntaxNode, skip: &[&str]) -> Option<SyntaxToken> {
                 .iter()
                 .any(|word| token.text().eq_ignore_ascii_case(word))
         })
-}
-
-fn type_text(node: &SyntaxNode) -> String {
-    node.children_with_tokens()
-        .filter_map(rowan::NodeOrToken::into_token)
-        .filter(|token| {
-            matches!(
-                token.kind(),
-                SyntaxKind::Ident | SyntaxKind::LBracket | SyntaxKind::RBracket
-            )
-        })
-        .map(|token| token.text().to_string())
-        .collect()
 }
 
 fn enclosing_name(node: &SyntaxNode, kind: SyntaxKind, keyword: &str) -> Option<String> {
@@ -326,21 +316,6 @@ struct Scope<'a> {
     fill_missing_arguments: bool,
     cancelled: &'a dyn Fn() -> bool,
     interrupted: bool,
-}
-
-fn is_expression(kind: SyntaxKind) -> bool {
-    matches!(
-        kind,
-        SyntaxKind::LiteralExpr
-            | SyntaxKind::NameExpr
-            | SyntaxKind::UnaryExpr
-            | SyntaxKind::BinaryExpr
-            | SyntaxKind::MemberExpr
-            | SyntaxKind::IndexExpr
-            | SyntaxKind::CallExpr
-            | SyntaxKind::ParenExpr
-            | SyntaxKind::NewArrayExpr
-    )
 }
 
 fn direct_expression(node: &SyntaxNode) -> Option<SyntaxNode> {

@@ -5,10 +5,10 @@ use crate::{LexToken, PapyrusDialect, Parse, SyntaxError, SyntaxErrorKind, Synta
 
 /// Parses the supported Papyrus subset and retains all source text on errors.
 pub fn parse(source: &str, dialect: PapyrusDialect) -> Parse {
-    let _ = dialect;
     let mut parser = Parser {
         source,
-        tokens: lex(source),
+        dialect,
+        tokens: lex(source, dialect),
         cursor: 0,
         builder: GreenNodeBuilder::new(),
         errors: Vec::new(),
@@ -79,6 +79,7 @@ pub fn parse(source: &str, dialect: PapyrusDialect) -> Parse {
         "parsed Papyrus source"
     );
     Parse {
+        dialect,
         green,
         errors: parser.errors,
     }
@@ -89,6 +90,7 @@ mod statements;
 
 struct Parser<'a> {
     source: &'a str,
+    dialect: PapyrusDialect,
     tokens: Vec<LexToken>,
     cursor: usize,
     builder: GreenNodeBuilder<'static>,
@@ -104,120 +106,104 @@ impl Parser<'_> {
 
     fn inline_trivia(&self, index: usize) -> bool {
         let token = self.tokens[index];
-        let has_newline =
-            token.text(self.source).contains('\r') || token.text(self.source).contains('\n');
-        (token.kind.is_trivia() && !has_newline) || token.kind == SyntaxKind::Continuation
+        token.kind.is_trivia() && !token.ends_line(self.source)
     }
 
-    fn newline_like(&self, index: usize) -> bool {
-        let token = self.tokens[index];
-        token.kind == SyntaxKind::Newline
-            || matches!(
-                token.kind,
-                SyntaxKind::Comment | SyntaxKind::UnclosedComment
-            ) && (token.kind == SyntaxKind::UnclosedComment
-                || token.text(self.source).contains('\r')
-                || token.text(self.source).contains('\n'))
-    }
+    fn newline_like(&self, index: usize) -> bool { self.tokens[index].ends_line(self.source) }
 
-    fn kind(&self) -> Option<SyntaxKind> { self.significant().map(|index| self.tokens[index].kind) }
+    fn current(&self) -> Option<LexToken> { self.significant().map(|index| self.tokens[index]) }
 
-    fn text(&self) -> Option<&str> {
-        self.significant()
-            .map(|index| self.tokens[index].text(self.source))
+    fn kind(&self) -> Option<SyntaxKind> { self.current().map(|token| token.kind) }
+
+    fn text(&self) -> Option<&str> { self.current().map(|token| token.text(self.source)) }
+
+    fn keyword(&self, token: LexToken, keyword: &str) -> bool {
+        token.is_keyword && token.text(self.source).eq_ignore_ascii_case(keyword)
     }
 
     fn at_keyword(&self, keyword: &str) -> bool {
-        self.kind() == Some(SyntaxKind::Ident)
-            && self
-                .text()
-                .is_some_and(|text| text.eq_ignore_ascii_case(keyword))
+        self.current()
+            .is_some_and(|token| self.keyword(token, keyword))
+    }
+
+    fn line_tokens(&self) -> impl Iterator<Item = LexToken> + '_ {
+        self.tokens[self.cursor..]
+            .iter()
+            .copied()
+            .take_while(|token| !token.ends_line(self.source))
+            .filter(|token| !token.kind.is_trivia())
+    }
+
+    /// Look ahead only through the optional array suffix, never across a
+    /// statement boundary or through an entire function header or initializer.
+    fn after_type(&self) -> Option<LexToken> {
+        let mut words = self.line_tokens();
+        if words.next()?.kind != SyntaxKind::Ident {
+            return None;
+        }
+        let next = words.next()?;
+        if next.kind == SyntaxKind::LBracket {
+            if words.next()?.kind != SyntaxKind::RBracket {
+                return None;
+            }
+            words.next()
+        } else {
+            Some(next)
+        }
     }
 
     fn starts_function(&self) -> bool {
-        let words = self.line_words();
-        matches!(words.as_slice(), [(SyntaxKind::Ident, first), ..] if first.eq_ignore_ascii_case("function"))
-            || matches!(words.as_slice(), [(SyntaxKind::Ident, _), (SyntaxKind::Ident, second), ..] if second.eq_ignore_ascii_case("function"))
-            || matches!(words.as_slice(), [(SyntaxKind::Ident, _), (SyntaxKind::LBracket, _), (SyntaxKind::RBracket, _), (SyntaxKind::Ident, fourth), ..] if fourth.eq_ignore_ascii_case("function"))
+        self.at_keyword("function")
+            || self
+                .after_type()
+                .is_some_and(|token| self.keyword(token, "function"))
     }
 
     fn starts_variable(&self) -> bool {
-        if self.is_unsupported_statement() {
-            return false;
-        }
-        let words = self
-            .line_words()
-            .into_iter()
-            .map(|(kind, _)| kind)
-            .collect::<Vec<_>>();
-        matches!(words.as_slice(), [SyntaxKind::Ident, SyntaxKind::Ident, ..])
-            || matches!(
-                words.as_slice(),
-                [
-                    SyntaxKind::Ident,
-                    SyntaxKind::LBracket,
-                    SyntaxKind::RBracket,
-                    SyntaxKind::Ident,
-                    ..
-                ]
-            )
-    }
-
-    fn line_words(&self) -> Vec<(SyntaxKind, &str)> {
-        self.tokens[self.cursor..]
-            .iter()
-            .take_while(|token| !self.newline_like_token(**token))
-            .filter(|token| !token.kind.is_trivia())
-            .map(|token| (token.kind, token.text(self.source)))
-            .collect()
-    }
-
-    fn newline_like_token(&self, token: LexToken) -> bool {
-        token.kind == SyntaxKind::Newline
-            || matches!(
-                token.kind,
-                SyntaxKind::Comment | SyntaxKind::UnclosedComment
-            ) && token.text(self.source).contains(['\r', '\n'])
+        !self.is_unsupported_statement()
+            && self
+                .after_type()
+                .is_some_and(|token| token.kind == SyntaxKind::Ident)
     }
 
     fn starts_state(&self) -> bool {
         self.at_keyword("state")
-            || matches!(self.line_words().as_slice(), [(SyntaxKind::Ident, first), (SyntaxKind::Ident, second), ..]
-                if first.eq_ignore_ascii_case("auto") && second.eq_ignore_ascii_case("state"))
+            || (self.at_keyword("auto")
+                && self
+                    .line_tokens()
+                    .nth(1)
+                    .is_some_and(|token| self.keyword(token, "state")))
     }
 
     fn starts_property(&self) -> bool {
-        let words = self.line_words();
-        matches!(words.as_slice(), [(SyntaxKind::Ident, _), (SyntaxKind::Ident, second), (SyntaxKind::Ident, _), ..]
-            if second.eq_ignore_ascii_case("property"))
-            || matches!(words.as_slice(), [(SyntaxKind::Ident, _), (SyntaxKind::LBracket, _), (SyntaxKind::RBracket, _), (SyntaxKind::Ident, fourth), ..]
-                if fourth.eq_ignore_ascii_case("property"))
+        self.after_type()
+            .is_some_and(|token| self.keyword(token, "property"))
     }
 
     fn is_unsupported_statement(&self) -> bool {
-        self.text().is_some_and(|word| {
-            [
-                "if",
-                "elseif",
-                "else",
-                "endif",
-                "while",
-                "endwhile",
-                "event",
-                "endevent",
-                "state",
-                "endstate",
-                "property",
-                "endproperty",
-                "auto",
-                "autoreadonly",
-                "import",
-                "group",
-                "endgroup",
-            ]
-            .iter()
-            .any(|keyword| word.eq_ignore_ascii_case(keyword))
-        })
+        self.current()
+            .filter(|token| token.is_keyword)
+            .is_some_and(|token| {
+                [
+                    "if",
+                    "elseif",
+                    "else",
+                    "endif",
+                    "while",
+                    "endwhile",
+                    "event",
+                    "endevent",
+                    "state",
+                    "endstate",
+                    "property",
+                    "endproperty",
+                    "auto",
+                    "autoreadonly",
+                    "import",
+                ]
+                .iter()
+                .any(|keyword| token.text(self.source).eq_ignore_ascii_case(keyword))
+            })
     }
 
     fn start(&mut self, kind: SyntaxKind) {
@@ -315,7 +301,7 @@ impl Parser<'_> {
     }
 
     fn name(&mut self, message: &str) {
-        if self.kind() == Some(SyntaxKind::Ident) && self.text().is_some_and(reserved_word) {
+        if self.current().is_some_and(|token| token.is_keyword) {
             self.issue(
                 SyntaxErrorKind::UnexpectedText,
                 "reserved word cannot be a declaration name",
@@ -325,14 +311,9 @@ impl Parser<'_> {
     }
 
     fn type_name(&mut self, message: &str) {
-        if self.kind() == Some(SyntaxKind::Ident)
-            && self.text().is_some_and(|text| {
-                reserved_word(text)
-                    && !["int", "float", "string", "bool"]
-                        .iter()
-                        .any(|ty| text.eq_ignore_ascii_case(ty))
-            })
-        {
+        if self.current().is_some_and(|token| {
+            token.is_keyword && !self.dialect.is_primitive(token.text(self.source))
+        }) {
             self.issue(
                 SyntaxErrorKind::UnexpectedText,
                 "reserved word cannot be a type name",
@@ -564,6 +545,13 @@ impl Parser<'_> {
             if !self.bump_kind(SyntaxKind::Comma) {
                 break;
             }
+            if self.kind() == Some(SyntaxKind::RParen) {
+                self.issue_missing(
+                    SyntaxErrorKind::Missing(SyntaxKind::Ident),
+                    "expected parameter after comma",
+                );
+                break;
+            }
         }
         self.expect_kind(SyntaxKind::RParen, "expected )");
         self.finish();
@@ -601,8 +589,6 @@ impl Parser<'_> {
         self.finish();
     }
 }
-
-fn reserved_word(text: &str) -> bool { folio_profiles::is_skyrim_keyword(text) }
 
 #[cfg(test)]
 mod tests;

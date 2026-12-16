@@ -25,7 +25,9 @@ fn external() -> IdeSnapshot {
     let bundle = DeclarationBundle {
         format: folio_format_declarations::FORMAT.into(),
         schema: folio_format_declarations::SCHEMA_VERSION,
-        profile: folio_format_declarations::PROFILE.into(),
+        profile: folio_papyrus::PapyrusDialect::Skyrim
+            .declaration_profile()
+            .into(),
         origin: Origin {
             source: "Synthetic API".into(),
             input_digest: None,

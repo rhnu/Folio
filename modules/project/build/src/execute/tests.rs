@@ -16,7 +16,7 @@ fn fixture() -> (ProjectPlan, UnitRecord) {
         artifact_path: "Sky.pex".into(),
     };
     let plan = ProjectPlan {
-        schema: 3,
+        schema: 4,
         root: package.clone(),
         output: "Scripts".into(),
         units: vec![BuildUnit {
@@ -24,6 +24,7 @@ fn fixture() -> (ProjectPlan, UnitRecord) {
             package,
             target: "skyrim-se".into(),
             profile: "dev".into(),
+            format: "pex-3.2-skyrim-se".into(),
             scripts: vec![script],
         }],
         external_requirements: vec![],

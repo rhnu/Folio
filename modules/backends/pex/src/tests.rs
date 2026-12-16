@@ -17,6 +17,7 @@ fn script() -> Script {
         name: "Example".into(),
         parent: String::new(),
         flags: 0,
+        flag_table: vec![("Hidden".into(), 0), ("Conditional".into(), 1)],
         auto_state: String::new(),
         variables: vec![],
         external_slots: vec![],

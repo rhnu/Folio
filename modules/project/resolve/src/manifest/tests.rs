@@ -18,8 +18,8 @@ fn parses_minimal_and_preserves_field_offsets() {
     assert_eq!(manifest.name, "mod-a");
     assert_eq!(manifest.source_path.value, "Source/Scripts");
     assert_eq!(manifest.output_path.value, "Scripts");
-    assert!(!manifest.fill_missing_arguments);
-    assert!(manifest.debug_info);
+    assert!(!manifest.compilation.fill_missing_arguments);
+    assert!(manifest.compilation.build.debug_info);
     let span = &manifest.fields["package.name"];
     assert_eq!(&MINIMAL[span.start..span.end], "\"mod-a\"");
 }
@@ -33,8 +33,8 @@ fn parses_call_and_debug_policies_with_field_positions() {
         )
         .replace("emit = [\"pex\"]", "emit = [\"pex\"]\ndebug-info = false");
     let manifest = parse("folio.toml", &input).unwrap();
-    assert!(manifest.fill_missing_arguments);
-    assert!(!manifest.debug_info);
+    assert!(manifest.compilation.fill_missing_arguments);
+    assert!(!manifest.compilation.build.debug_info);
     for field in [
         "languages.papyrus.fill-missing-arguments",
         "build.debug-info",
@@ -163,10 +163,8 @@ fn validates_explicit_papyrus_user_flags() {
         "extensions = [\"psc\"]\nuser-flags = [\"MyFlag\"]",
     );
     let manifest = parse("folio.toml", &input).unwrap();
-    assert_eq!(
-        manifest.user_flags,
-        vec![folio_profiles::UserFlag::from("MyFlag")]
-    );
+    assert_eq!(manifest.compilation.user_flags[0].name, "MyFlag");
+    assert_eq!(manifest.compilation.user_flags[0].bit, Some(2));
     let duplicated = input.replace("[\"MyFlag\"]", "[\"MyFlag\", \"myflag\"]");
     assert!(matches!(
         parse("folio.toml", &duplicated),
@@ -204,9 +202,9 @@ fn typed_flags_preserve_explicit_bits_scopes_and_reject_conflicts() {
         "extensions = [\"psc\"]\nuser-flags = [\"Legacy\", { name = \"ApiTag\", bit = 7, scopes = [\"script\", \"function\"] }]",
     );
     let manifest = parse("folio.toml", &input).unwrap();
-    assert_eq!(manifest.user_flags[1].bit, Some(7));
+    assert_eq!(manifest.compilation.user_flags[0].bit, Some(7));
     assert_eq!(
-        manifest.user_flags[1].scopes,
+        manifest.compilation.user_flags[0].scopes,
         [
             folio_profiles::FlagScope::Script,
             folio_profiles::FlagScope::Function
@@ -219,6 +217,35 @@ fn typed_flags_preserve_explicit_bits_scopes_and_reject_conflicts() {
         input.replace("name = \"ApiTag\"", "name = \"Native\""),
     ] {
         assert!(parse("folio.toml", &invalid).is_err());
+    }
+}
+
+#[test]
+fn target_flag_capacity_reserves_builtin_bits_and_locates_excess() {
+    let mut flags: Vec<_> = (0..30).map(|index| format!("Flag{index:02}")).collect();
+    let input =
+        |flags: &[String]| MINIMAL.replace("[build]", &format!("user-flags = {flags:?}\n[build]"));
+    let allowed = parse("folio.toml", &input(&flags)).unwrap();
+    assert_eq!(allowed.compilation.user_flags.last().unwrap().bit, Some(31));
+    flags.push("OneMore".to_owned());
+    let excess = input(&flags);
+    let error = parse("folio.toml", &excess).unwrap_err();
+    assert_eq!(&excess[error.span.unwrap()], "\"OneMore\"");
+}
+
+#[test]
+fn language_and_target_are_resolved_once_at_their_source_positions() {
+    let mixed = MINIMAL.replace("skyrim", "Skyrim");
+    let manifest = parse("folio.toml", &mixed).unwrap();
+    assert_eq!(manifest.compilation.dialect.as_str(), "skyrim");
+    assert_eq!(manifest.compilation.target.id, "skyrim-se");
+    for (name, unsupported) in [
+        ("\"skyrim\"", "\"future\""),
+        ("\"skyrim-se\"", "\"future-target\""),
+    ] {
+        let invalid = MINIMAL.replace(name, unsupported);
+        let error = parse("folio.toml", &invalid).unwrap_err();
+        assert_eq!(&invalid[error.span.unwrap()], unsupported);
     }
 }
 

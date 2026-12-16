@@ -1,0 +1,290 @@
+//! Immutable provider selections and source buffers for one project revision.
+use folio_declaration_tools::{GenerationOptions, SourceInput, generate};
+use folio_format_declarations::semantic_digest;
+use folio_project_model::{CompilationContext, Metadata, ScriptProvider};
+
+use super::{
+    Arc, BTreeMap, BTreeSet, DependencyKind, InputSnapshot, LoadError, LoadedProject,
+    LoadedSourceInput, Path, PathBuf, SourceFile, SourceId, decode_source,
+    dependencies::declared_scripts, graph, relative_portable,
+};
+
+/// The project, declaration environment and source buffers which produced these selections.
+/// A text-only root edit shares the disk load and the entire provider graph.
+#[derive(Clone)]
+pub struct ResolvedProject {
+    loaded: Arc<LoadedProject>,
+    metadata: Arc<Metadata>,
+    overlays: Arc<BTreeMap<PathBuf, Arc<str>>>,
+}
+
+impl LoadedProject {
+    /// Select complete scripts after all root and API inputs have been collected.
+    ///
+    /// # Errors
+    /// Reports inconsistent inputs, script conflicts and incompatible declarations.
+    pub fn resolve(self) -> Result<ResolvedProject, LoadError> {
+        let metadata = graph::resolve(&self.root, &self.dependencies)
+            .map_err(|cause| LoadError::Resolve(Box::new(cause)))?;
+        Ok(ResolvedProject {
+            loaded: Arc::new(self),
+            metadata: Arc::new(metadata),
+            overlays: Arc::default(),
+        })
+    }
+}
+
+impl ResolvedProject {
+    #[must_use]
+    pub fn loaded(&self) -> &LoadedProject { &self.loaded }
+
+    #[must_use]
+    pub fn metadata(&self) -> &Metadata { &self.metadata }
+
+    #[must_use]
+    pub fn context(&self) -> &CompilationContext { &self.loaded.root.manifest.compilation }
+
+    /// Editor buffers have priority over disk text for this generation only.
+    #[must_use]
+    pub fn source_text<'a>(&'a self, source: &'a LoadedSourceInput) -> &'a Arc<str> {
+        self.overlays
+            .get(&source.canonical_path)
+            .unwrap_or(&source.text)
+    }
+
+    /// Bind a complete editor revision to a fresh disk selection. No filesystem reads.
+    ///
+    /// # Errors
+    /// Reports invalid new roots, missing input snapshots and invalid unsaved dependency APIs.
+    pub fn with_overlays(&self, buffers: BTreeMap<PathBuf, Arc<str>>) -> Result<Self, LoadError> {
+        if buffers.is_empty() {
+            return Ok(self.clone());
+        }
+        let mut loaded = Arc::clone(&self.loaded);
+        add_unsaved_sources(&mut loaded, &buffers)?;
+        apply_dependency_overlays(&mut loaded, &buffers)?;
+        let metadata = if Arc::ptr_eq(&loaded, &self.loaded) {
+            Arc::clone(&self.metadata)
+        } else {
+            Arc::new(
+                graph::resolve(&loaded.root, &loaded.dependencies)
+                    .map_err(|cause| LoadError::Resolve(Box::new(cause)))?,
+            )
+        };
+        Ok(Self {
+            loaded,
+            metadata,
+            overlays: Arc::new(buffers),
+        })
+    }
+
+    /// Resolve direct PSC dependencies only. Historical paths in declaration files have no
+    /// relationship to the source tree on this machine.
+    #[must_use]
+    pub fn declaration_path(&self, provider: &ScriptProvider) -> Option<PathBuf> {
+        let SourceId::Dependency {
+            index,
+            kind: DependencyKind::Psc,
+            ..
+        } = provider.package.source
+        else {
+            return None;
+        };
+        let dependency = self.loaded.dependencies.get(index)?;
+        let path = provider.declaration.as_ref()?.source_path.as_ref()?;
+        Some(dependency.canonical_path.join(path))
+    }
+
+    /// Look up a selected dependency source in the same revision used for type checking.
+    ///
+    /// # Errors
+    /// Reports a missing or undecodable direct PSC snapshot.
+    pub fn declaration_source(
+        &self,
+        owner: &str,
+    ) -> Result<Option<(PathBuf, Arc<str>)>, LoadError> {
+        let scripts = &self.metadata.scripts;
+        let name = owner.to_ascii_lowercase();
+        let Ok(position) = scripts.binary_search_by(|entry| entry.script.cmp(&name)) else {
+            return Ok(None);
+        };
+        let provider = &scripts[position].selected;
+        let Some(path) = self.declaration_path(provider) else {
+            return Ok(None);
+        };
+        let SourceId::Dependency { index, .. } = provider.package.source else {
+            return Ok(None);
+        };
+        let text = dependency_text(&self.loaded, index, &path, &self.overlays)?;
+        Ok(Some((path, text)))
+    }
+}
+
+fn add_unsaved_sources(
+    loaded: &mut Arc<LoadedProject>,
+    buffers: &BTreeMap<PathBuf, Arc<str>>,
+) -> Result<(), LoadError> {
+    let Some(base) = Path::new(&loaded.root_key).parent() else {
+        return Err(LoadError::InvalidPath {
+            path: PathBuf::from(&loaded.root_key),
+            reason: "manifest has no parent directory",
+        });
+    };
+    let base = base.to_owned();
+    let manifest = &loaded.root.manifest;
+    let declared = base.join(&manifest.source_path.value);
+    let directory = loaded
+        .input_snapshots
+        .iter()
+        .find_map(|snapshot| match snapshot {
+            InputSnapshot::Resolution {
+                path,
+                canonical_path,
+            } if path == &declared => Some(canonical_path.clone()),
+            _ => None,
+        })
+        .unwrap_or(declared);
+    let disk = loaded
+        .source_inputs
+        .iter()
+        .map(|input| input.canonical_path.clone())
+        .collect::<BTreeSet<_>>();
+    for (path, text) in buffers {
+        if disk.contains(path) || !path.starts_with(&directory) {
+            continue;
+        }
+        let manifest = &loaded.root.manifest;
+        if !path.extension().is_some_and(|extension| {
+            manifest
+                .extensions
+                .iter()
+                .any(|item| extension.eq_ignore_ascii_case(item))
+        }) {
+            continue;
+        }
+        let relative = relative_portable(&directory, path)?;
+        let display = format!("{}/{relative}", manifest.source_path.value);
+        let name = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .ok_or_else(|| LoadError::InvalidPath {
+                path: path.clone(),
+                reason: "invalid script name",
+            })?;
+        tracing::debug!(path = %path.display(), "added unsaved project source");
+        let loaded = Arc::make_mut(loaded);
+        loaded.root.source_files.push(SourceFile {
+            path: display.clone(),
+            display_path: display.clone(),
+            script_candidate: name.to_owned(),
+        });
+        loaded.source_inputs.push(LoadedSourceInput {
+            package_key: loaded.root_key.clone(),
+            canonical_path: path.clone(),
+            display_path: display,
+            script_candidate: name.to_owned(),
+            text: Arc::clone(text),
+        });
+    }
+    Ok(())
+}
+
+/// Decode the exact physical snapshot selected for this occurrence, including its encoding.
+fn dependency_text(
+    loaded: &LoadedProject,
+    index: usize,
+    path: &Path,
+    buffers: &BTreeMap<PathBuf, Arc<str>>,
+) -> Result<Arc<str>, LoadError> {
+    if let Some(text) = buffers.get(path) {
+        return Ok(Arc::clone(text));
+    }
+    let bytes = loaded
+        .input_snapshots
+        .iter()
+        .find_map(|snapshot| match snapshot {
+            InputSnapshot::File {
+                path: candidate,
+                bytes,
+            } if candidate == path => Some(bytes),
+            _ => None,
+        })
+        .ok_or_else(|| LoadError::InputChanged(path.to_owned()))?;
+    let encoding = loaded.root.manifest.dependencies[index].encoding;
+    decode_source(bytes, encoding)
+        .map(Arc::from)
+        .map_err(|reason| LoadError::SourceDeclarations {
+            path: path.to_owned(),
+            reason,
+        })
+}
+
+/// Regenerate only changed PSC providers. A documentation-only edit still updates navigation.
+fn apply_dependency_overlays(
+    loaded: &mut Arc<LoadedProject>,
+    buffers: &BTreeMap<PathBuf, Arc<str>>,
+) -> Result<(), LoadError> {
+    for index in 0..loaded.dependencies.len() {
+        let dependency = &loaded.dependencies[index];
+        if dependency.kind != DependencyKind::Psc {
+            continue;
+        }
+        let original = loaded
+            .declaration_bundles
+            .get(&dependency.source_key)
+            .ok_or_else(|| LoadError::InputChanged(dependency.canonical_path.clone()))?;
+        if !original
+            .scripts
+            .iter()
+            .filter_map(|script| script.source.as_ref())
+            .any(|source| buffers.contains_key(&dependency.canonical_path.join(&source.path)))
+        {
+            continue;
+        }
+        let mut sources = Vec::with_capacity(original.scripts.len());
+        for script in &original.scripts {
+            let source = script
+                .source
+                .as_ref()
+                .ok_or_else(|| LoadError::InvalidPath {
+                    path: dependency.canonical_path.clone(),
+                    reason: "PSC dependency has no source mapping",
+                })?;
+            let path = dependency.canonical_path.join(&source.path);
+            let text = dependency_text(loaded, index, &path, buffers)?;
+            sources.push((source.path.as_str(), text));
+        }
+        let inputs = sources
+            .iter()
+            .map(|(path, text)| SourceInput { path, text })
+            .collect::<Vec<_>>();
+        let bundle = generate(
+            GenerationOptions {
+                source: &original.origin.source,
+                dialect: loaded.root.manifest.compilation.dialect,
+            },
+            &inputs,
+        )
+        .map_err(|cause| LoadError::PscDeclarations {
+            path: dependency.canonical_path.clone(),
+            cause,
+        })?;
+        if &bundle == original.as_ref() {
+            continue;
+        }
+        let loaded = Arc::make_mut(loaded);
+        let dependency = &mut loaded.dependencies[index];
+        if let SourceId::Dependency { digest, .. } = &mut dependency.source_id {
+            *digest = semantic_digest(&bundle);
+        }
+        dependency.scripts = declared_scripts(&bundle, &dependency.declared_path, None);
+        tracing::debug!(dependency=%dependency.name,scripts=bundle.scripts.len(),"projected unsaved PSC dependency declarations");
+        loaded
+            .declaration_bundles
+            .insert(dependency.source_key.clone(), Arc::new(bundle));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

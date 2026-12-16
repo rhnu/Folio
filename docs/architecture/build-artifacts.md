@@ -16,11 +16,11 @@ The workspace, target, and profile identify a build instance. Files, declaration
 
 Salsa reuses queries within a process; the disk cache reuses artifacts across processes. These caches are independent.
 
-Disk fingerprints cover compiler identity, root source text, normalized declaration APIs, dependency entry order and provider selection, target rules, user flags, and settings that affect output. Parameter defaults and unknown API facts are part of the declaration API digest.
+Disk fingerprints cover compiler identity, root source text, normalized APIs of selected declarations, dependency entry order and provider selection, target rules, user flags, and settings that affect output. Parameter defaults and unknown API facts are part of the declaration API digest.
 
-Configured user flags contribute their names, explicit or allocated bit indexes, and declaration scopes to semantic identity. Allocation is deterministic, reserves the standard Hidden/Conditional bits, and checks names, scopes, and bit conflicts before generation. The resolved bits also populate the PEX flag table; a scope or allocation change cannot reuse artifacts built with different metadata.
+Configured user flags contribute their names, explicit or allocated bit indexes, and declaration scopes to semantic identity. Allocation is deterministic, reserves the standard Hidden/Conditional bits, and checks names, scopes, and bit conflicts before generation. Lowering carries the complete flag table in MIR alongside the masks. MIR validation checks for conflicting definitions and uses of undefined bits before the backend writes the table.
 
-Provenance labels, historical source locations, declaration documentation, schema-only upgrades, carrier encoding, semantically irrelevant script or member ordering, and absolute host paths are excluded from the API digest. Root source text still contributes in full. Invalidation remains conservative: one changed semantic input may rebuild the entire build instance. Corrupt cache entries or mismatched digests are discarded and rebuilt.
+Provenance labels, historical source locations, declaration documentation, carrier encoding, semantically irrelevant script or member ordering, and absolute host paths are excluded from the API digest. Root source text still contributes in full. Invalidation remains conservative: one changed semantic input may rebuild the entire build instance. Corrupt cache entries or mismatched digests are discarded and rebuilt.
 
 ## Physical snapshots and publication checks
 

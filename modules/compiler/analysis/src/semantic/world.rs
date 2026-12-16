@@ -1,15 +1,19 @@
 //! External and source script model, lookup, and type relations.
 use super::{
     AnalysisCancelled, BTreeMap, BTreeSet, Declaration, Diagnostic, ExternalScript, FileAnalysis,
-    FileId, HashSet, MemberInfo, MemberKind, ParameterDefault, PropertyForm, ScriptInfo, Severity,
-    SyntaxKind, SyntaxNode, Type, WorkingAnalysis, World, diagnostic, key, span, token_span,
+    FileId, HashSet, MemberInfo, MemberKind, PapyrusDialect, ParameterDefault, PropertyForm,
+    ScriptInfo, Severity, SyntaxKind, SyntaxNode, Type, WorkingAnalysis, World, diagnostic, key,
+    span, token_span,
 };
 
-pub(super) fn script_from_external(external: &ExternalScript) -> ScriptInfo {
+pub(super) fn script_from_external(
+    external: &ExternalScript,
+    dialect: PapyrusDialect,
+) -> ScriptInfo {
     let collect = |items: &[folio_format_declarations::Member]| {
         items
             .iter()
-            .map(|member| (key(&member.name), member_from_external(member)))
+            .map(|member| (key(&member.name), member_from_external(member, dialect)))
             .collect::<BTreeMap<_, _>>()
     };
     let mut members = BTreeMap::new();
@@ -19,7 +23,7 @@ pub(super) fn script_from_external(external: &ExternalScript) -> ScriptInfo {
             continue;
         }
         let name = key(&item.name);
-        let info = member_from_external(item);
+        let info = member_from_external(item, dialect);
         match (
             members.get(&name).map(|prior: &MemberInfo| prior.kind),
             item.kind(),
@@ -50,7 +54,7 @@ pub(super) fn script_from_external(external: &ExternalScript) -> ScriptInfo {
         .members
         .iter()
         .filter(|item| item.kind() == MemberKind::Variable)
-        .map(|item| (key(&item.name), member_from_external(item)))
+        .map(|item| (key(&item.name), member_from_external(item, dialect)))
         .collect();
     let states = external
         .states
@@ -58,6 +62,7 @@ pub(super) fn script_from_external(external: &ExternalScript) -> ScriptInfo {
         .map(|state| (key(&state.name), collect(&state.members)))
         .collect();
     ScriptInfo {
+        dialect,
         name: external.name.clone(),
         parent: external.parent.clone(),
         definition: None,
@@ -72,13 +77,14 @@ pub(super) fn script_from_external(external: &ExternalScript) -> ScriptInfo {
 /// Missing values remain unknown, including PEX-derived `AutoReadOnly` properties.
 pub(super) fn validate_external_initializers(
     external: &ExternalScript,
+    dialect: PapyrusDialect,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for member in &external.members {
         let (Some(literal), Some(ty)) = (member.initial_literal(), member.ty()) else {
             continue;
         };
-        if !folio_papyrus::constant_literal_matches_type(literal, ty) {
+        if !folio_papyrus::constant_literal_matches_type(literal, ty, dialect) {
             tracing::debug!(script = %external.name, member = %member.name, declared_type = %ty, "rejected external member initializer");
             diagnostics.push(Diagnostic::new(
                 "semantic.initializer-type",
@@ -92,10 +98,15 @@ pub(super) fn validate_external_initializers(
     }
 }
 
-fn member_from_external(member: &folio_format_declarations::Member) -> MemberInfo {
+fn member_from_external(
+    member: &folio_format_declarations::Member,
+    dialect: PapyrusDialect,
+) -> MemberInfo {
     MemberInfo {
         name: member.name.clone(),
-        ty: member.ty().map_or(Type::Void, Type::from_spelling),
+        ty: member
+            .ty()
+            .map_or(Type::Void, |text| Type::from_spelling(text, dialect)),
         kind: member.kind(),
         parameters: member
             .parameters()
@@ -103,7 +114,7 @@ fn member_from_external(member: &folio_format_declarations::Member) -> MemberInf
             .map(|parameter| {
                 (
                     parameter.name.clone(),
-                    Type::from_spelling(&parameter.ty),
+                    Type::from_spelling(&parameter.ty, dialect),
                     parameter.default.clone(),
                 )
             })
@@ -123,6 +134,7 @@ pub(super) fn member_from_source(
     file: FileId,
     node: &SyntaxNode,
     declaration: &Declaration,
+    dialect: PapyrusDialect,
 ) -> Option<MemberInfo> {
     let (name, ty, kind, parameters, global) = match declaration {
         Declaration::Function {
@@ -134,14 +146,14 @@ pub(super) fn member_from_source(
             name,
             return_type
                 .as_deref()
-                .map_or(Type::Void, Type::from_spelling),
+                .map_or(Type::Void, |text| Type::from_spelling(text, dialect)),
             MemberKind::Function,
             parameters
                 .iter()
                 .map(|parameter| {
                     (
                         parameter.name.clone(),
-                        Type::from_spelling(&parameter.ty),
+                        Type::from_spelling(&parameter.ty, dialect),
                         parameter
                             .default
                             .clone()
@@ -155,14 +167,14 @@ pub(super) fn member_from_source(
         ),
         Declaration::Variable { name, ty, .. } => (
             name,
-            Type::from_spelling(ty),
+            Type::from_spelling(ty, dialect),
             MemberKind::Variable,
             Vec::new(),
             false,
         ),
         Declaration::Property { name, ty, .. } => (
             name,
-            Type::from_spelling(ty),
+            Type::from_spelling(ty, dialect),
             MemberKind::Property,
             Vec::new(),
             false,
@@ -178,7 +190,7 @@ pub(super) fn member_from_source(
                 .map(|parameter| {
                     (
                         parameter.name.clone(),
-                        Type::from_spelling(&parameter.ty),
+                        Type::from_spelling(&parameter.ty, dialect),
                         parameter
                             .default
                             .clone()
@@ -291,15 +303,6 @@ pub(super) fn validate_external_world(
         }
         validate_external_api(world, script, &mut diagnostics);
     }
-    for script in world.scripts.values() {
-        if cancelled() {
-            return Err(AnalysisCancelled);
-        }
-        if script.definition.is_some() {
-            continue;
-        }
-        validate_external_storage(world, script, &mut diagnostics);
-    }
     if cancelled() {
         return Err(AnalysisCancelled);
     }
@@ -343,6 +346,8 @@ fn validate_external_api(world: &World, script: &ScriptInfo, diagnostics: &mut V
     for member in script
         .members
         .values()
+        .chain(script.variables.values())
+        .chain(script.callable_overloads.values())
         .chain(script.states.values().flat_map(|members| members.values()))
     {
         for ty in std::iter::once(&member.ty).chain(member.parameters.iter().map(|(_, ty, _)| ty)) {
@@ -360,77 +365,19 @@ fn validate_external_api(world: &World, script: &ScriptInfo, diagnostics: &mut V
     }
 }
 
-/// Validate carrier storage and overload types without requiring source locations.
-fn validate_external_storage(
-    world: &World,
-    script: &ScriptInfo,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    if let Some(parent) = &script.parent {
-        if world.scripts.contains_key(&key(parent)) {
-            let mut visited = HashSet::new();
-            let mut current = Some(key(&script.name));
-            while let Some(name) = current {
-                if !visited.insert(name.clone()) {
-                    diagnostics.push(Diagnostic::new(
-                        "semantic.inheritance-cycle",
-                        Severity::Error,
-                        format!(
-                            "external script {} participates in an inheritance cycle",
-                            script.name
-                        ),
-                    ));
-                    break;
-                }
-                current = world
-                    .scripts
-                    .get(&name)
-                    .and_then(|item| item.parent.as_ref())
-                    .map(|parent| key(parent));
-            }
-        } else {
-            diagnostics.push(Diagnostic::new(
-                "semantic.unknown-parent",
-                Severity::Error,
-                format!(
-                    "external script {} has unknown parent {parent}",
-                    script.name
-                ),
-            ));
-        }
-    }
-    for member in script
-        .members
-        .values()
-        .chain(script.variables.values())
-        .chain(script.callable_overloads.values())
-    {
-        for ty in std::iter::once(&member.ty).chain(member.parameters.iter().map(|(_, ty, _)| ty)) {
-            if !known_type(world, ty) {
-                diagnostics.push(Diagnostic::new(
-                    "semantic.unknown-type",
-                    Severity::Error,
-                    format!(
-                        "external script {} member {} refers to unknown type {ty:?}",
-                        script.name, member.name
-                    ),
-                ));
-            }
-        }
-    }
-}
-
 /// Literal defaults do not depend on the source-selected inheritance world.
 pub(super) fn validate_external_defaults(script: &ScriptInfo, diagnostics: &mut Vec<Diagnostic>) {
     for member in script
         .members
         .values()
+        .chain(script.variables.values())
+        .chain(script.callable_overloads.values())
         .chain(script.states.values().flat_map(|members| members.values()))
     {
         for (name, ty, default) in &member.parameters {
             if let ParameterDefault::Literal(text) = default {
                 let actual = literal_type(text);
-                if !constant_matches_type(text, ty) {
+                if !constant_matches_type(text, ty, script.dialect) {
                     diagnostics.push(Diagnostic::new(
                         "semantic.parameter-default-type", Severity::Error,
                         format!("external {}.{} default for {name} is not a valid {ty:?} literal (found {actual:?})", script.name, member.name),
@@ -463,6 +410,20 @@ fn validate_source_contracts(world: &World, script: &ScriptInfo, result: &mut Fi
             ));
         }
     }
+    for member in script.members.values().filter(|item| lifecycle(&item.name)) {
+        if !valid_lifecycle(member)
+            && let Some(at) = member.definition
+        {
+            result.diagnostics.push(diagnostic(
+                "semantic.state-contract",
+                format!(
+                    "{} must be an instance event without parameters",
+                    member.name
+                ),
+                at,
+            ));
+        }
+    }
     for (state, members) in &script.states {
         for member in members.values() {
             let Some(at) = member.definition else {
@@ -472,10 +433,9 @@ fn validate_source_contracts(world: &World, script: &ScriptInfo, result: &mut Fi
                 .find(|(_, candidate)| !candidate.global)
                 .map(|(_, member)| member);
             // Skyrim lifecycle handlers have an implicit parameterless event contract.
-            let lifecycle = ["OnBeginState", "OnEndState"]
-                .iter()
-                .any(|name| member.name.eq_ignore_ascii_case(name));
-            let valid = if let Some(contract) = contract {
+            let valid = if lifecycle(&member.name) {
+                valid_lifecycle(member)
+            } else if let Some(contract) = contract {
                 member.kind == contract.kind
                     && member.ty.same_type(&contract.ty)
                     && member.parameters.len() == contract.parameters.len()
@@ -485,10 +445,7 @@ fn validate_source_contracts(world: &World, script: &ScriptInfo, result: &mut Fi
                         .zip(&contract.parameters)
                         .all(|(actual, expected)| actual.1.same_type(&expected.1))
             } else {
-                lifecycle
-                    && member.kind == MemberKind::Event
-                    && member.ty == Type::Void
-                    && member.parameters.is_empty()
+                false
             };
             if member.global || !valid {
                 result.diagnostics.push(diagnostic(
@@ -504,6 +461,17 @@ fn validate_source_contracts(world: &World, script: &ScriptInfo, result: &mut Fi
     }
 }
 
+fn lifecycle(name: &str) -> bool {
+    name.eq_ignore_ascii_case("OnBeginState") || name.eq_ignore_ascii_case("OnEndState")
+}
+
+fn valid_lifecycle(member: &MemberInfo) -> bool {
+    member.kind == MemberKind::Event
+        && !member.global
+        && member.ty == Type::Void
+        && member.parameters.is_empty()
+}
+
 fn literal_type(text: &str) -> Type {
     let text = text.trim();
     match text.to_ascii_lowercase().as_str() {
@@ -515,7 +483,7 @@ fn literal_type(text: &str) -> Type {
     }
 }
 
-fn constant_matches_type(text: &str, ty: &Type) -> bool {
+fn constant_matches_type(text: &str, ty: &Type, dialect: PapyrusDialect) -> bool {
     fn spelling(ty: &Type) -> String {
         match ty {
             Type::Void => "void".into(),
@@ -529,13 +497,18 @@ fn constant_matches_type(text: &str, ty: &Type) -> bool {
             Type::Error => String::new(),
         }
     }
-    matches!(ty, Type::Error) || folio_papyrus::constant_literal_matches_type(text, &spelling(ty))
+    matches!(ty, Type::Error)
+        || folio_papyrus::constant_literal_matches_type(text, &spelling(ty), dialect)
 }
 
 pub(super) fn known_type(world: &World, ty: &Type) -> bool {
     match ty {
         Type::Script(name) => world.scripts.contains_key(&key(name)),
-        Type::Array(element) => known_type(world, element),
+        Type::Array(element) => {
+            !matches!(**element, Type::Array(_) | Type::None | Type::Void)
+                && known_type(world, element)
+        },
+        Type::Error | Type::None => false,
         _ => true,
     }
 }

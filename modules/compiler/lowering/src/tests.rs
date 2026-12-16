@@ -519,10 +519,10 @@ fn override_signatures_compare_script_and_array_types_case_insensitively() {
             global: false,
             native: true,
         },
-        ty: Type::from_spelling("Example"),
+        ty: Type::from_spelling("Example", folio_profiles::PapyrusDialect::Skyrim),
         parameters: vec![folio_hir::ParameterFact {
             name: "values".into(),
-            ty: Type::from_spelling("Example[]"),
+            ty: Type::from_spelling("Example[]", folio_profiles::PapyrusDialect::Skyrim),
             default_literal: None,
             span: span(),
         }],
@@ -532,8 +532,9 @@ fn override_signatures_compare_script_and_array_types_case_insensitively() {
     };
     let mut ordinary = inherited.clone();
     ordinary.symbol = symbol("Work");
-    ordinary.ty = Type::from_spelling("example");
-    ordinary.parameters[0].ty = Type::from_spelling("EXAMPLE[]");
+    ordinary.ty = Type::from_spelling("example", folio_profiles::PapyrusDialect::Skyrim);
+    ordinary.parameters[0].ty =
+        Type::from_spelling("EXAMPLE[]", folio_profiles::PapyrusDialect::Skyrim);
     let mut state = ordinary.clone();
     state.symbol = Symbol::StateMember {
         script: "Example".into(),
@@ -546,7 +547,8 @@ fn override_signatures_compare_script_and_array_types_case_insensitively() {
     validate_function_shapes(&source, &mut diagnostics);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 
-    source.external_members[0].parameters[0].ty = Type::from_spelling("Other[]");
+    source.external_members[0].parameters[0].ty =
+        Type::from_spelling("Other[]", folio_profiles::PapyrusDialect::Skyrim);
     validate_function_shapes(&source, &mut diagnostics);
     assert_eq!(
         diagnostics

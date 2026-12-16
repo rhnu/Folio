@@ -212,7 +212,7 @@ fn type_spelling_alone_does_not_require_an_array_cast() {
 
 #[test]
 fn declaration_only_parents_supply_state_contracts_and_property_permissions() {
-    let bundle = decode(br#"{"format":"folio-declarations","schema":1,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Base","members":[{"name":"Value","kind":"property","ty":"Int","access":{"kind":"manual","readable":false,"writable":true}},{"name":"Work","kind":"function","parameters":[{"name":"amount","ty":"Int"}]}]}]}"#).unwrap();
+    let bundle = decode(br#"{"format":"folio-declarations","schema":2,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Base","members":[{"name":"Value","kind":"property","ty":"Int","access":{"kind":"manual","readable":false,"writable":true}},{"name":"Work","kind":"function","parameters":[{"name":"amount","ty":"Int"}]}]}]}"#).unwrap();
     let mut host = crate::AnalysisHost::new();
     let file = FileId(0);
     host.upsert(file, folio_source::Revision(1), std::sync::Arc::from("ScriptName Child Extends Base\nState Busy\n Function Work(Int amount)\n  Value = amount\n  Int invalidRead = Value\n EndFunction\nEndState\n"), folio_papyrus::PapyrusDialect::Skyrim).unwrap();
@@ -281,7 +281,7 @@ fn unused_overflowing_defaults_and_initializers_are_rejected() {
 
 #[test]
 fn external_default_literals_are_validated_before_any_call() {
-    let mut bundle = decode(br#"{"format":"folio-declarations","schema":1,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Base","members":[{"name":"Integer","kind":"function","parameters":[{"name":"amount","ty":"Int","default":{"kind":"literal","value":"1"}}]},{"name":"Text","kind":"function","parameters":[{"name":"value","ty":"String","default":{"kind":"literal","value":"\"ok\""}}]}]}]}"#).unwrap();
+    let mut bundle = decode(br#"{"format":"folio-declarations","schema":2,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Base","members":[{"name":"Integer","kind":"function","parameters":[{"name":"amount","ty":"Int","default":{"kind":"literal","value":"1"}}]},{"name":"Text","kind":"function","parameters":[{"name":"value","ty":"String","default":{"kind":"literal","value":"\"ok\""}}]}]}]}"#).unwrap();
     // In-memory selected APIs can bypass carrier decoding, so the semantic boundary
     // independently rejects values that cannot be represented in the target.
     for (member, literal) in bundle.scripts[0]
@@ -309,7 +309,7 @@ fn external_default_literals_are_validated_before_any_call() {
 
 #[test]
 fn external_initializers_check_type_range_and_string_validity() {
-    let mut bundle = decode(br#"{"format":"folio-declarations","schema":1,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Base","members":[{"name":"Integer","kind":"variable","ty":"Int","initial_literal":"1"},{"name":"WrongType","kind":"property","ty":"Int","access":{"kind":"auto"},"initial_literal":"1"},{"name":"Text","kind":"property","ty":"String","access":{"kind":"auto-read-only"},"initial_literal":"\"ok\""}]}]}"#).unwrap();
+    let mut bundle = decode(br#"{"format":"folio-declarations","schema":2,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Base","members":[{"name":"Integer","kind":"variable","ty":"Int","initial_literal":"1"},{"name":"WrongType","kind":"property","ty":"Int","access":{"kind":"auto"},"initial_literal":"1"},{"name":"Text","kind":"property","ty":"String","access":{"kind":"auto-read-only"},"initial_literal":"\"ok\""}]}]}"#).unwrap();
     for (member, literal) in
         bundle.scripts[0]
             .members
@@ -339,7 +339,7 @@ fn external_initializers_check_type_range_and_string_validity() {
 
 #[test]
 fn external_initializers_accept_reference_none_and_int_to_float_without_requiring_unknown_values() {
-    let bundle = decode(br#"{"format":"folio-declarations","schema":1,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Base","members":[{"name":"Instance","kind":"variable","ty":"Base","initial_literal":"None"},{"name":"Values","kind":"property","ty":"Int[]","access":{"kind":"auto"},"initial_literal":"None"},{"name":"Amount","kind":"variable","ty":"Float","initial_literal":"1"},{"name":"UnknownReadOnly","kind":"property","ty":"Int","access":{"kind":"auto-read-only"}}]}]}"#).unwrap();
+    let bundle = decode(br#"{"format":"folio-declarations","schema":2,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Base","members":[{"name":"Instance","kind":"variable","ty":"Base","initial_literal":"None"},{"name":"Values","kind":"property","ty":"Int[]","access":{"kind":"auto"},"initial_literal":"None"},{"name":"Amount","kind":"variable","ty":"Float","initial_literal":"1"},{"name":"UnknownReadOnly","kind":"property","ty":"Int","access":{"kind":"auto-read-only"}}]}]}"#).unwrap();
     let mut host = crate::AnalysisHost::new();
     host.set_external_declarations(vec![bundle]);
     let diagnostics = host.view().project_diagnostics();
@@ -379,8 +379,8 @@ fn completion_filters_locals_outside_their_lexical_block() {
 
 #[test]
 fn external_declarations_preserve_states_variables_and_property_access() {
-    let bundle = decode(br#"{"format":"folio-declarations","schema":1,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Base","members":[{"name":"count","kind":"variable","ty":"Int"},{"name":"Value","kind":"property","ty":"Int","access":{"kind":"manual","readable":true,"writable":false}}],"states":[{"name":"Busy","auto":true,"members":[{"name":"Pulse","kind":"function","return_type":"Int"}]}]}]}"#).unwrap();
-    let world = script_from_external(&bundle.scripts[0]);
+    let bundle = decode(br#"{"format":"folio-declarations","schema":2,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Base","members":[{"name":"count","kind":"variable","ty":"Int"},{"name":"Value","kind":"property","ty":"Int","access":{"kind":"manual","readable":true,"writable":false}}],"states":[{"name":"Busy","auto":true,"members":[{"name":"Pulse","kind":"function","return_type":"Int"}]}]}]}"#).unwrap();
+    let world = script_from_external(&bundle.scripts[0], PapyrusDialect::Skyrim);
     assert_eq!(world.variables["count"].kind, MemberKind::Variable);
     assert!(world.members["value"].property.read_only);
     assert_eq!(world.states["busy"]["pulse"].ty, Type::Int);
@@ -388,8 +388,8 @@ fn external_declarations_preserve_states_variables_and_property_access() {
 
 #[test]
 fn external_model_keeps_property_and_callable_namespaces() {
-    let bundle = decode(br#"{"format":"folio-declarations","schema":1,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Base","members":[{"name":"Check","kind":"property","ty":"Bool","access":{"kind":"auto"}},{"name":"Check","kind":"function","return_type":"Bool"}]}]}"#).unwrap();
-    let external = script_from_external(&bundle.scripts[0]);
+    let bundle = decode(br#"{"format":"folio-declarations","schema":2,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Base","members":[{"name":"Check","kind":"property","ty":"Bool","access":{"kind":"auto"}},{"name":"Check","kind":"function","return_type":"Bool"}]}]}"#).unwrap();
+    let external = script_from_external(&bundle.scripts[0], PapyrusDialect::Skyrim);
     assert_eq!(external.members["check"].kind, MemberKind::Property);
     assert_eq!(
         external.callable_overloads["check"].kind,

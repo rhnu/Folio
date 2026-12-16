@@ -20,7 +20,7 @@ fn declaration_constants_check_values_and_declared_types() {
         ("- \\ ; note\n2", "Int"),
     ] {
         assert!(
-            constant_literal_matches_type(literal, ty),
+            constant_literal_matches_type(literal, ty, PapyrusDialect::Skyrim),
             "{literal} as {ty}"
         );
     }
@@ -48,7 +48,7 @@ fn declaration_constants_check_values_and_declared_types() {
         ("-\n1", "Int"),
     ] {
         assert!(
-            !constant_literal_matches_type(literal, ty),
+            !constant_literal_matches_type(literal, ty, PapyrusDialect::Skyrim),
             "{literal} as {ty}"
         );
     }
@@ -129,24 +129,44 @@ fn external_literal_trivia_normalizes_before_value_decoding() {
         ("- ;/ min /; 2147483648", i32::MIN),
         (" ;/ mask /; 0xFFFFFFFF", -1),
     ] {
-        assert!(constant_literal_matches_type(text, "Int"));
+        assert!(constant_literal_matches_type(
+            text,
+            "Int",
+            PapyrusDialect::Skyrim
+        ));
         assert_eq!(decode_integer_literal(text), Some(expected));
     }
     let text = " ;/ note /; \"two words\" ; trailing";
-    assert!(constant_literal_matches_type(text, "String"));
+    assert!(constant_literal_matches_type(
+        text,
+        "String",
+        PapyrusDialect::Skyrim
+    ));
     assert_eq!(decode_string_literal(text).as_deref(), Some("two words"));
     for (text, expected, ty) in [
         ("- ;/ note /; 1.25", "-1.25", "Float"),
         (" ;/ note /; True ", "True", "Bool"),
         ("None ; trailing", "None", "Actor"),
     ] {
-        assert!(constant_literal_matches_type(text, ty));
+        assert!(constant_literal_matches_type(
+            text,
+            ty,
+            PapyrusDialect::Skyrim
+        ));
         assert_eq!(
             normalize_constant_literal_text(text).as_deref(),
             Some(expected)
         );
     }
-    for text in ["-\n2", "1 2", "1 + 2", "identifier", "--2", "\"unclosed"] {
+    for text in [
+        "-\n2",
+        "- ;/ note\n/; 2",
+        "1 2",
+        "1 + 2",
+        "identifier",
+        "--2",
+        "\"unclosed",
+    ] {
         assert_eq!(normalize_constant_literal_text(text), None, "{text}");
     }
 }

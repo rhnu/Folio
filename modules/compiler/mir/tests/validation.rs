@@ -16,6 +16,7 @@ fn validates_accessor_bodies_and_explicit_inherited_storage() {
         name: "Child".into(),
         parent: "Base".into(),
         flags: 0,
+        flag_table: vec![],
         auto_state: String::new(),
         variables: vec![],
         external_slots: vec![ExternalSlot {

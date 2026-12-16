@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, path::PathBuf};
 
+use folio_profiles::{PapyrusDialect, TargetProfile, UserFlag};
 use serde::{Deserialize, Serialize};
 
 /// Byte offsets in a named manifest or declaration carrier.
@@ -51,6 +52,25 @@ pub enum SourceEncoding {
     Windows1252,
 }
 
+/// Compilation policies resolved once at the manifest boundary.
+/// SDK visibility is determined separately by whole-script selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompilationContext {
+    pub dialect: PapyrusDialect,
+    pub target: TargetProfile,
+    /// Allocated bits and declaration scopes, in canonical order.
+    pub user_flags: Vec<UserFlag>,
+    pub fill_missing_arguments: bool,
+    pub build: BuildOptions,
+}
+
+/// Build-only settings never invalidate parsing or body analysis.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BuildOptions {
+    pub profile: String,
+    pub debug_info: bool,
+}
+
 /// A parsed single-package manifest with field-level source positions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
@@ -60,22 +80,12 @@ pub struct Manifest {
     pub version: String,
     pub source_path: LocatedString,
     pub output_path: LocatedString,
-    pub language: String,
-    pub dialect: String,
+    pub compilation: CompilationContext,
     pub extensions: Vec<String>,
-    /// Project-defined Papyrus modifier names available to semantic analysis.
-    pub user_flags: Vec<folio_profiles::UserFlag>,
-    /// Whether omitted required Papyrus call arguments receive type defaults.
-    pub fill_missing_arguments: bool,
     /// Rule ID to severity (off, info, warning, error) for project linting.
     pub lint_rules: BTreeMap<String, String>,
-    pub target: String,
-    pub profile: String,
-    /// Whether generated PEX includes source line debug information.
-    pub debug_info: bool,
     /// Explicit gate for binary PEX API dependencies.
     pub experimental_pex_dependencies: bool,
-    pub emit: Vec<String>,
     pub dependencies: Vec<DependencySpec>,
 }
 
@@ -207,7 +217,7 @@ pub struct Metadata {
     pub debug_info: bool,
     pub source: String,
     pub output: String,
-    pub user_flags: Vec<folio_profiles::UserFlag>,
+    pub user_flags: Vec<UserFlag>,
     pub packages: Vec<ResolvedPackage>,
     pub dependencies: Vec<DependencyEdge>,
     pub scripts: Vec<ScriptSelection>,

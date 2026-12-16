@@ -13,6 +13,14 @@ mod call;
 mod expression;
 mod resolution;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    Write,
+    Receiver,
+    Callee,
+}
+
 impl Scope<'_> {
     fn issue(&mut self, code: &str, message: impl Into<String>, at: SourceSpan) {
         self.result.diagnostics.push(diagnostic(code, message, at));
@@ -40,7 +48,9 @@ impl Scope<'_> {
             let ty = parameter
                 .children()
                 .find(|child| child.kind() == SyntaxKind::TypeRef)
-                .map_or(Type::Error, |node| Type::from_spelling(&type_text(&node)));
+                .map_or(Type::Error, |node| {
+                    Type::from_spelling(&type_text(&node), self.script.dialect)
+                });
             let definition = token_span(self.file, &token);
             let symbol = Symbol::Parameter {
                 owner: Box::new(self.callable.clone()),
@@ -149,7 +159,7 @@ impl Scope<'_> {
         if expressions.len() < 2 {
             return Statement::Error(span(self.file, node));
         }
-        let target = self.expr_with_access(&expressions[0], false);
+        let target = self.expr_with_access(&expressions[0], Access::Write);
         let mut value = self.expr(&expressions[1]);
         let compound = node
             .children_with_tokens()
@@ -164,41 +174,8 @@ impl Scope<'_> {
                         | SyntaxKind::PercentEq
                 )
             });
-        let writable_target = match &target.kind {
-            ExpressionKind::Reference(_) | ExpressionKind::Index { .. } => true,
-            // Array members are intrinsically read-only; unresolved members already have errors.
-            ExpressionKind::Member { owner, .. } => {
-                !matches!(owner.ty, Type::Array(_)) || target.ty == Type::Error
-            },
-            _ => false,
-        };
-        if !writable_target {
-            self.issue(
-                "semantic.not-assignable",
-                "assignment target is not writable",
-                target.span,
-            );
-        }
-        if let Some(binding) = &target.binding {
-            let member = match &binding.symbol {
-                Symbol::Member { script, name } => {
-                    lookup_member(self.world, script, name).map(|(_, member)| member)
-                },
-                Symbol::StateMember {
-                    script,
-                    state,
-                    name,
-                } => lookup_state_member(self.world, script, state, name).map(|(_, member)| member),
-                _ => None,
-            };
-            if member.is_some_and(|member| member.kind == MemberKind::Property && !member.writable)
-            {
-                self.issue(
-                    "semantic.read-only-property",
-                    "property has no writable accessor",
-                    target.span,
-                );
-            }
+        if target.ty == Type::Error || !self.check_assignment_target(&target) {
+            return Statement::Error(target.span);
         }
         if let Some(operator) = &compound {
             self.check_readable(&target);
@@ -230,6 +207,42 @@ impl Scope<'_> {
             value: Box::new(value),
             operator: compound.map_or_else(|| "=".to_owned(), |token| token.text().to_owned()),
         }
+    }
+
+    fn check_assignment_target(&mut self, target: &ExpressionFact) -> bool {
+        match &target.kind {
+            ExpressionKind::Index { .. } => return true,
+            ExpressionKind::Reference(_) | ExpressionKind::Member { .. } => {
+                match target.binding.as_ref().map(|binding| &binding.symbol) {
+                    Some(Symbol::Parameter { .. } | Symbol::Local { .. }) => return true,
+                    Some(Symbol::Member { script, name }) => {
+                        if let Some((_, member)) = lookup_member(self.world, script, name) {
+                            match member.kind {
+                                MemberKind::Variable => return true,
+                                MemberKind::Property if member.writable => return true,
+                                MemberKind::Property => {
+                                    self.issue(
+                                        "semantic.read-only-property",
+                                        "property has no writable accessor",
+                                        target.span,
+                                    );
+                                    return false;
+                                },
+                                _ => {},
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+        self.issue(
+            "semantic.not-assignable",
+            "assignment target is not writable",
+            target.span,
+        );
+        false
     }
 
     /// Analyze the conditional statement with the current lexical scope.
@@ -280,7 +293,9 @@ impl Scope<'_> {
         let ty = node
             .children()
             .find(|child| child.kind() == SyntaxKind::TypeRef)
-            .map_or(Type::Error, |node| Type::from_spelling(&type_text(&node)));
+            .map_or(Type::Error, |node| {
+                Type::from_spelling(&type_text(&node), self.script.dialect)
+            });
         let token = node
             .children_with_tokens()
             .filter_map(rowan::NodeOrToken::into_token)

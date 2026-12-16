@@ -9,12 +9,12 @@ use folio_source::FileId;
 use super::source;
 
 fn declarations() -> folio_format_declarations::DeclarationBundle {
-    decode(br#"{"format":"folio-declarations","schema":1,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Quest","members":[{"name":"Start","kind":"function","return_type":"Bool"}]},{"name":"Actor","members":[{"name":"GetLevel","kind":"function","return_type":"Int"}]},{"name":"Debug","members":[{"name":"Notification","kind":"function","parameters":[{"name":"message","ty":"String"}],"global":true}]}]}"#).expect("synthetic test input is valid")
+    decode(br#"{"format":"folio-declarations","schema":2,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Quest","members":[{"name":"Start","kind":"function","return_type":"Bool"}]},{"name":"Actor","members":[{"name":"GetLevel","kind":"function","return_type":"Int"}]},{"name":"Debug","members":[{"name":"Notification","kind":"function","parameters":[{"name":"message","ty":"String"}],"global":true}]}]}"#).expect("synthetic test input is valid")
 }
 
 #[test]
 fn external_property_and_function_can_share_a_name() {
-    let bundle = decode(br#"{"format":"folio-declarations","schema":1,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Base","members":[{"name":"Check","kind":"property","ty":"Bool","access":{"kind":"auto"}},{"name":"Check","kind":"function","return_type":"Bool"}]}]}"#).expect("synthetic test input is valid");
+    let bundle = decode(br#"{"format":"folio-declarations","schema":2,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Base","members":[{"name":"Check","kind":"property","ty":"Bool","access":{"kind":"auto"}},{"name":"Check","kind":"function","return_type":"Bool"}]}]}"#).expect("synthetic test input is valid");
     let mut host = AnalysisHost::new();
     host.set_external_declarations(vec![bundle]);
     source(
@@ -35,7 +35,7 @@ fn external_property_and_function_can_share_a_name() {
 
 #[test]
 fn rejects_assignment_to_external_read_only_property() {
-    let bundle = decode(br#"{"format":"folio-declarations","schema":1,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Base","members":[{"name":"Value","kind":"property","ty":"Int","access":{"kind":"auto-read-only"}}]}]}"#).expect("synthetic test input is valid");
+    let bundle = decode(br#"{"format":"folio-declarations","schema":2,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Base","members":[{"name":"Value","kind":"property","ty":"Int","access":{"kind":"auto-read-only"}}]}]}"#).expect("synthetic test input is valid");
     let mut host = AnalysisHost::new();
     host.set_external_declarations(vec![bundle]);
     source(
@@ -86,7 +86,7 @@ fn binds_inheritance_external_calls_and_local_definition() {
 
 #[test]
 fn unknown_callables_allow_explicit_calls_but_reject_unknown_defaults_and_overrides() {
-    let bundle = decode(br#"{"format":"folio-declarations","schema":1,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Base","members":[{"name":"GetValue","kind":"unknown-callable","parameters":[{"name":"count","ty":"Int","default":{"kind":"unknown"}}],"return_type":"Int"}]}]}"#).expect("synthetic test input is valid");
+    let bundle = decode(br#"{"format":"folio-declarations","schema":2,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Base","members":[{"name":"GetValue","kind":"unknown-callable","parameters":[{"name":"count","ty":"Int","default":{"kind":"unknown"}}],"return_type":"Int"}]}]}"#).expect("synthetic test input is valid");
     let mut host = AnalysisHost::new();
     host.set_external_declarations(vec![bundle]);
     host.set_fill_missing_arguments(true);
@@ -129,7 +129,7 @@ fn unknown_callables_allow_explicit_calls_but_reject_unknown_defaults_and_overri
 #[test]
 fn persisted_parameter_defaults_are_checked_individually() {
     use folio_format_declarations::{DeclarationFormat, encode};
-    let declaration = decode(br#"{"format":"folio-declarations","schema":1,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Base","members":[{"name":"Target","kind":"function","parameters":[{"name":"required","ty":"Int"},{"name":"known","ty":"Int","default":{"kind":"literal","value":"7"}},{"name":"unknown","ty":"Int","default":{"kind":"unknown"}}]}]}]}"#).expect("synthetic test input is valid");
+    let declaration = decode(br#"{"format":"folio-declarations","schema":2,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Base","members":[{"name":"Target","kind":"function","parameters":[{"name":"required","ty":"Int"},{"name":"known","ty":"Int","default":{"kind":"literal","value":"7"}},{"name":"unknown","ty":"Int","default":{"kind":"unknown"}}]}]}]}"#).expect("synthetic test input is valid");
     for format in [DeclarationFormat::Json, DeclarationFormat::Binary] {
         let mut host = AnalysisHost::new();
         host.set_external_declarations(vec![
@@ -185,7 +185,7 @@ fn persisted_parameter_defaults_are_checked_individually() {
 #[test]
 fn compiler_state_intrinsics_take_precedence_over_conflicting_declarations_signatures() {
     let mut host = AnalysisHost::new();
-    let conflicting_declarations = decode(br#"{"format":"folio-declarations","schema":1,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Base","members":[{"name":"GetState","kind":"function","parameters":[{"name":"wrong","ty":"Int"}],"return_type":"Int"},{"name":"GotoState","kind":"function","return_type":"Int"}]}]}"#).expect("synthetic test input is valid");
+    let conflicting_declarations = decode(br#"{"format":"folio-declarations","schema":2,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Base","members":[{"name":"GetState","kind":"function","parameters":[{"name":"wrong","ty":"Int"}],"return_type":"Int"},{"name":"GotoState","kind":"function","return_type":"Int"}]}]}"#).expect("synthetic test input is valid");
     host.set_external_declarations(vec![conflicting_declarations]);
     source(
         &mut host,
@@ -239,7 +239,7 @@ fn external_replacement_preserves_old_view_and_exposes_declaration_errors() {
             .iter()
             .any(|item| item.code == "semantic.unknown-name")
     );
-    let bundle = decode(br#"{"format":"folio-declarations","schema":1,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Api","parent":"Absent","members":[{"name":"Fetch","kind":"function","return_type":"Int","global":true}]}]}"#).expect("synthetic test input is valid");
+    let bundle = decode(br#"{"format":"folio-declarations","schema":2,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Api","parent":"Absent","members":[{"name":"Fetch","kind":"function","return_type":"Int","global":true}]}]}"#).expect("synthetic test input is valid");
     host.set_external_declarations(vec![bundle]);
     let current = host.view();
     assert_eq!(
@@ -267,7 +267,7 @@ fn external_replacement_preserves_old_view_and_exposes_declaration_errors() {
 #[test]
 fn invalid_external_types_are_reported_without_a_source_span() {
     let mut host = AnalysisHost::new();
-    let bundle = decode(br#"{"format":"folio-declarations","schema":1,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Api","members":[{"name":"Fetch","kind":"function","return_type":"MissingType"}]}]}"#).expect("synthetic test input is valid");
+    let bundle = decode(br#"{"format":"folio-declarations","schema":2,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Api","members":[{"name":"Fetch","kind":"function","return_type":"MissingType"}]}]}"#).expect("synthetic test input is valid");
     host.set_external_declarations(vec![bundle]);
     let diagnostics = host.view().project_diagnostics();
     assert!(

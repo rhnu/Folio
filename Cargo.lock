@@ -395,6 +395,7 @@ version = "0.2.1"
 dependencies = [
  "blake3",
  "flate2",
+ "folio-profiles",
  "rmp-serde",
  "serde",
  "serde_json",
@@ -457,7 +458,6 @@ dependencies = [
 name = "folio-lsp"
 version = "0.2.1"
 dependencies = [
- "folio-analysis",
  "folio-build",
  "folio-declaration-tools",
  "folio-diagnostics",

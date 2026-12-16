@@ -124,11 +124,8 @@ pub(crate) fn node_parameters(node: &SyntaxNode) -> Vec<Parameter> {
                 .find(|token| token.kind() == SyntaxKind::Ident)?
                 .text()
                 .to_string();
-            let default = node
-                .children_with_tokens()
-                .skip_while(|element| element.kind() != SyntaxKind::Equals)
-                .skip(1)
-                .filter_map(rowan::NodeOrToken::into_node)
+            let default = declaration_initializer(&node)
+                .into_iter()
                 .flat_map(|expression| expression.descendants_with_tokens())
                 .filter_map(rowan::NodeOrToken::into_token)
                 .filter(|token| !token.kind().is_trivia())
@@ -154,7 +151,35 @@ pub(crate) fn node_modifiers(node: &SyntaxNode) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn type_text(node: &SyntaxNode) -> String {
+/// A direct expression in the Papyrus syntax, including partially typed expressions.
+pub fn is_expression(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::LiteralExpr
+            | SyntaxKind::NameExpr
+            | SyntaxKind::UnaryExpr
+            | SyntaxKind::BinaryExpr
+            | SyntaxKind::MemberExpr
+            | SyntaxKind::IndexExpr
+            | SyntaxKind::CallExpr
+            | SyntaxKind::ParenExpr
+            | SyntaxKind::NewArrayExpr
+    )
+}
+
+/// Return a parameter default, property initializer or variable initializer.
+pub fn declaration_initializer(node: &SyntaxNode) -> Option<SyntaxNode> {
+    if !matches!(
+        node.kind(),
+        SyntaxKind::Parameter | SyntaxKind::PropertyDecl | SyntaxKind::VariableDecl
+    ) {
+        return None;
+    }
+    node.children().find(|child| is_expression(child.kind()))
+}
+
+/// Return the compact type spelling, excluding comments and line continuations.
+pub fn type_text(node: &SyntaxNode) -> String {
     node.children_with_tokens()
         .filter_map(rowan::NodeOrToken::into_token)
         .filter(|token| !token.kind().is_trivia())

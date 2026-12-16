@@ -34,20 +34,22 @@ pub enum Type {
 }
 
 impl Type {
-    /// Parses builtin and nominal Papyrus types without consulting a symbol table.
-    pub fn from_spelling(text: &str) -> Self {
-        let text = text.trim();
-        if let Some(element) = text.strip_suffix("[]") {
-            return Self::Array(Box::new(Self::from_spelling(element)));
-        }
-        match text.to_ascii_lowercase().as_str() {
-            "none" => Self::None,
+    /// Validate the declaration shape before constructing a semantic type.
+    pub fn from_spelling(text: &str, dialect: folio_papyrus::PapyrusDialect) -> Self {
+        let Some((name, array)) = dialect.type_shape(text.trim()) else {
+            return Self::Error;
+        };
+        let element = match name.to_ascii_lowercase().as_str() {
             "int" => Self::Int,
             "float" => Self::Float,
             "bool" => Self::Bool,
             "string" => Self::String,
-            _ if text.is_empty() => Self::Error,
-            _ => Self::Script(text.to_owned()),
+            _ => Self::Script(name.to_owned()),
+        };
+        if array {
+            Self::Array(Box::new(element))
+        } else {
+            element
         }
     }
 
@@ -115,6 +117,16 @@ pub struct ExpressionFact {
     pub binding: Option<Binding>,
     pub conversion: Option<Type>,
     pub kind: ExpressionKind,
+}
+
+impl ExpressionFact {
+    /// A script qualifier names a type. Self and Parent are instance receivers.
+    pub fn is_script_qualifier(&self) -> bool {
+        self.binding.as_ref().is_some_and(|binding| {
+            matches!(binding.symbol, Symbol::Script(_))
+                && !binding.name.text.eq_ignore_ascii_case("self")
+        })
+    }
 }
 
 /// Typed expression shape retained for later target lowering.
@@ -266,6 +278,7 @@ pub struct DeclarationFact {
 /// Owned partial semantic model. Error facts coexist with valid sibling facts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Script {
+    pub dialect: folio_papyrus::PapyrusDialect,
     pub name: Option<NameRef>,
     pub parent: Option<NameRef>,
     pub flags: Vec<String>,

@@ -109,6 +109,7 @@ fn inherited_fields_are_unique_within_owners_and_do_not_merge_child_storage() {
         name: "Child".into(),
         parent: "Base".into(),
         flags: 0,
+        flag_table: vec![],
         auto_state: String::new(),
         variables: vec![crate::Variable {
             name: "x".into(),

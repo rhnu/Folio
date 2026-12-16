@@ -145,16 +145,6 @@ pub fn prepare_rename(
     })
 }
 
-fn valid_name(value: &str) -> bool {
-    let mut chars = value.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-        && !folio_profiles::is_skyrim_keyword(value)
-}
-
 /// Rename the selected symbol only when complete reanalysis preserves every binding.
 ///
 /// # Errors
@@ -166,7 +156,11 @@ pub fn rename(
     new_name: &str,
 ) -> Result<Vec<RenameEdit>, RenameError> {
     let target = prepare_rename(view, file, byte)?;
-    if !valid_name(new_name) {
+    let dialect = view
+        .analysis
+        .dialect(file)
+        .ok_or(RenameError::IncompleteAnalysis)?;
+    if !dialect.is_identifier(new_name) {
         return Err(RenameError::InvalidName);
     }
     let occurrence = SymbolOccurrence {

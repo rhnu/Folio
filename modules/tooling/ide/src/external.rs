@@ -23,101 +23,67 @@ pub fn symbol_script(symbol: &Symbol) -> Option<&str> {
 }
 
 /// Identifies declaration names and nominal references in a supplied read-only snapshot.
-pub fn external_declaration_symbol(text: &str, byte: usize) -> Option<Symbol> {
-    let parsed = parse(text, PapyrusDialect::Skyrim);
-    let root = parsed.syntax();
-    let declaration = root
-        .children()
-        .find(|node| node.kind() == SyntaxKind::ScriptDecl)?;
-    let (owner, script_range) = name_after(&declaration, "scriptname")?;
-    if script_range.start <= byte && byte < script_range.end {
-        return Some(Symbol::Script(owner));
-    }
-    let token = root
-        .descendants_with_tokens()
-        .filter_map(folio_papyrus::SyntaxElement::into_token)
-        .find(|token| {
-            let range = token.text_range();
-            usize::from(range.start()) <= byte && byte < usize::from(range.end())
-        })?;
-    if token.kind() != SyntaxKind::Ident {
+pub fn external_declaration_symbol(
+    text: &str,
+    byte: usize,
+    dialect: PapyrusDialect,
+) -> Option<Symbol> {
+    let root = parse(text, dialect).syntax();
+    let token = crate::language_help::token_at(&root, byte)?;
+    if token.kind() != SyntaxKind::Ident || !dialect.is_identifier(token.text()) {
         return None;
     }
+    let range = crate::symbols::token_range(&token);
     let parent = token.parent()?;
-    if parent.kind() == SyntaxKind::TypeRef
-        || parent.kind() == SyntaxKind::ImportDecl
-        || parent.kind() == SyntaxKind::ScriptDecl
-    {
-        let name = token.text();
-        if [
-            "int",
-            "float",
-            "bool",
-            "string",
-            "none",
-            "import",
-            "extends",
-            "scriptname",
-            "native",
-            "conditional",
-            "hidden",
-        ]
-        .iter()
-        .any(|word| name.eq_ignore_ascii_case(word))
-        {
-            return None;
-        }
-        return Some(Symbol::Script(name.into()));
+    match parent.kind() {
+        SyntaxKind::TypeRef | SyntaxKind::ImportDecl => {
+            return Some(Symbol::Script(token.text().into()));
+        },
+        SyntaxKind::ScriptDecl => {
+            // Metadata flags can also be legal script names. Only names in
+            // ScriptName and Extends positions refer to script definitions.
+            let declared = ["scriptname", "extends"].iter().any(|word| {
+                name_after(&parent, word).is_some_and(|(_, location)| location == range)
+            });
+            return declared.then(|| Symbol::Script(token.text().into()));
+        },
+        _ => {},
     }
-    for node in root.descendants() {
-        let keyword = match node.kind() {
-            SyntaxKind::FunctionDecl => "function",
-            SyntaxKind::EventDecl => "event",
-            SyntaxKind::PropertyDecl => "property",
-            SyntaxKind::VariableDecl => "",
-            _ => continue,
-        };
-        if node.ancestors().skip(1).any(|ancestor| {
-            matches!(
-                ancestor.kind(),
-                SyntaxKind::FunctionDecl | SyntaxKind::EventDecl | SyntaxKind::PropertyDecl
-            )
-        }) {
-            continue;
-        }
-        let Some((name, range)) = name_after(&node, keyword) else {
-            continue;
-        };
-        if !(range.start <= byte && byte < range.end) {
-            continue;
-        }
-        let state = node
-            .ancestors()
-            .find(|ancestor| ancestor.kind() == SyntaxKind::StateDecl)
-            .and_then(|state| name_after(&state, "state").map(|(name, _)| name));
-        let symbol = if let Some(state) = state {
-            Symbol::StateMember {
-                script: owner,
-                state,
-                name,
-            }
-        } else {
-            Symbol::Member {
-                script: owner,
-                name,
-            }
-        };
-        return (external_declaration_range(text, &symbol) == Some(range)).then_some(symbol);
+    let (name, declaration, state) = exported_member(&parent)?;
+    if declaration != range {
+        return None;
     }
-    None
+    let script = root
+        .children()
+        .find(|node| node.kind() == SyntaxKind::ScriptDecl)?;
+    let (owner, _) = name_after(&script, "scriptname")?;
+    let symbol = if let Some(state) = state {
+        Symbol::StateMember {
+            script: owner,
+            state,
+            name,
+        }
+    } else {
+        Symbol::Member {
+            script: owner,
+            name,
+        }
+    };
+    (declaration_range(&root, &symbol) == Some(range)).then_some(symbol)
 }
 
 /// Find one declaration name in the matching script and state, without checking bodies.
-/// Ambiguous declarations produce no navigation rather than an arbitrary location.
-pub fn external_declaration_range(text: &str, symbol: &Symbol) -> Option<TextRange> {
+/// Ambiguous declarations produce no navigation.
+pub fn external_declaration_range(
+    text: &str,
+    symbol: &Symbol,
+    dialect: PapyrusDialect,
+) -> Option<TextRange> {
+    declaration_range(&parse(text, dialect).syntax(), symbol)
+}
+
+fn declaration_range(root: &SyntaxNode, symbol: &Symbol) -> Option<TextRange> {
     let owner = symbol_script(symbol)?;
-    let parsed = parse(text, PapyrusDialect::Skyrim);
-    let root = parsed.syntax();
     let script = root
         .children()
         .find(|node| node.kind() == SyntaxKind::ScriptDecl)?;
@@ -125,49 +91,23 @@ pub fn external_declaration_range(text: &str, symbol: &Symbol) -> Option<TextRan
     if !script_name.eq_ignore_ascii_case(owner) {
         return None;
     }
-    if matches!(symbol, Symbol::Script(_)) {
-        return Some(script_range);
-    }
     let (wanted, wanted_state) = match symbol {
+        Symbol::Script(_) => return Some(script_range),
         Symbol::Member { name, .. } => (name.as_str(), None),
         Symbol::StateMember { name, state, .. } => (name.as_str(), Some(state.as_str())),
         _ => return None,
     };
     let mut found = None;
     for node in root.descendants() {
-        let keyword = match node.kind() {
-            SyntaxKind::FunctionDecl => "function",
-            SyntaxKind::EventDecl => "event",
-            SyntaxKind::PropertyDecl => "property",
-            SyntaxKind::VariableDecl => "",
-            _ => continue,
-        };
-        // Accessors and local variables are not exported script members.
-        if node.ancestors().skip(1).any(|ancestor| {
-            matches!(
-                ancestor.kind(),
-                SyntaxKind::FunctionDecl | SyntaxKind::EventDecl | SyntaxKind::PropertyDecl
-            )
-        }) {
+        let Some((name, range, state)) = exported_member(&node) else {
             continue;
-        }
-        let state_node = node
-            .ancestors()
-            .find(|ancestor| ancestor.kind() == SyntaxKind::StateDecl);
-        let state_name = state_node
-            .as_ref()
-            .and_then(|state| name_after(state, "state").map(|(name, _)| name));
-        if !match (wanted_state, state_name.as_deref()) {
+        };
+        let state_matches = match (wanted_state, state.as_deref()) {
             (None, None) => true,
             (Some(expected), Some(actual)) => expected.eq_ignore_ascii_case(actual),
             _ => false,
-        } {
-            continue;
-        }
-        let Some((name, range)) = name_after(&node, keyword) else {
-            continue;
         };
-        if name.eq_ignore_ascii_case(wanted) {
+        if state_matches && name.eq_ignore_ascii_case(wanted) {
             if found.is_some() {
                 return None;
             }
@@ -175,6 +115,30 @@ pub fn external_declaration_range(text: &str, symbol: &Symbol) -> Option<TextRan
         }
     }
     found
+}
+
+/// Accessor functions and locals belong to the enclosing member.
+fn exported_member(node: &SyntaxNode) -> Option<(String, TextRange, Option<String>)> {
+    let keyword = match node.kind() {
+        SyntaxKind::FunctionDecl => "function",
+        SyntaxKind::EventDecl => "event",
+        SyntaxKind::PropertyDecl => "property",
+        SyntaxKind::VariableDecl => "",
+        _ => return None,
+    };
+    let parent = node.parent()?;
+    let state = match parent.kind() {
+        SyntaxKind::Root => None,
+        SyntaxKind::Block => {
+            let state = parent
+                .parent()
+                .filter(|owner| owner.kind() == SyntaxKind::StateDecl)?;
+            Some(name_after(&state, "state")?.0)
+        },
+        _ => return None,
+    };
+    let (name, range) = name_after(node, keyword)?;
+    Some((name, range, state))
 }
 
 fn name_after(node: &SyntaxNode, keyword: &str) -> Option<(String, TextRange)> {

@@ -331,18 +331,17 @@ pub fn hover(view: &IdeSnapshot, file: FileId, byte: usize) -> Option<Hover> {
     let parse = view.analysis.parse(file)?;
     let syntax = parse.syntax();
     let token = language_help::token_at(&syntax, byte)?;
-    if matches!(
-        token.kind(),
-        folio_papyrus::SyntaxKind::Whitespace
-            | folio_papyrus::SyntaxKind::Newline
-            | folio_papyrus::SyntaxKind::Comment
-            | folio_papyrus::SyntaxKind::UnclosedComment
-            | folio_papyrus::SyntaxKind::UnclosedString
-            | folio_papyrus::SyntaxKind::Continuation
-    ) {
+    if token.kind().is_trivia()
+        || matches!(
+            token.kind(),
+            folio_papyrus::SyntaxKind::Newline
+                | folio_papyrus::SyntaxKind::UnclosedComment
+                | folio_papyrus::SyntaxKind::UnclosedString
+        )
+    {
         return None;
     }
-    let language = language_help::at(&syntax, view.analysis.dialect(file)?, byte);
+    let language = language_help::at(&token, parse.dialect);
     // Self and Parent resolve to scripts, but their help describes the special variable.
     if (token.text().eq_ignore_ascii_case("self") || token.text().eq_ignore_ascii_case("parent"))
         && let Some((mut result, range)) = language.clone()

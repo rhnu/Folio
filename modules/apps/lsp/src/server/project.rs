@@ -1,9 +1,69 @@
 //! Coalesced loading and publication of immutable project snapshots.
+use folio_build::ProjectSnapshot;
+use folio_ide::IdeSnapshot;
+use folio_project_resolve::ResolvedProject;
+
 use super::{
-    Arc, BTreeSet, Instant, LspError, Ordering, Path, Server, Value, json, loading, send,
-    uri_to_path,
+    Arc, BTreeMap, BTreeSet, FileId, Instant, LspError, Ordering, Path, PathBuf, Server, Value,
+    json, loading, send, uri_to_path,
 };
 use crate::protocol::path_to_uri;
+
+/// Published atomically. Every editor request uses the selected providers, paths,
+/// buffers and semantic queries of this one snapshot.
+#[derive(Clone)]
+pub(super) struct EditorProject {
+    pub resolved: ResolvedProject,
+    pub view: IdeSnapshot,
+    pub documents: Arc<DocumentIndex>,
+}
+
+#[derive(Default)]
+pub(super) struct DocumentIndex {
+    pub paths: BTreeMap<PathBuf, FileId>,
+    pub uris: BTreeMap<String, FileId>,
+    pub external_paths: BTreeMap<PathBuf, String>,
+    pub external_uris: BTreeMap<String, String>,
+}
+
+impl EditorProject {
+    pub fn new(snapshot: &ProjectSnapshot) -> Self {
+        let resolved = snapshot.project().clone();
+        let view = IdeSnapshot::new(Arc::clone(snapshot.view()));
+        let mut documents = DocumentIndex::default();
+        for (&file, source) in &view.sources {
+            documents.paths.insert(source.canonical_path.clone(), file);
+            documents
+                .uris
+                .insert(path_to_uri(&source.canonical_path), file);
+        }
+        for selection in &resolved.metadata().scripts {
+            if let Some(path) = resolved.declaration_path(&selection.selected) {
+                documents
+                    .external_uris
+                    .insert(path_to_uri(&path), selection.script.clone());
+                documents
+                    .external_paths
+                    .insert(path, selection.script.clone());
+            }
+        }
+        Self {
+            resolved,
+            view,
+            documents: Arc::new(documents),
+        }
+    }
+
+    pub fn declaration_source(&self, owner: &str) -> Option<(PathBuf, Arc<str>)> {
+        match self.resolved.declaration_source(owner) {
+            Ok(source) => source,
+            Err(error) => {
+                tracing::warn!(%error, owner, "could not read selected dependency source");
+                None
+            },
+        }
+    }
+}
 
 impl Server {
     /// Publish a completed worker result only for the current live session.
@@ -28,21 +88,14 @@ impl Server {
                         .disk_update(source.canonical_path, source.text);
                 }
                 self.documents.retain_disk_paths(&disk_paths);
-                self.paths = prepared
-                    .view
-                    .sources
-                    .iter()
-                    .map(|(&file, source)| (source.canonical_path.clone(), file))
-                    .collect();
-                self.publish(&prepared.view, generation, prepared.diagnostics)?;
-                self.ide = Some(folio_ide::IdeSnapshot::new(Arc::clone(&prepared.view)));
-                self.view = Some(prepared.view);
-                self.metadata = Some(prepared.metadata);
-                self.projected_inputs = Some(prepared.loaded);
+                let files = prepared.project.documents.paths.len();
+                self.publish(&prepared.project.view, generation, prepared.diagnostics)?;
+                self.format_dialect = Some(prepared.project.resolved.context().dialect);
+                self.project = Some(prepared.project);
                 self.loading = false;
                 self.reload.finish(true);
                 self.last_error = None;
-                tracing::info!(generation, files = self.paths.len(), "LSP project ready");
+                tracing::info!(generation, files, "LSP project ready");
                 self.status("ready", "ready", "Ready", None)?;
                 self.refresh_editor()?;
             },
@@ -71,14 +124,10 @@ impl Server {
             // Conservatively refresh instead of leaving stale dependency inputs.
             return uri.as_str().is_some_and(|uri| uri.starts_with("file://"));
         };
-        let Some(loaded) = self
-            .projected_inputs
-            .as_ref()
-            .filter(|_| self.last_error.is_none())
-        else {
+        let Some(project) = &self.project else {
             return true;
         };
-        relevant_path(&path, &loaded.watch_plan)
+        relevant_path(&path, &project.resolved.loaded().watch_plan)
     }
 
     /// Coalesce bursts while invalidating obsolete workers immediately.
@@ -88,6 +137,9 @@ impl Server {
         }
         self.advance_generation()?;
         self.reload.request(refresh_disk, Instant::now());
+        if refresh_disk {
+            self.format_dialect = None;
+        }
         self.loading = true;
         self.completions.clear();
         self.status("loading", "queued", "Loading project", None)
@@ -95,11 +147,14 @@ impl Server {
 
     pub(super) fn update_document(&mut self, path: &Path) -> Result<(), LspError> {
         let unchanged = !self.loading
-            && self
-                .paths
-                .get(path)
-                .and_then(|file| self.view.as_ref()?.analysis.text(*file))
-                .is_some_and(|text| Some(text) == self.documents.text(&path.to_path_buf()));
+            && self.project.as_ref().is_some_and(|project| {
+                project
+                    .documents
+                    .paths
+                    .get(path)
+                    .and_then(|file| project.view.analysis.text(*file))
+                    .is_some_and(|text| Some(text) == self.documents.text(&path.to_path_buf()))
+            });
         if unchanged {
             let uri = path_to_uri(path);
             if let Some(diagnostics) = self.diagnostics.get(&uri) {
@@ -148,10 +203,11 @@ impl Server {
             .and_then(|loader| loader.events.try_recv().ok())
         {
             match event {
-                loading::Event::Watches(generation, plan)
+                loading::Event::Watches(generation, plan, dialect)
                     if generation == self.generation.load(Ordering::SeqCst)
                         && !self.session.shutdown =>
                 {
+                    self.format_dialect = dialect;
                     self.register_file_watches(generation, &plan)?;
                 },
                 loading::Event::Progress(generation, phase, message, done, total)

@@ -62,6 +62,100 @@ fn qualified_field_returns_apply_the_contextual_conversion() {
 }
 
 #[test]
+fn explicit_self_and_a_parameter_with_the_same_name_have_distinct_storage() {
+    let mut owner = expression(
+        Type::Script("Example".into()),
+        ExpressionKind::Reference(name("Self")),
+    );
+    owner.binding = Some(Binding {
+        name: name("Self"),
+        symbol: Symbol::Script("Example".into()),
+        definition: None,
+    });
+    let mut field = expression(
+        Type::Int,
+        ExpressionKind::Member {
+            owner: Box::new(owner),
+            name: name("counter"),
+        },
+    );
+    field.binding = Some(Binding {
+        name: name("counter"),
+        symbol: symbol("counter"),
+        definition: None,
+    });
+    let mut value = expression(Type::Int, ExpressionKind::Reference(name("Counter")));
+    value.binding = Some(Binding {
+        name: name("Counter"),
+        symbol: Symbol::Parameter {
+            owner: Box::new(symbol("Run")),
+            name: "Counter".into(),
+        },
+        definition: None,
+    });
+    let mut input = function_program(vec![Statement::Assignment {
+        span: span(),
+        target: Box::new(field),
+        value: Box::new(value),
+        operator: "=".into(),
+    }]);
+    let parameter = folio_hir::ParameterFact {
+        name: "Counter".into(),
+        ty: Type::Int,
+        default_literal: None,
+        span: span(),
+    };
+    input.bodies[0].parameters.push(parameter.clone());
+    input.members[0].parameters.push(parameter);
+    input.members.push(MemberFact {
+        symbol: symbol("counter"),
+        kind: MemberKind::Variable,
+        ty: Type::Int,
+        parameters: vec![],
+        flags: vec![],
+        initial_literal: None,
+        span: span(),
+    });
+    let script = lower_script(&input, TargetProfile::skyrim_se(), &[]).unwrap();
+    let function = &script.functions[0];
+    let Op::Assign(Value::Identifier(dest), Value::Identifier(source)) =
+        &function.instructions[0].op
+    else {
+        panic!("expected a field assignment");
+    };
+    assert_eq!(dest, &script.variables[0].name);
+    assert_eq!(source, &function.parameters[0].name);
+    assert!(!dest.eq_ignore_ascii_case(source));
+}
+
+#[test]
+fn invalid_expression_type_cannot_become_a_void_temporary() {
+    let mut callee = expression(Type::Error, ExpressionKind::Reference(name("F")));
+    callee.binding = Some(Binding {
+        name: name("F"),
+        symbol: symbol("F"),
+        definition: None,
+    });
+    let call = expression(
+        Type::Array(Box::new(Type::Array(Box::new(Type::Int)))),
+        ExpressionKind::Call {
+            callee: Box::new(callee),
+            arguments: vec![],
+            argument_ordinals: vec![],
+            parameter_defaults: vec![],
+            is_global: false,
+        },
+    );
+    let script = function_program(vec![Statement::Expression(call)]);
+    let errors = lower_script(&script, TargetProfile::skyrim_se(), &[]).unwrap_err();
+    assert!(
+        errors
+            .iter()
+            .any(|issue| issue.code == "target.invalid-type")
+    );
+}
+
+#[test]
 fn array_length_cannot_be_lowered_as_a_property_assignment() {
     let length = || expression(Type::Int, ExpressionKind::Literal("1".into()));
     let target = expression(

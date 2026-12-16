@@ -7,26 +7,30 @@ use std::{
     sync::Arc,
 };
 
-use folio_declaration_tools::{GenerationOptions, PexInput, SourceInput, extract_pex, generate};
-use folio_format_declarations::{DeclarationBundle, decode, semantic_digest};
+use folio_format_declarations::{DeclarationBundle, decode};
+use folio_profiles::PapyrusDialect;
 use folio_project_model::{
-    DeclarationLocation, DeclaredScript, DependencyKind, LoadedDependency, LoadedRoot,
-    SourceEncoding, SourceFile, SourceId,
+    DependencyKind, LoadedDependency, LoadedRoot, SourceEncoding, SourceFile, SourceId,
 };
-use tracing::{debug, info, instrument};
+use tracing::{info, instrument};
 
 use crate::{graph, manifest};
 
+mod dependencies;
+mod project;
 mod repo;
 mod scan;
 mod watch;
+pub use dependencies::{LoadCache, generate_psc_directory};
+use dependencies::{LoadedDependencies, load_dependencies};
+pub use project::ResolvedProject;
 pub use repo::{FolioHome, RepoEntry, publish_declaration};
 pub use scan::{
     InputSnapshot, SnapshotEntry, SnapshotEntryKind, decode_source, relative_portable,
     verify_snapshots,
 };
 use scan::{canonical_file, collect_sources, io, path_key, read_bytes};
-pub use watch::{WatchPlan, watch_plan, watch_plan_with_home};
+pub use watch::WatchPlan;
 
 pub const MANIFEST_FILE: &str = "folio.toml";
 
@@ -53,9 +57,31 @@ pub struct LoadedSourceInput {
 }
 
 pub struct RootSources {
-    pub language: String,
-    pub dialect: String,
+    pub dialect: PapyrusDialect,
     pub inputs: Vec<LoadedSourceInput>,
+}
+
+/// The syntax tools and compiler share one manifest reader, including BOM handling.
+fn read_manifest(
+    path: &Path,
+    snapshots: &mut Vec<InputSnapshot>,
+) -> Result<folio_project_model::Manifest, LoadError> {
+    let bytes = read_bytes(path, snapshots)?;
+    let text = std::str::from_utf8(&bytes).map_err(|cause| LoadError::SourceDeclarations {
+        path: path.to_owned(),
+        reason: format!("manifest is not UTF-8: {cause}"),
+    })?;
+    manifest::parse(MANIFEST_FILE, text.strip_prefix('\u{feff}').unwrap_or(text))
+        .map_err(LoadError::Manifest)
+}
+
+/// Read an explicit project's syntax settings without loading SDKs or scanning source files.
+///
+/// # Errors
+/// Reports an invalid manifest or a missing explicit project.
+pub fn manifest_dialect(path: &Path) -> Result<PapyrusDialect, LoadError> {
+    let path = discover(Path::new("."), Some(path))?;
+    Ok(read_manifest(&path, &mut Vec::new())?.compilation.dialect)
 }
 
 /// Load only editable sources for tools that do not require dependency APIs.
@@ -70,8 +96,7 @@ pub fn load_root_sources(start: &Path, explicit: Option<&Path>) -> Result<RootSo
     let path = discover(start, explicit)?;
     let base = path.parent().expect("canonical manifest has parent");
     let key = path_key(&path)?;
-    let content = fs::read_to_string(&path).map_err(|cause| io("read manifest", &path, cause))?;
-    let manifest = manifest::parse(MANIFEST_FILE, &content).map_err(LoadError::Manifest)?;
+    let manifest = read_manifest(&path, &mut Vec::new())?;
     validate_workspace_directory(base, &manifest.source_path.value, true)?;
     let (_, inputs) = collect_sources(
         base,
@@ -86,8 +111,7 @@ pub fn load_root_sources(start: &Path, explicit: Option<&Path>) -> Result<RootSo
         "loaded root sources for syntax tool"
     );
     Ok(RootSources {
-        language: manifest.language,
-        dialect: manifest.dialect,
+        dialect: manifest.compilation.dialect,
         inputs,
     })
 }
@@ -109,9 +133,13 @@ pub enum LoadError {
         path: PathBuf,
         reason: String,
     },
+    PscDeclarations {
+        path: PathBuf,
+        cause: folio_declaration_tools::GenerationError,
+    },
     PexDeclarations {
         path: PathBuf,
-        reason: String,
+        cause: folio_declaration_tools::GenerationError,
     },
     ExperimentalDependency {
         name: String,
@@ -145,7 +173,10 @@ impl std::fmt::Display for LoadError {
             } => write!(f, "{operation} {}: {cause}", path.display()),
             Self::Manifest(cause) => write!(f, "{cause}"),
             Self::Declaration { path, cause } => write!(f, "{}: {cause}", path.display()),
-            Self::SourceDeclarations { path, reason } | Self::PexDeclarations { path, reason } => {
+            Self::PscDeclarations { path, cause } | Self::PexDeclarations { path, cause } => {
+                write!(f, "{}: {cause}", path.display())
+            },
+            Self::SourceDeclarations { path, reason } => {
                 write!(f, "{}: {reason}", path.display())
             },
             Self::ExperimentalDependency { name } => write!(
@@ -187,7 +218,20 @@ impl std::fmt::Display for LoadError {
     }
 }
 
-impl std::error::Error for LoadError {}
+impl std::error::Error for LoadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { cause, .. } => Some(cause),
+            Self::Manifest(cause) => Some(cause),
+            Self::Declaration { cause, .. } => Some(cause),
+            Self::PscDeclarations { cause, .. } | Self::PexDeclarations { cause, .. } => {
+                Some(cause)
+            },
+            Self::Resolve(cause) => Some(cause.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 /// Find the nearest manifest, or use an explicitly selected manifest.
 ///
@@ -269,21 +313,21 @@ pub fn load_with_home(
         explicit,
         home,
         &mut LoadCache::default(),
-        &mut |_, _, _| true,
+        &mut |_| true,
     )
 }
 
-/// Session-owned dependency projections, validated against exact input snapshots before reuse.
-#[derive(Default)]
-pub struct LoadCache {
-    dependencies: BTreeMap<usize, CachedDependency>,
-}
-
-struct CachedDependency {
-    specification: folio_project_model::DependencySpec,
-    dependency: LoadedDependency,
-    bundle: Arc<DeclarationBundle>,
-    snapshots: Vec<InputSnapshot>,
+/// The same parsed manifest supplies watch registrations and dependency decoding.
+pub enum LoadProgress<'a> {
+    Watches {
+        plan: &'a WatchPlan,
+        dialect: Option<PapyrusDialect>,
+    },
+    Dependency {
+        completed: usize,
+        total: usize,
+        name: &'a str,
+    },
 }
 
 /// Loads a coherent project while reusing unchanged dependency decoding and API extraction.
@@ -299,19 +343,29 @@ pub fn load_cached_with_home(
     explicit: Option<&Path>,
     home: &FolioHome,
     cache: &mut LoadCache,
-    progress: &mut dyn FnMut(usize, usize, &str) -> bool,
+    progress: &mut dyn FnMut(LoadProgress<'_>) -> bool,
 ) -> Result<LoadedProject, LoadError> {
-    let path = discover(start, explicit)?;
+    let mut snapshots = Vec::new();
+    let manifest = discover(start, explicit).and_then(|path| {
+        let manifest = read_manifest(&path, &mut snapshots)?;
+        Ok((path, manifest))
+    });
+    let (path, manifest) = manifest.inspect_err(|_| {
+        let plan = watch::unavailable(start, explicit);
+        progress(LoadProgress::Watches {
+            plan: &plan,
+            dialect: None,
+        });
+    })?;
     let base = path.parent().expect("canonical manifest has parent");
     let root_key = path_key(&path)?;
-    let mut snapshots = Vec::new();
-    let bytes = read_bytes(&path, &mut snapshots)?;
-    let text = std::str::from_utf8(&bytes).map_err(|cause| LoadError::SourceDeclarations {
-        path: path.clone(),
-        reason: format!("manifest is not UTF-8: {cause}"),
-    })?;
-    let manifest = manifest::parse(MANIFEST_FILE, text.strip_prefix('\u{feff}').unwrap_or(text))
-        .map_err(LoadError::Manifest)?;
+    let watch_plan = watch::for_manifest(&path, base, &manifest, home);
+    if !progress(LoadProgress::Watches {
+        plan: &watch_plan,
+        dialect: Some(manifest.compilation.dialect),
+    }) {
+        return Err(LoadError::Cancelled);
+    }
     validate_workspace_directory(base, &manifest.source_path.value, true)?;
     validate_workspace_directory(base, &manifest.output_path.value, false)?;
     let (source_files, source_inputs) = collect_sources(
@@ -333,9 +387,6 @@ pub fn load_cached_with_home(
         manifest,
         source_files,
     };
-    // Plan watches before final snapshot verification so a concurrently changed
-    // manifest cannot leave a successfully loaded project watching the old inputs.
-    let watch_plan = watch_plan_with_home(start, explicit, home);
     verify_snapshots(&snapshots)?;
     Ok(LoadedProject {
         root_key,
@@ -347,285 +398,6 @@ pub fn load_cached_with_home(
         watch_plan,
         folio_home: home.clone(),
     })
-}
-
-/// Cached dependency projections collected for one coherent manifest snapshot.
-struct LoadedDependencies {
-    dependencies: Vec<LoadedDependency>,
-    bundles: BTreeMap<String, Arc<DeclarationBundle>>,
-}
-
-/// Resolve dependency paths and reuse only physically verified cached projections.
-fn load_dependencies(
-    manifest: &folio_project_model::Manifest,
-    base: &Path,
-    home: &FolioHome,
-    cache: &mut LoadCache,
-    snapshots: &mut Vec<InputSnapshot>,
-    progress: &mut dyn FnMut(usize, usize, &str) -> bool,
-) -> Result<LoadedDependencies, LoadError> {
-    let mut dependencies = Vec::new();
-    let mut bundles = BTreeMap::new();
-    cache
-        .dependencies
-        .retain(|index, _| *index < manifest.dependencies.len());
-    for (index, specification) in manifest.dependencies.iter().enumerate() {
-        if !progress(
-            index,
-            manifest.dependencies.len(),
-            &specification.name.value,
-        ) {
-            return Err(LoadError::Cancelled);
-        }
-        if specification.kind == DependencyKind::Pex && !manifest.experimental_pex_dependencies {
-            return Err(LoadError::ExperimentalDependency {
-                name: specification.name.value.clone(),
-            });
-        }
-        let declared = &specification.path.value;
-        let canonical_path = if specification.kind == DependencyKind::Repo {
-            home.locate(declared, snapshots)?
-        } else {
-            let path = base.join(declared);
-            let canonical_path = canonical_file(&path)?;
-            snapshots.push(InputSnapshot::Resolution {
-                path,
-                canonical_path: canonical_path.clone(),
-            });
-            canonical_path
-        };
-        let source_key = format!("dependency:{index}");
-        if let Some(cached) = cache.dependencies.get(&index)
-            && cached.specification == *specification
-            && cached.dependency.canonical_path == canonical_path
-            && verify_snapshots(&cached.snapshots).is_ok()
-        {
-            snapshots.extend(cached.snapshots.iter().cloned());
-            dependencies.push(cached.dependency.clone());
-            bundles.insert(source_key, Arc::clone(&cached.bundle));
-            debug!(dependency = %specification.name.value, "reused verified dependency projection");
-            continue;
-        }
-        let snapshot_start = snapshots.len();
-        // The relative host path may traverse parents; provenance remains a portable label.
-        let source_label = format!("dependency/{index}");
-        let (bundle, pex_paths) = read_dependency_bundle(
-            specification,
-            &canonical_path,
-            &source_key,
-            &source_label,
-            snapshots,
-        )?;
-        let carrier = if specification.kind == DependencyKind::Repo {
-            format!("repo:{declared}")
-        } else {
-            declared.clone()
-        };
-        let scripts = declared_scripts(&bundle, &carrier, pex_paths.as_deref());
-        let source_id = SourceId::Dependency {
-            index,
-            kind: specification.kind,
-            path: declared.clone(),
-            digest: semantic_digest(&bundle),
-        };
-        debug!(name = %specification.name.value, kind = ?specification.kind, script_count = bundle.scripts.len(), "normalized dependency declarations");
-        let dependency = LoadedDependency {
-            source_key: source_key.clone(),
-            source_id,
-            kind: specification.kind,
-            name: specification.name.value.clone(),
-            declared_path: declared.clone(),
-            canonical_path,
-            declaration: specification.path.span.clone(),
-            profile: bundle.profile.clone(),
-            scripts,
-        };
-        let bundle = Arc::new(bundle);
-        cache.dependencies.insert(
-            index,
-            CachedDependency {
-                specification: specification.clone(),
-                dependency: dependency.clone(),
-                bundle: Arc::clone(&bundle),
-                snapshots: snapshots[snapshot_start..].to_vec(),
-            },
-        );
-        dependencies.push(dependency);
-        bundles.insert(source_key, bundle);
-    }
-    if !progress(manifest.dependencies.len(), manifest.dependencies.len(), "") {
-        return Err(LoadError::Cancelled);
-    }
-    Ok(LoadedDependencies {
-        dependencies,
-        bundles,
-    })
-}
-
-/// Keep carrier provenance separate from navigable root source locations.
-fn declared_scripts(
-    bundle: &DeclarationBundle,
-    carrier: &str,
-    pex_paths: Option<&[String]>,
-) -> Vec<DeclaredScript> {
-    bundle
-        .scripts
-        .iter()
-        .enumerate()
-        .map(|(index, script)| DeclaredScript {
-            name: script.name.clone(),
-            location: DeclarationLocation {
-                carrier_path: pex_paths.map_or_else(
-                    || carrier.to_owned(),
-                    |paths| format!("{carrier}/{}", paths[index]),
-                ),
-                script_name: script.name.to_ascii_lowercase(),
-                source_path: script.source.as_ref().map(|source| source.path.clone()),
-                line: script.source.as_ref().map(|source| source.line),
-                column: script.source.as_ref().map(|source| source.column),
-            },
-        })
-        .collect()
-}
-
-/// Read the selected declaration carrier without changing provider precedence.
-fn read_dependency_bundle(
-    specification: &folio_project_model::DependencySpec,
-    canonical_path: &Path,
-    source_key: &str,
-    source_label: &str,
-    snapshots: &mut Vec<InputSnapshot>,
-) -> Result<(DeclarationBundle, Option<Vec<String>>), LoadError> {
-    let (bundle, pex_paths) = match specification.kind {
-        DependencyKind::Psc => {
-            let (_, inputs) = collect_sources(
-                canonical_path,
-                "",
-                &["psc".into()],
-                source_key,
-                specification.encoding,
-                snapshots,
-            )?;
-            if inputs.is_empty() {
-                return Err(LoadError::InvalidPath {
-                    path: canonical_path.to_owned(),
-                    reason: "PSC dependency contains no scripts",
-                });
-            }
-            let bundle = psc_declarations(source_label, &inputs).map_err(|cause| {
-                LoadError::SourceDeclarations {
-                    path: canonical_path.to_owned(),
-                    reason: cause.to_string(),
-                }
-            })?;
-            (bundle, None)
-        },
-        DependencyKind::Pex => {
-            let files = scan::collect_files(canonical_path, &["pex".into()], snapshots)?;
-            let mut binary_inputs = Vec::new();
-            for (relative, path) in files {
-                binary_inputs.push((relative, read_bytes(&path, snapshots)?));
-            }
-            let inputs = binary_inputs
-                .iter()
-                .map(|(path, bytes)| PexInput { path, bytes })
-                .collect::<Vec<_>>();
-            let extracted = extract_pex(source_label, &inputs).map_err(|reason| {
-                LoadError::PexDeclarations {
-                    path: canonical_path.to_owned(),
-                    reason,
-                }
-            })?;
-            (extracted.bundle, Some(extracted.paths))
-        },
-        DependencyKind::Decl | DependencyKind::Repo => {
-            if !canonical_path.is_file() {
-                return Err(LoadError::InvalidPath {
-                    path: canonical_path.to_owned(),
-                    reason: "declaration dependency is not a file",
-                });
-            }
-            let bytes = read_bytes(canonical_path, snapshots)?;
-            let bundle = decode(&bytes).map_err(|cause| LoadError::Declaration {
-                path: canonical_path.to_owned(),
-                cause,
-            })?;
-            (bundle, None)
-        },
-    };
-    Ok((bundle, pex_paths))
-}
-
-/// Shared PSC directory loading for direct dependencies and generation commands.
-///
-/// # Errors
-/// Returns an error when the source directory cannot be safely scanned or source text cannot be decoded.
-pub fn read_psc_sources(
-    root: &Path,
-    encoding: SourceEncoding,
-) -> Result<Vec<LoadedSourceInput>, LoadError> {
-    let mut snapshots = Vec::new();
-    let (_, inputs) = collect_sources(
-        root,
-        "",
-        &["psc".into()],
-        "generation",
-        encoding,
-        &mut snapshots,
-    )?;
-    if inputs.is_empty() {
-        return Err(LoadError::InvalidPath {
-            path: root.to_owned(),
-            reason: "PSC source directory contains no scripts",
-        });
-    }
-    verify_snapshots(&snapshots)?;
-    Ok(inputs)
-}
-
-/// # Errors
-/// Returns an error for unsafe or unreadable inputs, invalid source declarations, or duplicate script identities.
-pub fn generate_psc_directory(
-    root: &Path,
-    source: &str,
-    encoding: SourceEncoding,
-) -> Result<DeclarationBundle, LoadError> {
-    let mut snapshots = Vec::new();
-    let (_, inputs) = collect_sources(
-        root,
-        "",
-        &["psc".into()],
-        "generation",
-        encoding,
-        &mut snapshots,
-    )?;
-    if inputs.is_empty() {
-        return Err(LoadError::InvalidPath {
-            path: root.to_owned(),
-            reason: "PSC source directory contains no scripts",
-        });
-    }
-    let bundle =
-        psc_declarations(source, &inputs).map_err(|cause| LoadError::SourceDeclarations {
-            path: root.to_owned(),
-            reason: cause.to_string(),
-        })?;
-    verify_snapshots(&snapshots)?;
-    Ok(bundle)
-}
-
-fn psc_declarations(
-    source: &str,
-    inputs: &[LoadedSourceInput],
-) -> Result<DeclarationBundle, folio_declaration_tools::GenerationError> {
-    let sources = inputs
-        .iter()
-        .map(|input| SourceInput {
-            path: &input.display_path,
-            text: &input.text,
-        })
-        .collect::<Vec<_>>();
-    generate(GenerationOptions { source }, &sources)
 }
 
 /// Root source and output directories never traverse links or non-directory components.
@@ -663,7 +435,7 @@ fn validate_workspace_directory(
 pub fn load_and_resolve(
     start: &Path,
     explicit: Option<&Path>,
-) -> Result<(LoadedProject, folio_project_model::Metadata), LoadError> {
+) -> Result<ResolvedProject, LoadError> {
     load_and_resolve_with_home(start, explicit, &FolioHome::from_env()?)
 }
 
@@ -673,11 +445,6 @@ pub fn load_and_resolve_with_home(
     start: &Path,
     explicit: Option<&Path>,
     home: &FolioHome,
-) -> Result<(LoadedProject, folio_project_model::Metadata), LoadError> {
-    let loaded = load_with_home(start, explicit, home)?;
-    let metadata = graph::resolve(&loaded.root, &loaded.dependencies).map_err(|cause| {
-        debug!(phase = "resolve", cause = %cause, "project resolution failed");
-        LoadError::Resolve(Box::new(cause))
-    })?;
-    Ok((loaded, metadata))
+) -> Result<ResolvedProject, LoadError> {
+    load_with_home(start, explicit, home)?.resolve()
 }

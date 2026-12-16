@@ -72,7 +72,7 @@ kind = "psc"
 path = "../OtherMod/Source/Scripts"
 ```
 
-`decl` 接受 JSON 和二进制 `.fdecl` 文件。`repo` 在用户目录的 `.folio/repo` 下查找声明；绝对路径的 `FOLIO_HOME` 可改变该位置。CK 与 SKSE 声明应从自己的本地源码生成，并在项目中显式选择。PEX 目录依赖要求开启 `[experimental] pex-dependencies = true`，且只提供二进制中可还原的 API 事实。配置、生成命令和限制见[项目与依赖](docs/architecture/project-model.md)。
+`decl` 接受采用 schema 2 的 JSON 和二进制 `.fdecl` 声明文件。`repo` 在用户目录的 `.folio/repo` 下查找声明；绝对路径的 `FOLIO_HOME` 可改变该位置。CK 与 SKSE 声明应从自己的本地源码生成，并在项目中显式选择。PEX 目录依赖要求开启 `[experimental] pex-dependencies = true`，且只提供二进制中可还原的 API 事实。配置、生成命令和限制见[项目与依赖](docs/architecture/project-model.md)。
 
 ## 语言与编辑器支持
 

@@ -15,10 +15,14 @@ impl FunctionLowerer<'_> {
     pub(super) fn statement(&mut self, statement: &Statement) {
         match statement {
             Statement::Return { span, value } => {
-                let value = value
-                    .as_ref()
-                    .and_then(|value| self.expr(value))
-                    .unwrap_or(Value::None);
+                let value = if let Some(value) = value {
+                    let Some(value) = self.expr(value) else {
+                        return;
+                    };
+                    value
+                } else {
+                    Value::None
+                };
                 self.emit(Op::Return(value), *span);
             },
             Statement::Variable { declaration, value } => {
@@ -123,8 +127,13 @@ impl FunctionLowerer<'_> {
         let prior = if operator == "=" {
             None
         } else {
-            let read = self.read_place(&place, &target.ty, span);
-            Some(self.capture(read, &target.ty, span))
+            let Some(read) = self
+                .read_place(&place, &target.ty, span)
+                .and_then(|read| self.capture(read, &target.ty, span))
+            else {
+                return;
+            };
+            Some(read)
         };
         let Some(mut result) = self.expr(value) else {
             return;
@@ -132,11 +141,15 @@ impl FunctionLowerer<'_> {
         if let Some(prior) = prior {
             let operator = operator.trim_end_matches('=');
             if target.ty == Type::Float && value.ty == Type::Int {
-                let converted = self.temp(&Type::Float);
+                let Some(converted) = self.temp(&Type::Float, value.span) else {
+                    return;
+                };
                 self.emit(Op::Cast(converted.clone(), result), value.span);
                 result = converted;
             }
-            let dest = self.temp(&target.ty);
+            let Some(dest) = self.temp(&target.ty, target.span) else {
+                return;
+            };
             if let Some(binary) = binary_op(operator, &target.ty) {
                 self.emit(
                     Op::Binary {
@@ -254,18 +267,18 @@ impl FunctionLowerer<'_> {
                     }
                     Some(Place::Slot(Value::Identifier(name.text.clone())))
                 } else {
-                    let value = self.expr(owner);
-                    value.map(|value| Place::Property {
+                    let value = self.expr(owner)?;
+                    Some(Place::Property {
                         name: name.text.clone(),
-                        receiver: self.capture(value, &owner.ty, owner.span),
+                        receiver: self.capture(value, &owner.ty, owner.span)?,
                     })
                 }
             },
             ExpressionKind::Index { owner, index } => {
                 let array = self.expr(owner)?;
-                let array = self.capture(array, &owner.ty, owner.span);
+                let array = self.capture(array, &owner.ty, owner.span)?;
                 let index_value = self.expr(index)?;
-                let index_value = self.capture(index_value, &Type::Int, index.span);
+                let index_value = self.capture(index_value, &Type::Int, index.span)?;
                 Some(Place::Array {
                     array,
                     index: index_value,
@@ -275,11 +288,11 @@ impl FunctionLowerer<'_> {
         }
     }
 
-    fn read_place(&mut self, place: &Place, ty: &Type, span: SourceSpan) -> Value {
-        match place {
+    fn read_place(&mut self, place: &Place, ty: &Type, span: SourceSpan) -> Option<Value> {
+        Some(match place {
             Place::Slot(value) => value.clone(),
             Place::Property { name, receiver } => {
-                let dest = self.temp(ty);
+                let dest = self.temp(ty, span)?;
                 self.emit(
                     Op::PropertyGet {
                         name: name.clone(),
@@ -291,7 +304,7 @@ impl FunctionLowerer<'_> {
                 dest
             },
             Place::Array { array, index } => {
-                let dest = self.temp(ty);
+                let dest = self.temp(ty, span)?;
                 self.emit(
                     Op::ArrayGet {
                         dest: dest.clone(),
@@ -302,6 +315,6 @@ impl FunctionLowerer<'_> {
                 );
                 dest
             },
-        }
+        })
     }
 }

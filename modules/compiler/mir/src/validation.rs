@@ -53,6 +53,7 @@ pub enum ValidationErrorKind {
     ReachableFallthrough,
     NativeBody,
     InvalidProperty,
+    InvalidFlags,
     InvalidState(String),
     GlobalInState(String),
     Capacity {
@@ -76,6 +77,7 @@ impl std::fmt::Display for ValidationErrorKind {
                 write!(f, "MIR control flow reaches the end without return")
             },
             Self::NativeBody => write!(f, "native MIR function contains executable operations"),
+            Self::InvalidFlags => write!(f, "invalid flag table or unallocated flag bit"),
             Self::InvalidProperty => write!(f, "invalid MIR property accessor or backing storage"),
             Self::InvalidState(state) => write!(f, "undefined MIR state {state}"),
             Self::GlobalInState(state) => write!(f, "global function in named state {state}"),
@@ -177,6 +179,7 @@ pub fn validate(script: &Script) -> Result<(), Vec<ValidationError>> {
         );
         fields.insert(slot.name.to_ascii_lowercase());
     }
+    validate_flags(script, &mut errors);
     validate_states(script, &fields, &mut errors);
     validate_properties(script, &fields, &mut errors);
     tracing::debug!(phase = "mir.validate", script = %script.name,
@@ -186,6 +189,37 @@ pub fn validate(script: &Script) -> Result<(), Vec<ValidationError>> {
         Ok(())
     } else {
         Err(errors)
+    }
+}
+
+fn validate_flags(script: &Script, errors: &mut Vec<ValidationError>) {
+    let mut names = BTreeSet::new();
+    let mut mask = 0u32;
+    for (name, bit) in &script.flag_table {
+        unique(&mut names, name, script.source, errors);
+        let bit_mask = 1u32.checked_shl(u32::from(*bit)).unwrap_or(0);
+        if *bit > script.target.max_user_flag_bit || bit_mask == 0 || bit_mask & mask != 0 {
+            error(errors, script.source, ValidationErrorKind::InvalidFlags);
+        }
+        mask |= bit_mask;
+    }
+    let mut check = |bits: u32, source| {
+        if bits & !mask != 0 {
+            error(errors, source, ValidationErrorKind::InvalidFlags);
+        }
+    };
+    check(script.flags, script.source);
+    for variable in &script.variables {
+        check(variable.flags, variable.source);
+    }
+    for property in &script.properties {
+        check(property.flags, property.source);
+        for accessor in property.getter.iter().chain(&property.setter) {
+            check(accessor.flags, accessor.source);
+        }
+    }
+    for function in &script.functions {
+        check(function.flags, function.source);
     }
 }
 

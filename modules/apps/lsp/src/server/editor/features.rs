@@ -6,7 +6,7 @@ use super::{
 
 impl QueryContext {
     pub(super) fn features(&self, method: &str, params: &Value) -> QueryResult {
-        let view = self.view.as_ref().expect("query view");
+        let view = &self.project.view;
         if method == "workspace/symbol" {
             return Ok(json!(
                 folio_ide::workspace_symbols(view, params["query"].as_str().unwrap_or(""))
@@ -91,7 +91,7 @@ impl QueryContext {
 
     /// Translate the completion query using the captured project view.
     fn completion(&self, params: &Value, file: FileId, text: &str) -> QueryResult {
-        let view = self.view.as_ref().expect("query view");
+        let view = &self.project.view;
         let Some((_, byte)) = self.at(params) else {
             return Ok(json!([]));
         };
@@ -147,7 +147,7 @@ impl QueryContext {
 
     /// Translate the inlay hints query using the captured project view.
     fn inlay_hints(&self, params: &Value, file: FileId, text: &str) -> QueryResult {
-        let view = self.view.as_ref().expect("query view");
+        let view = &self.project.view;
         if !self.settings.parameter_names {
             return Ok(json!([]));
         }
@@ -185,7 +185,7 @@ impl QueryContext {
 
     /// Translate the rename query using the captured project view.
     fn rename(&self, params: &Value, file: FileId) -> QueryResult {
-        let view = self.view.as_ref().expect("query view");
+        let view = &self.project.view;
         let Some((_, byte)) = self.at(params) else {
             return Err((-32602, "no editable symbol at position".into()));
         };
@@ -231,17 +231,15 @@ impl QueryContext {
             .ok_or((-32801, "completion candidate expired".into()))?;
         let mut result = params.clone();
         if item.symbol.is_some()
-            && let Some(hover) =
-                folio_ide::completion_hover(self.view.as_ref().expect("query view"), &item)
+            && let Some(hover) = folio_ide::completion_hover(&self.project.view, &item)
         {
             result["detail"] = json!(hover.declaration);
-            let origin = hover.owner_script.as_deref().and_then(|owner| {
-                self.metadata
-                    .as_ref()
-                    .and_then(|metadata| requests::symbol_origin(metadata, owner))
-            });
+            let origin = hover
+                .owner_script
+                .as_deref()
+                .and_then(|owner| requests::symbol_origin(self.project.resolved.metadata(), owner));
             result["documentation"] = json!({"kind":if self.markdown{"markdown"}else{"plaintext"},
-                "value":presentation::hover_text(&hover,origin.as_deref(),&self.settings,self.markdown,&[])});
+                "value":presentation::hover_text(&hover,origin.as_deref(),&self.settings,self.markdown,&[],self.project.resolved.context().dialect)});
         } else if self.settings.hover.documentation
             && let Some(documentation) = &item.documentation
         {
@@ -254,7 +252,7 @@ impl QueryContext {
         if !self.settings.lenses.enabled || !self.commands {
             return json!([]);
         }
-        let view = self.view.as_ref().expect("query view");
+        let view = &self.project.view;
         let Some(script) = view.analysis.hir(file) else {
             return json!([]);
         };
@@ -328,7 +326,7 @@ impl QueryContext {
         let symbol = self
             .occurrence(&query)
             .ok_or((-32801, "CodeLens symbol changed".into()))?;
-        let view = self.view.as_ref().expect("query view");
+        let view = &self.project.view;
         let mut lens = params.clone();
         let command = match data["kind"].as_str() {
             Some("parent") => {
@@ -348,10 +346,7 @@ impl QueryContext {
             Some("source") => {
                 let owner = folio_ide::symbol_script(&symbol)
                     .ok_or((-32602, "invalid source lens".into()))?;
-                let title = self
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| requests::symbol_origin(metadata, owner))
+                let title = requests::symbol_origin(self.project.resolved.metadata(), owner)
                     .unwrap_or_else(|| owner.to_owned());
                 let location = self
                     .declaration_location(&symbol)

@@ -114,11 +114,8 @@ struct CheckRelatedLocation {
 }
 
 impl CheckReport {
-    pub(super) fn new(
-        target: &str,
-        view: &ProjectAnalysisView,
-        diagnostics: &[Diagnostic],
-    ) -> Self {
+    pub(super) fn new(snapshot: &folio_build::ProjectSnapshot, diagnostics: &[Diagnostic]) -> Self {
+        let view = snapshot.view();
         let diagnostics = diagnostics
             .iter()
             .map(|diagnostic| CheckDiagnostic {
@@ -144,7 +141,7 @@ impl CheckReport {
             .collect();
         Self {
             schema: 1,
-            target: target.to_owned(),
+            target: snapshot.project().context().target.id.to_owned(),
             diagnostics,
         }
     }

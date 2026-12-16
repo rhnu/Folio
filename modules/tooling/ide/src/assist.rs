@@ -3,7 +3,7 @@ use std::{cmp::Ordering, collections::HashMap};
 
 use folio_build::ProjectAnalysisView;
 use folio_hir::{ExpressionKind, Symbol, Type};
-use folio_papyrus::SyntaxKind;
+use folio_papyrus::{PapyrusDialect, SyntaxKind};
 use folio_source::{FileId, TextRange};
 
 use crate::{navigation::name, symbols};
@@ -121,7 +121,13 @@ pub fn completion(
         result.sort_by(|a, b| compare_labels(&a.label, &b.label));
     }
     if receiver.is_none() {
-        result = merge_keywords(result, prefix, replacement, &mut cancellation)?;
+        result = merge_keywords(
+            result,
+            parse.dialect,
+            prefix,
+            replacement,
+            &mut cancellation,
+        )?;
     }
     result.dedup_by(|a, b| a.label.eq_ignore_ascii_case(&b.label));
     checkpoint(cancelled)?;
@@ -230,47 +236,28 @@ fn present_candidates(
 /// Merge ordered keywords with semantic names, preferring semantic entries on collisions.
 fn merge_keywords(
     result: Vec<CompletionItem>,
+    dialect: PapyrusDialect,
     prefix: &str,
     replacement: TextRange,
     cancellation: &mut Cancellation<'_>,
 ) -> Result<Vec<CompletionItem>, folio_analysis::AnalysisCancelled> {
     let mut keywords = Vec::new();
-    for keyword in [
-        "As",
-        "Auto",
-        "Auto State",
-        "AutoReadOnly",
-        "Bool",
-        "Conditional",
-        "Else",
-        "ElseIf",
-        "EndEvent",
-        "EndFunction",
-        "EndIf",
-        "EndProperty",
-        "EndState",
-        "EndWhile",
-        "Event",
-        "False",
-        "Float",
-        "Function",
-        "Global",
-        "Hidden",
-        "If",
-        "Import",
-        "Int",
-        "Native",
-        "New",
-        "None",
-        "Parent",
-        "Property",
-        "Return",
-        "Self",
-        "State",
-        "String",
-        "True",
-        "While",
-    ] {
+    // Length is offered by array completion. The composite state declaration
+    // and standard flags are useful completions without being reserved names.
+    let words = dialect
+        .keywords()
+        .iter()
+        .copied()
+        .filter(|word| *word != "Length")
+        .map(|word| (word, "Papyrus keyword"))
+        .chain(
+            dialect
+                .standard_flags()
+                .iter()
+                .map(|flag| (flag.name, "Papyrus flag")),
+        )
+        .chain([("Auto State", "Papyrus state declaration")]);
+    for (keyword, detail) in words {
         cancellation.check()?;
         if keyword
             .get(..prefix.len())
@@ -278,7 +265,7 @@ fn merge_keywords(
         {
             keywords.push(CompletionItem {
                 label: keyword.into(),
-                detail: "Papyrus keyword".into(),
+                detail: detail.into(),
                 kind: 14,
                 symbol: None,
                 replacement,
@@ -288,6 +275,7 @@ fn merge_keywords(
             });
         }
     }
+    keywords.sort_unstable_by(|a, b| compare_labels(&a.label, &b.label));
     // Merge already ordered inputs, retaining the semantic item on keyword collisions.
     let mut candidates = result.into_iter().peekable();
     let mut keywords = keywords.into_iter().peekable();

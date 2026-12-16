@@ -1,18 +1,18 @@
 //! A single cancellable project worker owns disk caches and the mutable analysis host.
 use std::sync::mpsc::{self, Receiver, Sender};
 
+use folio_build::{ProjectAnalysis, check::check_target, execute::BuildError};
 use folio_diagnostics::Diagnostic;
 use folio_lint::{LintConfig, lint_script};
-use folio_project_model::SourceFile;
+use folio_papyrus::PapyrusDialect;
 use folio_project_resolve::{
-    discover,
-    io::{LoadCache, LoadedSourceInput, WatchPlan},
-    resolve,
+    ResolvedProject,
+    io::{LoadCache, LoadProgress, LoadedSourceInput, WatchPlan},
 };
 
 use super::{
-    Arc, AtomicU64, BTreeMap, BTreeSet, FolioHome, Instant, LoadedProject, LspError, Metadata,
-    Ordering, Path, PathBuf, ProjectAnalysis, ProjectAnalysisView, overlays,
+    Arc, AtomicU64, BTreeMap, FolioHome, Instant, LspError, Ordering, PathBuf,
+    project::EditorProject,
 };
 
 pub(super) struct Job {
@@ -22,15 +22,13 @@ pub(super) struct Job {
 }
 
 pub(super) struct Prepared {
-    pub loaded: Arc<LoadedProject>,
-    pub metadata: Arc<Metadata>,
-    pub view: Arc<ProjectAnalysisView>,
+    pub project: EditorProject,
     pub disk_sources: Vec<LoadedSourceInput>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
 pub(super) enum Event {
-    Watches(u64, WatchPlan),
+    Watches(u64, WatchPlan, Option<PapyrusDialect>),
     Progress(u64, &'static str, String, usize, usize),
     Finished(u64, Result<Option<Prepared>, String>),
 }
@@ -64,7 +62,7 @@ impl Loader {
                 };
                 while let Ok(job) = incoming.recv() {
                     let revision = job.generation;
-                    let result = worker.prepare(&job);
+                    let result = worker.prepare(job);
                     if worker
                         .events
                         .send(Event::Finished(revision, result))
@@ -95,53 +93,31 @@ struct Worker {
     generation: Arc<AtomicU64>,
     events: Sender<Event>,
     cache: LoadCache,
-    disk: Option<(LoadedProject, Arc<Metadata>)>,
+    disk: Option<ResolvedProject>,
     project: ProjectAnalysis,
 }
 
 impl Worker {
-    /// Collect compilation diagnostics and root-source suggestions while cancellation stays observable.
-    fn collect_diagnostics(
-        view: &ProjectAnalysisView,
-        loaded: &LoadedProject,
-        obsolete: &impl Fn() -> bool,
-    ) -> Result<Option<Vec<Diagnostic>>, String> {
-        let mut diagnostics = view.diagnostics();
-        let lint = LintConfig::from_rules(&loaded.root.manifest.lint_rules)
-            .map_err(|error| error.to_string())?;
-        for (&file, source) in &view.sources {
-            if obsolete() {
-                return Ok(None);
-            }
-            if source.package_key == loaded.root_key
-                && let Some(script) = view.analysis.hir(file)
-            {
-                diagnostics.extend(lint_script(&script, &lint));
-            }
-        }
-        Ok(Some(diagnostics))
-    }
-
     /// Refresh disk inputs atomically with respect to the current generation.
     fn refresh_disk(&mut self, job: &Job, obsolete: &impl Fn() -> bool) -> Result<bool, String> {
         // A failed or cancelled refresh must never make later buffer edits use old disk inputs.
         self.disk = None;
-        let plan = folio_project_resolve::io::watch_plan_with_home(
-            &self.cwd,
-            self.manifest.as_deref(),
-            &self.home,
-        );
-        report_progress(&self.events, Event::Watches(job.generation, plan));
         let events = &self.events;
         let loaded = folio_project_resolve::io::load_cached_with_home(
             &self.cwd,
             self.manifest.as_deref(),
             &self.home,
             &mut self.cache,
-            &mut |completed, total, name| {
-                report_progress(
-                    events,
-                    Event::Progress(
+            &mut |progress| {
+                let event = match progress {
+                    LoadProgress::Watches { plan, dialect } => {
+                        Event::Watches(job.generation, plan.clone(), dialect)
+                    },
+                    LoadProgress::Dependency {
+                        completed,
+                        total,
+                        name,
+                    } => Event::Progress(
                         job.generation,
                         "dependencies",
                         if name.is_empty() {
@@ -152,32 +128,30 @@ impl Worker {
                         completed,
                         total,
                     ),
-                );
+                };
+                report_progress(events, event);
                 !obsolete()
             },
         );
         if obsolete() {
             return Ok(false);
         }
-        let loaded = loaded.map_err(|error| error.to_string())?;
-        report_progress(
-            &self.events,
-            Event::Watches(job.generation, loaded.watch_plan.clone()),
+        self.disk = Some(
+            loaded
+                .and_then(folio_project_resolve::LoadedProject::resolve)
+                .map_err(|error| error.to_string())?,
         );
-        let metadata =
-            resolve(&loaded.root, &loaded.dependencies).map_err(|error| error.to_string())?;
-        self.disk = Some((loaded, Arc::new(metadata)));
         Ok(true)
     }
 
-    fn prepare(&mut self, job: &Job) -> Result<Option<Prepared>, String> {
+    fn prepare(&mut self, job: Job) -> Result<Option<Prepared>, String> {
         let started = Instant::now();
         let current = Arc::clone(&self.generation);
         let obsolete = || current.load(Ordering::SeqCst) != job.generation;
         if obsolete() {
             return Ok(None);
         }
-        if (job.refresh_disk || self.disk.is_none()) && !self.refresh_disk(job, &obsolete)? {
+        if (job.refresh_disk || self.disk.is_none()) && !self.refresh_disk(&job, &obsolete)? {
             return Ok(None);
         }
         if obsolete() {
@@ -185,38 +159,15 @@ impl Worker {
         }
         let load_us = started.elapsed().as_micros();
         let projection_started = Instant::now();
-        let (disk, metadata) = self.disk.as_ref().expect("loaded project");
-        let disk_sources = disk.source_inputs.clone();
-        let mut loaded = disk.clone();
-        let mut metadata = Arc::clone(metadata);
-        let disk_paths = disk_sources
-            .iter()
-            .map(|source| source.canonical_path.clone())
-            .collect();
-        Self::add_unsaved_sources(
-            &self.cwd,
-            self.manifest.as_deref(),
-            &job.overlays,
-            &mut loaded,
-            &disk_paths,
-        )
-        .map_err(|error| error.to_string())?;
-        let dependency_changed = overlays::apply_dependency_overlays(&mut loaded, &job.overlays)
+        let disk = self.disk.as_ref().expect("loaded project");
+        let disk_sources = disk.loaded().source_inputs.clone();
+        let resolved = disk
+            .with_overlays(job.overlays)
             .map_err(|error| error.to_string())?;
-        if loaded.source_inputs.len() != disk_sources.len() || dependency_changed {
-            metadata = Arc::new(
-                resolve(&loaded.root, &loaded.dependencies).map_err(|error| error.to_string())?,
-            );
-        }
-        for source in &mut loaded.source_inputs {
-            if let Some(text) = job.overlays.get(&source.canonical_path) {
-                source.text = Arc::clone(text);
-            }
-        }
         if obsolete() {
             return Ok(None);
         }
-        let files = loaded.source_inputs.len();
+        let files = resolved.loaded().source_inputs.len();
         report_progress(
             &self.events,
             Event::Progress(
@@ -227,21 +178,33 @@ impl Worker {
                 files,
             ),
         );
-        let view = Arc::new(
-            self.project
-                .sync_project(&loaded, &metadata)
-                .map_err(|error| error.to_string())?,
-        );
+        let snapshot = self
+            .project
+            .sync_project(&resolved)
+            .map_err(|error| error.to_string())?;
         let projection_us = projection_started.elapsed().as_micros();
         let analysis_started = Instant::now();
-        if view.analysis.try_warm_semantics(obsolete).is_err() {
-            return Ok(None);
-        }
+        let mut diagnostics = match check_target(&snapshot, &obsolete) {
+            Ok(diagnostics) => diagnostics,
+            Err(BuildError::Cancelled) => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+        };
         let analysis_us = analysis_started.elapsed().as_micros();
         let diagnostics_started = Instant::now();
-        let Some(diagnostics) = Self::collect_diagnostics(&view, &loaded, &obsolete)? else {
-            return Ok(None);
-        };
+        let lint = LintConfig::from_rules(&resolved.loaded().root.manifest.lint_rules)
+            .map_err(|error| error.to_string())?;
+        let view = snapshot.view();
+        for (&file, source) in &view.sources {
+            if obsolete() {
+                return Ok(None);
+            }
+            if source.package_key == resolved.loaded().root_key
+                && let Some(script) = view.analysis.hir(file)
+            {
+                diagnostics.extend(lint_script(&script, &lint));
+            }
+        }
+        let project = EditorProject::new(&snapshot);
         report_progress(
             &self.events,
             Event::Progress(
@@ -263,76 +226,10 @@ impl Worker {
             "prepared LSP project snapshot"
         );
         Ok(Some(Prepared {
-            loaded: Arc::new(loaded),
-            metadata,
-            view,
+            project,
             disk_sources,
             diagnostics,
         }))
-    }
-
-    /// Projects new open files through the same root manifest and resolver graph as disk files.
-    fn add_unsaved_sources(
-        cwd: &Path,
-        manifest_path: Option<&Path>,
-        overlays: &BTreeMap<PathBuf, Arc<str>>,
-        loaded: &mut folio_project_resolve::LoadedProject,
-        disk_paths: &BTreeSet<PathBuf>,
-    ) -> Result<(), LspError> {
-        let manifest_path =
-            discover(cwd, manifest_path).map_err(|error| LspError::Project(error.to_string()))?;
-        let base = manifest_path
-            .parent()
-            .ok_or_else(|| LspError::Project("manifest has no parent".into()))?;
-        let manifest = loaded.root.manifest.clone();
-        for (path, text) in overlays {
-            if disk_paths.contains(path) {
-                continue;
-            }
-            let display_path = std::fs::canonicalize(base.join(&manifest.source_path.value))
-                .ok()
-                .and_then(|source_root| path.strip_prefix(source_root).ok().map(Path::to_path_buf))
-                .map(|relative| {
-                    Path::new(&manifest.source_path.value)
-                        .join(relative)
-                        .to_string_lossy()
-                        .replace('\\', "/")
-                });
-            let extension_allowed = path.extension().is_some_and(|extension| {
-                manifest
-                    .extensions
-                    .iter()
-                    .any(|item| extension.eq_ignore_ascii_case(item))
-            });
-            if !extension_allowed {
-                continue;
-            }
-            let Some(display_path) = display_path else {
-                continue;
-            };
-            let candidate = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .ok_or_else(|| {
-                    LspError::Project(format!("invalid script name: {}", path.display()))
-                })?;
-            let portable = folio_project_resolve::io::relative_portable(base, path)
-                .map_err(|error| LspError::Project(error.to_string()))?;
-            tracing::debug!(path = %path.display(), "added unsaved project source");
-            loaded.root.source_files.push(SourceFile {
-                path: portable,
-                display_path: display_path.clone(),
-                script_candidate: candidate.to_owned(),
-            });
-            loaded.source_inputs.push(LoadedSourceInput {
-                package_key: loaded.root_key.clone(),
-                canonical_path: path.clone(),
-                display_path,
-                script_candidate: candidate.to_owned(),
-                text: Arc::clone(text),
-            });
-        }
-        Ok(())
     }
 }
 

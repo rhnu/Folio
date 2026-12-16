@@ -1,20 +1,36 @@
 use folio_source::TextRange;
 
-use crate::SyntaxKind;
+use crate::{PapyrusDialect, SyntaxKind};
 
 /// One token with its original UTF-8 byte range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LexToken {
     pub kind: SyntaxKind,
+    /// Reserved identifiers keep their original spelling and CST token kind.
+    pub is_keyword: bool,
     pub range: TextRange,
 }
 
 impl LexToken {
     pub fn text<'a>(&self, source: &'a str) -> &'a str { &source[self.range.start..self.range.end] }
+
+    /// A continued physical newline never terminates a logical line.
+    pub(crate) fn ends_line(self, source: &str) -> bool {
+        matches!(self.kind, SyntaxKind::Newline | SyntaxKind::UnclosedComment)
+            || self.kind == SyntaxKind::Comment && self.text(source).contains(['\r', '\n'])
+    }
 }
 
 /// Lexes every byte, including malformed strings and otherwise unknown characters.
-pub fn lex(source: &str) -> Vec<LexToken> {
+pub fn lex(source: &str, dialect: PapyrusDialect) -> Vec<LexToken> {
+    scan(source, |word| dialect.is_keyword(word))
+}
+
+/// Literal spelling is shared by source and declaration carriers. Its decoder
+/// matches literal names directly and has no use for contextual keywords.
+pub(crate) fn literal_tokens(source: &str) -> Vec<LexToken> { scan(source, |_| false) }
+
+fn scan(source: &str, is_keyword: impl Fn(&str) -> bool) -> Vec<LexToken> {
     let mut tokens = Vec::new();
     let mut offset = 0;
     let mut continued_newline = None;
@@ -40,8 +56,8 @@ pub fn lex(source: &str) -> Vec<LexToken> {
                     .take_while(|b| *b == b' ' || *b == b'\t')
                     .count(),
             ),
-            ';' if remaining.starts_with(";/") => match remaining.find("/;") {
-                Some(end) => (SyntaxKind::Comment, end + 2),
+            ';' if remaining.starts_with(";/") => match remaining[2..].find("/;") {
+                Some(end) => (SyntaxKind::Comment, end + 4),
                 None => (SyntaxKind::UnclosedComment, remaining.len()),
             },
             ';' => (
@@ -102,6 +118,7 @@ pub fn lex(source: &str) -> Vec<LexToken> {
         let end = offset + len;
         tokens.push(LexToken {
             kind,
+            is_keyword: kind == SyntaxKind::Ident && is_keyword(&source[offset..end]),
             range: TextRange { start: offset, end },
         });
         offset = end;

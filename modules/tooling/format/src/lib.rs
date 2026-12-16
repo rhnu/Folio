@@ -32,27 +32,39 @@ pub fn format_source(source: &str, dialect: PapyrusDialect) -> Result<String, Fo
         .collect::<Vec<_>>();
     let mut formatted = String::with_capacity(source.len());
     let mut offset = 0;
+    let mut first = 0;
     while offset < source.len() {
         let (content_end, line_end) = line_end(source, offset);
-        let line = tokens
-            .iter()
-            .filter(|token| {
-                let range = token.text_range();
-                usize::from(range.start()) < content_end && usize::from(range.end()) > offset
-            })
-            .collect::<Vec<_>>();
-        // A token spanning lines owns its internal bytes; never rewrite part of it.
-        let protected = line.iter().any(|token| {
-            let range = token.text_range();
-            usize::from(range.start()) < offset || usize::from(range.end()) > content_end
-        }) || tokens.iter().any(|token| {
-            token.kind() == SyntaxKind::Continuation
-                && usize::from(token.text_range().end()) == offset
-        });
+        // Tokens are ordered and disjoint. A multiline token remains current
+        // until the next physical line begins beyond its end.
+        while tokens
+            .get(first)
+            .is_some_and(|token| usize::from(token.text_range().end()) <= offset)
+        {
+            first += 1;
+        }
+        let mut after = first;
+        while tokens
+            .get(after)
+            .is_some_and(|token| usize::from(token.text_range().start()) < content_end)
+        {
+            after += 1;
+        }
+        let line = &tokens[first..after];
+        let continued = first > 0
+            && tokens[first - 1].kind() == SyntaxKind::Continuation
+            && usize::from(tokens[first - 1].text_range().end()) == offset;
+        let protected = continued
+            || line
+                .first()
+                .is_some_and(|token| usize::from(token.text_range().start()) < offset)
+            || line
+                .last()
+                .is_some_and(|token| usize::from(token.text_range().end()) > content_end);
         if protected {
             formatted.push_str(&source[offset..content_end]);
         } else {
-            render_line(&mut formatted, &line);
+            render_line(&mut formatted, line, dialect);
         }
         formatted.push_str(&source[content_end..line_end]);
         offset = line_end;
@@ -62,14 +74,13 @@ pub fn format_source(source: &str, dialect: PapyrusDialect) -> Result<String, Fo
     }
     let check = parse(&formatted, dialect);
     if !check.errors.is_empty()
-        || significant(&tokens)
-            != significant(
-                &check
-                    .syntax()
-                    .descendants_with_tokens()
-                    .filter_map(folio_papyrus::SyntaxElement::into_token)
-                    .collect::<Vec<_>>(),
-            )
+        || !significant(&tokens).eq(significant(
+            &check
+                .syntax()
+                .descendants_with_tokens()
+                .filter_map(folio_papyrus::SyntaxElement::into_token)
+                .collect::<Vec<_>>(),
+        ))
     {
         tracing::warn!("formatted candidate changed syntax tokens");
         return Err(FormatError::ChangedTokens);
@@ -102,21 +113,19 @@ fn preferred_newline(source: &str) -> &'static str {
     }
 }
 
-fn significant(tokens: &[SyntaxToken]) -> Vec<(SyntaxKind, String)> {
+fn significant(tokens: &[SyntaxToken]) -> impl Iterator<Item = (SyntaxKind, &str)> {
     tokens
         .iter()
         .filter(|token| !matches!(token.kind(), SyntaxKind::Whitespace | SyntaxKind::Newline))
-        .map(|token| (token.kind(), token.text().to_owned()))
-        .collect()
+        .map(|token| (token.kind(), token.text()))
 }
 
-fn render_line(output: &mut String, tokens: &[&SyntaxToken]) {
-    let meaningful = tokens
+fn render_line(output: &mut String, tokens: &[SyntaxToken], dialect: PapyrusDialect) {
+    let mut meaningful = tokens
         .iter()
-        .copied()
         .filter(|token| !matches!(token.kind(), SyntaxKind::Whitespace | SyntaxKind::Newline))
-        .collect::<Vec<_>>();
-    let Some(first) = meaningful.first() else {
+        .peekable();
+    let Some(first) = meaningful.peek() else {
         return;
     };
     let mut depth = first
@@ -126,9 +135,10 @@ fn render_line(output: &mut String, tokens: &[&SyntaxToken]) {
         .filter(|node| node.kind() == SyntaxKind::Block)
         .count();
     if first.kind() == SyntaxKind::Ident
-        && ["endfunction", "endevent", "endstate", "endproperty"]
-            .iter()
-            .any(|word| first.text().eq_ignore_ascii_case(word))
+        && first
+            .parent()
+            .is_some_and(|parent| parent.kind() == SyntaxKind::Block)
+        && dialect.is_keyword(first.text())
     {
         depth = depth.saturating_sub(1);
     }
@@ -138,7 +148,7 @@ fn render_line(output: &mut String, tokens: &[&SyntaxToken]) {
     let mut previous: Option<&SyntaxToken> = None;
     for token in meaningful {
         if let Some(before) = previous
-            && needs_space(before, token)
+            && needs_space(before, token, dialect)
         {
             output.push(' ');
         }
@@ -147,7 +157,7 @@ fn render_line(output: &mut String, tokens: &[&SyntaxToken]) {
     }
 }
 
-fn needs_space(previous: &SyntaxToken, current: &SyntaxToken) -> bool {
+fn needs_space(previous: &SyntaxToken, current: &SyntaxToken, dialect: PapyrusDialect) -> bool {
     let left = previous.kind();
     let right = current.kind();
     if matches!(
@@ -164,9 +174,17 @@ fn needs_space(previous: &SyntaxToken, current: &SyntaxToken) -> bool {
     }
     if matches!(right, SyntaxKind::LParen | SyntaxKind::LBracket) {
         return right == SyntaxKind::LParen
-            && ["if", "elseif", "while", "return"]
-                .iter()
-                .any(|word| previous.text().eq_ignore_ascii_case(word));
+            && left == SyntaxKind::Ident
+            && previous.parent().is_some_and(|parent| {
+                matches!(
+                    parent.kind(),
+                    SyntaxKind::IfStmt
+                        | SyntaxKind::ElseIfClause
+                        | SyntaxKind::WhileStmt
+                        | SyntaxKind::ReturnStmt
+                )
+            })
+            && dialect.is_keyword(previous.text());
     }
     if matches!(left, SyntaxKind::Plus | SyntaxKind::Minus)
         && previous
@@ -177,3 +195,6 @@ fn needs_space(previous: &SyntaxToken, current: &SyntaxToken) -> bool {
     }
     true
 }
+
+#[cfg(test)]
+mod tests;

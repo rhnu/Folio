@@ -97,6 +97,7 @@ fn error(operation: &'static str, path: &Path, cause: impl std::fmt::Display) ->
 }
 
 /// Keep configured output and persisted index paths inside the workspace.
+#[must_use]
 pub fn safe_workspace_path(value: &str) -> bool {
     !value.is_empty()
         && !value.contains('\\')
@@ -165,6 +166,7 @@ pub fn verify_published(project_root: &Path, result: &SuccessRecord) -> Result<b
 }
 
 /// Validate that a relative artifact name cannot escape a managed directory.
+#[must_use]
 pub fn safe_artifact_name(name: &str) -> bool {
     let Some(stem) = name.strip_suffix(".pex") else {
         return false;
@@ -546,6 +548,7 @@ pub fn verify_success(build: &Path, result: &SuccessRecord) -> Result<bool, Outp
     Ok(true)
 }
 
+#[must_use]
 pub fn safe_generation(path: &str, unit_id: &str) -> bool {
     let Some(id) = path.strip_prefix(&format!("{unit_id}/generations/")) else {
         return false;

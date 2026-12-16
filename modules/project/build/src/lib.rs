@@ -1,5 +1,6 @@
 //! Project source projection into the shared, in-memory analysis host.
 
+pub mod check;
 pub mod execute;
 pub mod fingerprint;
 pub mod output;
@@ -15,8 +16,8 @@ use folio_analysis::{AnalysisHost, AnalysisView, InputEdit, InputError};
 use folio_diagnostics::{Diagnostic, Severity};
 use folio_format_declarations::DeclarationBundle;
 use folio_papyrus::{Declaration, PapyrusDialect};
-use folio_project_model::{Metadata, SourceId};
-use folio_project_resolve::LoadedProject;
+use folio_project_model::SourceId;
+use folio_project_resolve::ResolvedProject;
 use folio_source::{FileId, Revision, SourceSpan, TextRange};
 
 /// One resolver-loaded source and its explicit language setting.
@@ -45,122 +46,88 @@ impl ProjectSource {
     }
 }
 
-/// Maps only the files explicitly loaded by the project resolver.
+/// Selected root sources and visible declarations for one provider graph.
+pub struct SelectedInputs {
+    pub sources: Vec<ProjectSource>,
+    pub declarations: Vec<DeclarationBundle>,
+}
+
+/// Project only whole-script selections. A missing selected API is a failed load.
 ///
 /// # Errors
-/// Returns an error when a root source has no matching loaded text input.
-pub fn sources_from_loaded(project: &LoadedProject) -> Result<Vec<ProjectSource>, ProjectionError> {
-    let manifest = &project.root.manifest;
-    let mut sources = Vec::new();
-    for input in &project.source_inputs {
-        if input.package_key != project.root_key {
+/// Returns an error if a selection has no matching input.
+pub fn selected_inputs(project: &ResolvedProject) -> Result<SelectedInputs, ProjectionError> {
+    let sources = selected_root_sources(project)?;
+    let loaded = project.loaded();
+    let mut declarations = Vec::new();
+    for (index, names) in selected_declaration_names(project) {
+        let package = &loaded.dependencies[index];
+        let bundle = loaded
+            .declaration_bundles
+            .get(&package.source_key)
+            .ok_or_else(|| ProjectionError::MissingDeclaration(package.source_key.clone()))?;
+        let scripts = bundle
+            .scripts
+            .iter()
+            .filter(|script| names.contains(script.name.to_ascii_lowercase().as_str()))
+            .cloned()
+            .collect::<Vec<_>>();
+        if scripts.len() != names.len() {
+            return Err(ProjectionError::MissingSelectedProvider);
+        }
+        declarations.push(DeclarationBundle {
+            format: bundle.format.clone(),
+            schema: bundle.schema,
+            profile: bundle.profile.clone(),
+            origin: bundle.origin.clone(),
+            scripts,
+        });
+    }
+    Ok(SelectedInputs {
+        sources,
+        declarations,
+    })
+}
+
+/// Analysis and artifact identity use exactly the same dependency script subsets.
+fn selected_declaration_names(project: &ResolvedProject) -> BTreeMap<usize, BTreeSet<&str>> {
+    let mut names = BTreeMap::<usize, BTreeSet<&str>>::new();
+    for selection in &project.metadata().scripts {
+        if let SourceId::Dependency { index, .. } = selection.selected.package.source {
+            names.entry(index).or_default().insert(&selection.script);
+        }
+    }
+    names
+}
+
+/// Validate root membership even when the selected declaration projection was reused.
+fn selected_root_sources(project: &ResolvedProject) -> Result<Vec<ProjectSource>, ProjectionError> {
+    let loaded = project.loaded();
+    let mut paths: BTreeSet<_> = project
+        .metadata()
+        .scripts
+        .iter()
+        .filter(|selection| selection.selected.package.source == SourceId::Project)
+        .filter_map(|selection| selection.selected.source_path.as_deref())
+        .collect();
+    let mut sources = Vec::with_capacity(paths.len());
+    for input in &loaded.source_inputs {
+        if input.package_key != loaded.root_key {
             return Err(ProjectionError::MissingPackage(input.package_key.clone()));
         }
-        if !manifest.language.eq_ignore_ascii_case("papyrus") {
-            return Err(ProjectionError::UnsupportedLanguage {
-                package: input.package_key.clone(),
-                language: manifest.language.clone(),
-            });
+        if !paths.remove(input.display_path.as_str()) {
+            return Err(ProjectionError::MissingSelectedProvider);
         }
-        let dialect = if manifest.dialect.eq_ignore_ascii_case("skyrim") {
-            PapyrusDialect::Skyrim
-        } else {
-            return Err(ProjectionError::UnsupportedDialect {
-                package: input.package_key.clone(),
-                dialect: manifest.dialect.clone(),
-            });
-        };
         sources.push(ProjectSource {
             package_key: input.package_key.clone(),
             canonical_path: input.canonical_path.clone(),
             display_path: input.display_path.clone(),
             script_candidate: input.script_candidate.clone(),
-            dialect,
-            text: Arc::clone(&input.text),
+            dialect: project.context().dialect,
+            text: Arc::clone(project.source_text(input)),
         });
     }
-    Ok(sources)
-}
-
-/// Semantic inputs for the providers selected by the project resolver.
-pub struct SelectedInputs {
-    pub sources: Vec<ProjectSource>,
-    pub declarations: Vec<DeclarationBundle>,
-    pub user_flags: Vec<folio_profiles::UserFlag>,
-}
-
-/// Projects only resolver-selected providers into the visible semantic namespace.
-///
-/// # Errors
-/// Returns an error when a selected provider cannot be matched to its loaded source or declaration.
-pub fn selected_inputs(
-    project: &LoadedProject,
-    metadata: &Metadata,
-) -> Result<SelectedInputs, ProjectionError> {
-    let sources = selected_root_sources(project, metadata)?;
-    let mut selected_declarations = BTreeMap::<SourceId, BTreeSet<String>>::new();
-    for selection in &metadata.scripts {
-        if let Some(location) = &selection.selected.declaration {
-            selected_declarations
-                .entry(selection.selected.package.source.clone())
-                .or_default()
-                .insert(location.script_name.to_ascii_lowercase());
-        }
-    }
-    let mut bundles = Vec::new();
-    for package in &project.dependencies {
-        let Some(bundle) = project.declaration_bundles.get(&package.source_key) else {
-            continue;
-        };
-        let Some(names) = selected_declarations.get(&package.source_id) else {
-            continue;
-        };
-        let mut bundle = bundle.as_ref().clone();
-        let available = bundle
-            .scripts
-            .iter()
-            .map(|script| script.name.to_ascii_lowercase())
-            .collect::<BTreeSet<_>>();
-        if !names.is_subset(&available) {
-            return Err(ProjectionError::MissingSelectedProvider);
-        }
-        bundle
-            .scripts
-            .retain(|script| names.contains(&script.name.to_ascii_lowercase()));
-        bundles.push(bundle);
-    }
-    let root_flags = project.root.manifest.user_flags.clone();
-    Ok(SelectedInputs {
-        sources,
-        declarations: bundles,
-        user_flags: root_flags,
-    })
-}
-
-/// Validate selected source membership on cache hits as well as fresh projections.
-fn selected_root_sources(
-    project: &LoadedProject,
-    metadata: &Metadata,
-) -> Result<Vec<ProjectSource>, ProjectionError> {
-    let selected_sources = metadata
-        .scripts
-        .iter()
-        .filter(|selection| selection.selected.package.source == SourceId::Project)
-        .filter_map(|selection| {
-            selection
-                .selected
-                .source_path
-                .as_ref()
-                .map(|path| (selection.selected.package.source.clone(), path.clone()))
-        })
-        .collect::<BTreeSet<_>>();
-    let sources: Vec<_> = sources_from_loaded(project)?
-        .into_iter()
-        .filter(|source| {
-            selected_sources.contains(&(SourceId::Project, source.display_path.clone()))
-        })
-        .collect();
-    if sources.len() != selected_sources.len() {
+    if !paths.is_empty() {
         return Err(ProjectionError::MissingSelectedProvider);
     }
     Ok(sources)
@@ -171,8 +138,7 @@ fn selected_root_sources(
 pub enum ProjectionError {
     MissingPackage(String),
     MissingSelectedProvider,
-    UnsupportedLanguage { package: String, language: String },
-    UnsupportedDialect { package: String, dialect: String },
+    MissingDeclaration(String),
     DuplicateSource { package: String, path: PathBuf },
     FileIdExhausted,
     RevisionExhausted(FileId),
@@ -188,13 +154,9 @@ impl std::fmt::Display for ProjectionError {
             Self::MissingSelectedProvider => {
                 write!(f, "resolved script provider is missing from loaded inputs")
             },
-            Self::UnsupportedLanguage { package, language } => {
-                write!(f, "package {package} uses unsupported language {language}")
+            Self::MissingDeclaration(key) => {
+                write!(f, "missing declaration bundle for {key}")
             },
-            Self::UnsupportedDialect { package, dialect } => write!(
-                f,
-                "package {package} uses unsupported Papyrus dialect {dialect}"
-            ),
             Self::DuplicateSource { package, path } => write!(
                 f,
                 "duplicate source {} in package {package}",
@@ -243,6 +205,7 @@ pub struct ProjectAnalysisView {
 }
 
 impl ProjectAnalysisView {
+    #[must_use]
     pub fn file_for(&self, package_key: &str, canonical_path: &Path) -> Option<FileId> {
         self.sources.iter().find_map(|(&file, source)| {
             (source.package_key == package_key && source.canonical_path == canonical_path)
@@ -251,6 +214,7 @@ impl ProjectAnalysisView {
     }
 
     /// Returns one coherent set of project and source diagnostics for CLI and IDE adapters.
+    #[must_use]
     pub fn diagnostics(&self) -> Vec<Diagnostic> {
         let mut diagnostics = self.analysis.project_diagnostics();
         for file in self.analysis.file_ids() {
@@ -293,20 +257,24 @@ impl ProjectAnalysisView {
                 Diagnostic::new(code, Severity::Error, message).at(SourceSpan { file, range }),
             );
         }
-        diagnostics.sort_by(|left, right| {
-            (
-                left.primary.map(|span| span.file),
-                left.primary.map(|span| span.range.start),
-                &left.code,
-            )
-                .cmp(&(
-                    right.primary.map(|span| span.file),
-                    right.primary.map(|span| span.range.start),
-                    &right.code,
-                ))
-        });
+        sort_diagnostics(&mut diagnostics);
         diagnostics
     }
+}
+
+fn sort_diagnostics(diagnostics: &mut [Diagnostic]) {
+    diagnostics.sort_by(|left, right| {
+        (
+            left.primary.map(|span| span.file),
+            left.primary.map(|span| span.range.start),
+            &left.code,
+        )
+            .cmp(&(
+                right.primary.map(|span| span.file),
+                right.primary.map(|span| span.range.start),
+                &right.code,
+            ))
+    });
 }
 
 /// Holds stable file IDs and projects each resolver revision into one analysis batch.
@@ -316,74 +284,90 @@ pub struct ProjectAnalysis {
     active: BTreeMap<SourceKey, ActiveSource>,
     known: BTreeMap<SourceKey, (FileId, Revision)>,
     next_file_id: u32,
-    selected: Option<SelectedProjection>,
+    selected: Option<ResolvedProject>,
 }
 
-/// Projection also depends on the ordered mapping from dependency identities to bundles.
-struct SelectedProjection {
-    scripts: Vec<folio_project_model::ScriptSelection>,
-    providers: Vec<(String, SourceId)>,
-    bundles: BTreeMap<String, Arc<DeclarationBundle>>,
+/// Ties one immutable analysis view to the manifest, overlays and SDK that produced it.
+#[derive(Clone)]
+pub struct ProjectSnapshot {
+    project: ResolvedProject,
+    view: Arc<ProjectAnalysisView>,
+}
+
+impl ProjectSnapshot {
+    #[must_use]
+    pub fn project(&self) -> &ResolvedProject { &self.project }
+
+    #[must_use]
+    pub fn view(&self) -> &Arc<ProjectAnalysisView> { &self.view }
+}
+
+/// API documentation and source positions matter to the IDE, even when PEX can be reused.
+fn same_declarations(previous: &ResolvedProject, current: &ResolvedProject) -> bool {
+    if std::ptr::eq(previous.metadata(), current.metadata()) {
+        return true;
+    }
+    let old = previous.loaded();
+    let new = current.loaded();
+    previous.context().dialect == current.context().dialect
+        && old.dependencies.len() == new.dependencies.len()
+        && old
+            .dependencies
+            .iter()
+            .zip(&new.dependencies)
+            .all(|(left, right)| {
+                left.source_key == right.source_key
+                    && left.source_id == right.source_id
+                    && old
+                        .declaration_bundles
+                        .get(&left.source_key)
+                        .zip(new.declaration_bundles.get(&right.source_key))
+                        .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+            })
+        && previous.metadata().scripts == current.metadata().scripts
 }
 
 impl ProjectAnalysis {
+    #[must_use]
     pub fn new() -> Self { Self::default() }
 
+    /// Update root and SDK inputs before materializing the immutable view.
+    ///
+    /// # Errors
+    /// Returns an error before changing analysis if selected providers cannot be projected.
     #[tracing::instrument(
         name = "project.analysis.sync",
-        skip(self, project, metadata),
+        skip_all,
         fields(phase = "analysis.update")
     )]
-    /// # Errors
-    /// Returns an error when selected project providers cannot be projected into analysis inputs.
     pub fn sync_project(
         &mut self,
-        project: &LoadedProject,
-        metadata: &Metadata,
-    ) -> Result<ProjectAnalysisView, ProjectionError> {
-        let reuse = self.selected.as_ref().is_some_and(|cached| {
-            let same_provider_count = cached.providers.len() == project.dependencies.len();
-            cached.scripts == metadata.scripts
-                && same_provider_count
-                && cached.providers.iter().zip(&project.dependencies).all(
-                    |((key, source), dependency)| {
-                        key == &dependency.source_key && source == &dependency.source_id
-                    },
-                )
-                && cached.bundles.len() == project.declaration_bundles.len()
-                && cached.bundles.iter().all(|(key, bundle)| {
-                    project
-                        .declaration_bundles
-                        .get(key)
-                        .is_some_and(|other| Arc::ptr_eq(bundle, other))
-                })
-        });
+        project: &ResolvedProject,
+    ) -> Result<ProjectSnapshot, ProjectionError> {
+        let reuse = self
+            .selected
+            .as_ref()
+            .is_some_and(|cached| same_declarations(cached, project));
         let (sources, declarations) = if reuse {
-            (selected_root_sources(project, metadata)?, None)
+            (selected_root_sources(project)?, None)
         } else {
-            let selected = selected_inputs(project, metadata)?;
+            let selected = selected_inputs(project)?;
             (selected.sources, Some(selected.declarations))
         };
         tracing::debug!(reuse, "selected declaration projection cache");
-        let mut view = self.sync_sources(sources)?;
+        self.apply_sources(sources)?;
         if let Some(declarations) = declarations {
             self.analysis.set_external_declarations(declarations);
-            self.selected = Some(SelectedProjection {
-                scripts: metadata.scripts.clone(),
-                providers: project
-                    .dependencies
-                    .iter()
-                    .map(|dependency| (dependency.source_key.clone(), dependency.source_id.clone()))
-                    .collect(),
-                bundles: project.declaration_bundles.clone(),
-            });
         }
+        self.selected = Some(project.clone());
+        let context = project.context();
+        self.analysis.set_user_flags(context.user_flags.clone());
         self.analysis
-            .set_user_flags(project.root.manifest.user_flags.clone());
-        self.analysis
-            .set_fill_missing_arguments(metadata.fill_missing_arguments);
-        view.analysis = self.analysis.view();
-        Ok(view)
+            .set_fill_missing_arguments(context.fill_missing_arguments);
+        Ok(ProjectSnapshot {
+            project: project.clone(),
+            view: Arc::new(self.source_view()),
+        })
     }
 
     /// Pure source projection; no file access or duplicate parser is involved.
@@ -401,6 +385,19 @@ impl ProjectAnalysis {
         &mut self,
         sources: impl IntoIterator<Item = ProjectSource>,
     ) -> Result<ProjectAnalysisView, ProjectionError> {
+        self.apply_sources(sources)?;
+        if self.selected.take().is_some() {
+            self.analysis.set_external_declarations(Vec::new());
+            self.analysis.set_user_flags(Vec::new());
+            self.analysis.set_fill_missing_arguments(false);
+        }
+        Ok(self.source_view())
+    }
+
+    fn apply_sources(
+        &mut self,
+        sources: impl IntoIterator<Item = ProjectSource>,
+    ) -> Result<(), ProjectionError> {
         let mut incoming = BTreeMap::new();
         for source in sources {
             let key = source.key();
@@ -480,7 +477,7 @@ impl ProjectAnalysis {
         self.known = known;
         self.next_file_id = next_file_id;
         self.active = next_active;
-        Ok(self.source_view())
+        Ok(())
     }
 
     /// Collect source/header issues from the successfully updated analysis snapshot.

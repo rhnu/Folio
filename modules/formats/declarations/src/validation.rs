@@ -1,7 +1,9 @@
 use std::collections::BTreeSet;
 
+use folio_profiles::PapyrusDialect;
+
 use crate::{
-    DeclarationBundle, DecodeError, FORMAT, Member, MemberData, PROFILE, ParameterDefault,
+    DeclarationBundle, DecodeError, FORMAT, Member, MemberData, MemberNamespace, ParameterDefault,
     PropertyAccess, SCHEMA_VERSION,
 };
 
@@ -18,7 +20,7 @@ pub(crate) fn invalid(field: impl Into<String>, reason: &'static str) -> DecodeE
     }
 }
 
-/// Validate carrier invariants; type resolution belongs to the analysis layer.
+/// Check the carrier and its dialect-specific spellings. Analysis resolves the named types.
 ///
 /// # Errors
 /// Returns an error for unsupported schemas or profiles, invalid fields, duplicate identities, or capacity violations.
@@ -26,12 +28,11 @@ pub fn validate(bundle: &DeclarationBundle) -> Result<(), DecodeError> {
     if bundle.format != FORMAT {
         return Err(invalid("format", "expected folio-declarations"));
     }
-    if !matches!(bundle.schema, 1 | SCHEMA_VERSION) {
+    if bundle.schema != SCHEMA_VERSION {
         return Err(DecodeError::UnsupportedSchema(bundle.schema));
     }
-    if bundle.profile != PROFILE {
-        return Err(invalid("profile", "unsupported language/ABI profile"));
-    }
+    let dialect = PapyrusDialect::from_declaration_profile(&bundle.profile)
+        .ok_or_else(|| invalid("profile", "unsupported language/ABI profile"))?;
     validate_origin(&bundle.origin)?;
     container("scripts", bundle.scripts.len())?;
     let mut names = BTreeSet::new();
@@ -39,7 +40,7 @@ pub fn validate(bundle: &DeclarationBundle) -> Result<(), DecodeError> {
     for (index, script) in bundle.scripts.iter().enumerate() {
         let field = format!("scripts[{index}]");
         text(&format!("{field}.name"), &script.name)?;
-        documentation(&field, script.documentation.as_deref(), bundle.schema)?;
+        documentation(&field, script.documentation.as_deref())?;
         if !names.insert(script.name.to_ascii_lowercase()) {
             return Err(invalid(field, "duplicate script identity"));
         }
@@ -75,7 +76,7 @@ pub fn validate(bundle: &DeclarationBundle) -> Result<(), DecodeError> {
             &format!("{field}.members"),
             &script.members,
             false,
-            bundle.schema,
+            dialect,
             &mut values,
         )?;
         container(&format!("{field}.states"), script.states.len())?;
@@ -84,7 +85,7 @@ pub fn validate(bundle: &DeclarationBundle) -> Result<(), DecodeError> {
         for (index, state) in script.states.iter().enumerate() {
             let field = format!("{field}.states[{index}]");
             text(&format!("{field}.name"), &state.name)?;
-            documentation(&field, state.documentation.as_deref(), bundle.schema)?;
+            documentation(&field, state.documentation.as_deref())?;
             if !states.insert(state.name.to_ascii_lowercase()) {
                 return Err(invalid(field, "duplicate state identity"));
             }
@@ -96,7 +97,7 @@ pub fn validate(bundle: &DeclarationBundle) -> Result<(), DecodeError> {
                 &format!("{field}.members"),
                 &state.members,
                 true,
-                bundle.schema,
+                dialect,
                 &mut values,
             )?;
         }
@@ -138,7 +139,7 @@ fn validate_members(
     field: &str,
     members: &[Member],
     state: bool,
-    schema: u32,
+    dialect: PapyrusDialect,
     values: &mut usize,
 ) -> Result<(), DecodeError> {
     container(field, members.len())?;
@@ -146,17 +147,12 @@ fn validate_members(
     for (index, member) in members.iter().enumerate() {
         let field = format!("{field}[{index}]");
         text(&format!("{field}.name"), &member.name)?;
-        documentation(&field, member.documentation.as_deref(), schema)?;
-        // All callables share a namespace; properties and variables remain separate.
-        let namespace = match member.data {
-            MemberData::Property { .. } => 1,
-            MemberData::Variable { .. } => 2,
-            _ => 0,
-        };
+        documentation(&field, member.documentation.as_deref())?;
+        let namespace = member.kind().namespace();
         if !names.insert((namespace, member.name.to_ascii_lowercase())) {
             return Err(invalid(field, "duplicate member in the same namespace"));
         }
-        if state && namespace != 0 {
+        if state && namespace != MemberNamespace::Callable {
             return Err(invalid(field, "states contain only callables"));
         }
         if state && member.is_global() {
@@ -164,7 +160,12 @@ fn validate_members(
         }
         strings(&format!("{field}.flags"), &member.flags)?;
         if let Some(ty) = member.ty() {
-            text(&format!("{field}.type"), ty)?;
+            let type_field = if namespace == MemberNamespace::Callable {
+                "return_type"
+            } else {
+                "ty"
+            };
+            type_spelling(dialect, &format!("{field}.{type_field}"), ty)?;
         }
         if let Some(initial) = member.initial_literal() {
             text(&format!("{field}.initial_literal"), initial)?;
@@ -191,7 +192,7 @@ fn validate_members(
         for (index, parameter) in parameters.iter().enumerate() {
             let field = format!("{field}.parameters[{index}]");
             text(&format!("{field}.name"), &parameter.name)?;
-            text(&format!("{field}.ty"), &parameter.ty)?;
+            type_spelling(dialect, &format!("{field}.ty"), &parameter.ty)?;
             if !names.insert(parameter.name.to_ascii_lowercase()) {
                 return Err(invalid(field, "duplicate parameter name"));
             }
@@ -207,13 +208,20 @@ fn validate_members(
     Ok(())
 }
 
-fn documentation(field: &str, value: Option<&str>, schema: u32) -> Result<(), DecodeError> {
+fn documentation(field: &str, value: Option<&str>) -> Result<(), DecodeError> {
     if let Some(value) = value {
-        let field = format!("{field}.documentation");
-        if schema == 1 {
-            return Err(invalid(field, "documentation requires schema 2"));
-        }
-        text(&field, value)?;
+        text(&format!("{field}.documentation"), value)?;
+    }
+    Ok(())
+}
+
+fn type_spelling(dialect: PapyrusDialect, field: &str, value: &str) -> Result<(), DecodeError> {
+    text(field, value)?;
+    if dialect.type_shape(value).is_none() {
+        return Err(invalid(
+            field,
+            "invalid type spelling for the declaration profile",
+        ));
     }
     Ok(())
 }

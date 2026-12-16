@@ -1,9 +1,9 @@
 //! Expression facts, type checks, and implicit conversions.
 use super::{
-    Binding, CallFact, CheckedCall, ExpressionFact, ExpressionKind, MemberKind, NameRef, Scope,
-    SourceSpan, Symbol, SyntaxKind, SyntaxNode, Type, assignable, castable, direct_expression,
-    direct_expressions, implicitly_convertible, is_expression, known_type, lookup_callable_member,
-    lookup_member, lookup_state_member, span, token_span, type_text,
+    Access, Binding, CallFact, CheckedCall, ExpressionFact, ExpressionKind, MemberKind, NameRef,
+    Scope, SourceSpan, Symbol, SyntaxKind, SyntaxNode, Type, assignable, castable,
+    direct_expression, direct_expressions, implicitly_convertible, is_expression, known_type,
+    lookup_callable_member, lookup_member, lookup_state_member, span, token_span, type_text,
 };
 
 /// Type, resolved binding, and typed expression shape before fact publication.
@@ -11,19 +11,19 @@ type ExpressionParts = (Type, Option<Binding>, ExpressionKind);
 
 impl Scope<'_> {
     pub(super) fn expr(&mut self, node: &SyntaxNode) -> ExpressionFact {
-        self.expr_with_access(node, true)
+        self.expr_with_access(node, Access::Read)
     }
 
     /// Assignment destinations may omit Get; their receiver/index expressions still read values.
-    pub(super) fn expr_with_access(&mut self, node: &SyntaxNode, read: bool) -> ExpressionFact {
+    pub(super) fn expr_with_access(&mut self, node: &SyntaxNode, access: Access) -> ExpressionFact {
         let location = span(self.file, node);
         let parts = match node.kind() {
             SyntaxKind::LiteralExpr => Some(Self::literal_expression(node)),
-            SyntaxKind::NameExpr => self.name_expression(node, location),
+            SyntaxKind::NameExpr => self.name_expression(node, location, access),
             SyntaxKind::ParenExpr => self.parenthesized_expression(node, location),
             SyntaxKind::UnaryExpr => self.unary_expression(node, location),
             SyntaxKind::BinaryExpr => self.binary_expression(node, location),
-            SyntaxKind::MemberExpr => self.member_expression(node, location),
+            SyntaxKind::MemberExpr => self.member_expression(node, access),
             SyntaxKind::IndexExpr => self.index_expression(node, location),
             SyntaxKind::NewArrayExpr => self.new_array_expression(node, location),
             SyntaxKind::CallExpr => self.call_expression(node, location),
@@ -39,13 +39,20 @@ impl Scope<'_> {
             conversion: None,
             kind,
         };
-        if read
+        if matches!(access, Access::Read | Access::Receiver)
             && matches!(
                 fact.kind,
                 ExpressionKind::Reference(_) | ExpressionKind::Member { .. }
             )
         {
             self.check_readable(&fact);
+            if access == Access::Read && fact.is_script_qualifier() {
+                self.issue(
+                    "semantic.type-as-value",
+                    "a script name cannot be used as a value",
+                    fact.span,
+                );
+            }
         }
         self.result.script.expressions.push(fact.clone());
         fact
@@ -71,6 +78,7 @@ impl Scope<'_> {
         &mut self,
         node: &SyntaxNode,
         location: SourceSpan,
+        access: Access,
     ) -> Option<ExpressionParts> {
         let parts = {
             let token = node
@@ -102,7 +110,7 @@ impl Scope<'_> {
                     return None;
                 }
             }
-            let (ty, binding) = self.resolve_name(&name);
+            let (ty, binding) = self.resolve_name(&name, access);
             (ty, binding, ExpressionKind::Reference(name))
         };
         Some(parts)
@@ -184,13 +192,13 @@ impl Scope<'_> {
             let operator = node
                 .children_with_tokens()
                 .filter_map(rowan::NodeOrToken::into_token)
-                .find(|token| !matches!(token.kind(), SyntaxKind::Whitespace | SyntaxKind::Comment))
+                .find(|token| !token.kind().is_trivia())
                 .map_or_default(|token| token.text().to_string());
             if operator.eq_ignore_ascii_case("as") {
                 let right = node
                     .children()
                     .find(|child| child.kind() == SyntaxKind::TypeRef)?;
-                let target = Type::from_spelling(&type_text(&right));
+                let target = Type::from_spelling(&type_text(&right), self.script.dialect);
                 if !known_type(self.world, &target) {
                     self.issue(
                         "semantic.unknown-type",
@@ -252,14 +260,10 @@ impl Scope<'_> {
     }
 
     /// Analyze the member expression and retain its bindings and conversions.
-    fn member_expression(
-        &mut self,
-        node: &SyntaxNode,
-        _location: SourceSpan,
-    ) -> Option<ExpressionParts> {
+    fn member_expression(&mut self, node: &SyntaxNode, access: Access) -> Option<ExpressionParts> {
         let parts = {
             let owner_node = direct_expression(node)?;
-            let owner = self.expr(&owner_node);
+            let owner = self.expr_with_access(&owner_node, Access::Receiver);
             let token = node
                 .children_with_tokens()
                 .filter_map(rowan::NodeOrToken::into_token)
@@ -268,7 +272,7 @@ impl Scope<'_> {
                 text: token.text().to_string(),
                 span: token_span(self.file, &token),
             };
-            let (ty, binding) = self.resolve_member(&owner, &name);
+            let (ty, binding) = self.resolve_member(&owner, &name, access);
             (
                 ty,
                 binding,
@@ -330,7 +334,9 @@ impl Scope<'_> {
                 .filter_map(rowan::NodeOrToken::into_token)
                 .filter(|token| token.kind() == SyntaxKind::Ident)
                 .nth(1)
-                .map_or(Type::Error, |token| Type::from_spelling(token.text()));
+                .map_or(Type::Error, |token| {
+                    Type::from_spelling(token.text(), self.script.dialect)
+                });
             let length_node = direct_expression(node)?;
             let mut length = self.expr(&length_node);
             self.expect(&mut length, &Type::Int, "semantic.array-size-type");
@@ -362,7 +368,7 @@ impl Scope<'_> {
         let parts = {
             let mut children = direct_expressions(node);
             let callee_node = children.next()?;
-            let callee = self.expr(&callee_node);
+            let callee = self.expr_with_access(&callee_node, Access::Callee);
             let mut names = Vec::new();
             let mut arguments = Vec::new();
             for child in node
@@ -416,7 +422,7 @@ impl Scope<'_> {
             });
             (
                 ty,
-                callee.binding.clone(),
+                None,
                 ExpressionKind::Call {
                     callee: Box::new(callee),
                     arguments,
@@ -430,19 +436,31 @@ impl Scope<'_> {
     }
 
     pub(super) fn check_readable(&mut self, fact: &ExpressionFact) {
-        let member = fact
-            .binding
-            .as_ref()
-            .and_then(|binding| match &binding.symbol {
-                Symbol::Member { script, name } => {
-                    lookup_member(self.world, script, name).map(|(_, member)| member)
-                },
-                _ => None,
-            });
-        if member.is_some_and(|member| member.kind == MemberKind::Property && !member.readable) {
+        let Some(binding) = &fact.binding else { return };
+        let callable = match &binding.symbol {
+            Symbol::Member { script, name } => {
+                let Some((_, member)) = lookup_member(self.world, script, name) else {
+                    return;
+                };
+                if member.kind == MemberKind::Property && !member.readable {
+                    self.issue(
+                        "semantic.write-only-property",
+                        "property has no readable accessor",
+                        fact.span,
+                    );
+                }
+                matches!(
+                    member.kind,
+                    MemberKind::Function | MemberKind::Event | MemberKind::UnknownCallable
+                )
+            },
+            Symbol::Intrinsic { .. } | Symbol::StateMember { .. } => true,
+            _ => false,
+        };
+        if callable {
             self.issue(
-                "semantic.write-only-property",
-                "property has no readable accessor",
+                "semantic.function-value",
+                "a callable must be invoked with parentheses",
                 fact.span,
             );
         }

@@ -8,8 +8,9 @@ mod parser;
 mod source_structure;
 mod validation;
 
-pub use ast::{FunctionAst, ScriptAst};
+pub use ast::{FunctionAst, ScriptAst, declaration_initializer, is_expression, type_text};
 pub use documentation::{declaration_documentation, declaration_header};
+pub use folio_profiles::PapyrusDialect;
 use folio_source::TextRange;
 pub use lexer::{LexToken, lex};
 pub use literals::{
@@ -19,12 +20,6 @@ pub use literals::{
 pub use parser::parse;
 use rowan::{GreenNode, Language};
 pub use validation::{DeclarationIssue, is_constant_literal, validate_declarations};
-
-/// The language policy is explicit even while the first parser shares Skyrim syntax.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PapyrusDialect {
-    Skyrim,
-}
 
 /// Kinds cover both source tokens and lossless syntax nodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -100,7 +95,8 @@ pub enum SyntaxKind {
 }
 
 impl SyntaxKind {
-    pub(crate) fn is_trivia(self) -> bool {
+    /// Whitespace, comments and logical-line continuations carry no operand or operator.
+    pub fn is_trivia(self) -> bool {
         matches!(self, Self::Whitespace | Self::Comment | Self::Continuation)
     }
 }
@@ -226,6 +222,7 @@ pub enum SyntaxErrorKind {
 /// Immutable parsed text; green trees can be retained by incremental queries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Parse {
+    pub dialect: PapyrusDialect,
     pub green: GreenNode,
     pub errors: Vec<SyntaxError>,
 }

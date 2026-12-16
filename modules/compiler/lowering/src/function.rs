@@ -34,7 +34,7 @@ impl<'a> FunctionLowerer<'a> {
         body: &'a folio_hir::Body,
         target: TargetProfile,
         user_flags: &'a [UserFlag],
-    ) -> Self {
+    ) -> Result<Self, Diagnostic> {
         let (event, global, native) = match &member.kind {
             MemberKind::Function {
                 event,
@@ -43,7 +43,15 @@ impl<'a> FunctionLowerer<'a> {
             } => (*event, *global, *native),
             _ => (false, false, false),
         };
-        let name = member_name(&body.symbol).unwrap_or_default().to_owned();
+        let name = member_name(&body.symbol)
+            .ok_or_else(|| {
+                reject(
+                    "lowering.missing-member",
+                    "invalid callable identity",
+                    member.span,
+                )
+            })?
+            .to_owned();
         let state = match &body.symbol {
             Symbol::StateMember { state, .. } => state.clone(),
             _ => String::new(),
@@ -51,7 +59,7 @@ impl<'a> FunctionLowerer<'a> {
         let mut function = Function {
             name,
             state,
-            return_type: type_name(&body.return_type).unwrap_or_else(|| "None".into()),
+            return_type: required_type(&body.return_type, member.span)?,
             parameters: Vec::new(),
             locals: Vec::new(),
             instructions: Vec::new(),
@@ -62,17 +70,26 @@ impl<'a> FunctionLowerer<'a> {
             source: member.span,
         };
         let mut slots = HashMap::new();
-        let mut used_names = BTreeSet::new();
-        let parameters = body
-            .parameters
+        // PEX addresses parameters, locals and fields with the same identifier.
+        // Preserve field names used by saved objects even when a parameter hides one.
+        let mut used_names: BTreeSet<_> = source
+            .members
             .iter()
-            .map(|parameter| (parameter.name.clone(), parameter.ty.clone()));
-        for (parameter_name, parameter_ty) in parameters {
-            let slot = parameter_name.clone();
-            used_names.insert(slot.to_lowercase());
+            .chain(&source.external_members)
+            .filter(|member| matches!(member.kind, MemberKind::Variable))
+            .filter_map(|member| member_name(&member.symbol))
+            .map(str::to_lowercase)
+            .collect();
+        for (index, parameter) in body.parameters.iter().enumerate() {
+            let parameter_name = parameter.name.clone();
+            let slot = if used_names.insert(parameter_name.to_lowercase()) {
+                parameter_name.clone()
+            } else {
+                format!("::folio_arg{index}")
+            };
             function.parameters.push(Local {
                 name: slot.clone(),
-                ty: type_name(&parameter_ty).unwrap_or_else(|| "None".into()),
+                ty: required_type(&parameter.ty, parameter.span)?,
             });
             slots.insert(
                 Symbol::Parameter {
@@ -82,7 +99,7 @@ impl<'a> FunctionLowerer<'a> {
                 slot,
             );
         }
-        Self {
+        Ok(Self {
             source,
             member,
             body,
@@ -96,7 +113,7 @@ impl<'a> FunctionLowerer<'a> {
             errors: Vec::new(),
             decisions: Vec::new(),
             user_flags,
-        }
+        })
     }
 
     fn issue(&mut self, code: &str, message: impl Into<String>, span: SourceSpan) {
@@ -107,7 +124,7 @@ impl<'a> FunctionLowerer<'a> {
         self.function.instructions.push(Instruction { op, source });
     }
 
-    fn temp(&mut self, ty: &Type) -> Value {
+    fn temp(&mut self, ty: &Type, span: SourceSpan) -> Option<Value> {
         let name = loop {
             let name = format!("::folio_temp{}", self.next_temp);
             self.next_temp += 1;
@@ -117,21 +134,23 @@ impl<'a> FunctionLowerer<'a> {
         };
         self.function.locals.push(Local {
             name: name.clone(),
-            ty: type_name(ty).unwrap_or_else(|| "None".into()),
+            ty: required_type(ty, span)
+                .map_err(|error| self.errors.push(error))
+                .ok()?,
         });
         self.generated_temps.insert(name.clone());
-        Value::Identifier(name)
+        Some(Value::Identifier(name))
     }
 
-    fn capture(&mut self, value: Value, ty: &Type, span: SourceSpan) -> Value {
+    fn capture(&mut self, value: Value, ty: &Type, span: SourceSpan) -> Option<Value> {
         // Generated slots belong to completed expressions and are never written again.
         if !matches!(&value, Value::Identifier(name) if !name.eq_ignore_ascii_case("self") && !self.generated_temps.contains(name))
         {
-            return value;
+            return Some(value);
         }
-        let dest = self.temp(ty);
+        let dest = self.temp(ty, span)?;
         self.emit(Op::Assign(dest.clone(), value), span);
-        dest
+        Some(dest)
     }
 
     fn label(&mut self) -> u32 {
@@ -201,7 +220,9 @@ impl<'a> FunctionLowerer<'a> {
             }
             self.function.locals.push(Local {
                 name: slot.clone(),
-                ty: type_name(ty).unwrap_or_else(|| "None".into()),
+                ty: required_type(ty, span)
+                    .map_err(|error| self.errors.push(error))
+                    .ok()?,
             });
             self.slots.insert(symbol.clone(), slot.clone());
             return Some(slot);
@@ -213,6 +234,16 @@ impl<'a> FunctionLowerer<'a> {
         );
         None
     }
+}
+
+fn required_type(ty: &Type, span: SourceSpan) -> Result<String, Diagnostic> {
+    type_name(ty).ok_or_else(|| {
+        reject(
+            "target.invalid-type",
+            "unrepresentable type in function",
+            span,
+        )
+    })
 }
 
 fn returns_on_all_paths(statements: &[Statement]) -> bool {

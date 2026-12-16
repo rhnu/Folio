@@ -2,8 +2,10 @@
 
 use std::{collections::BTreeMap, ops::Range};
 
+use folio_profiles::{PapyrusDialect, TargetProfile, UserFlag};
 use folio_project_model::{
-    DependencyKind, DependencySpec, LocatedString, Manifest, SourceEncoding, SourceSpan,
+    BuildOptions, CompilationContext, DependencyKind, DependencySpec, LocatedString, Manifest,
+    SourceEncoding, SourceSpan,
 };
 use serde::Deserialize;
 use toml::Spanned;
@@ -11,7 +13,7 @@ use toml::Spanned;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ManifestErrorKind {
     Toml(String),
-    InvalidValue { field: String, reason: &'static str },
+    InvalidValue { field: String, reason: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,7 +91,7 @@ struct RawPapyrus {
 #[serde(untagged)]
 enum RawUserFlag {
     Name(String),
-    Definition(folio_profiles::UserFlag),
+    Definition(UserFlag),
 }
 
 #[derive(Deserialize)]
@@ -138,7 +140,7 @@ pub fn parse(source: &str, input: &str) -> Result<Manifest, ManifestError> {
         })?;
 
     let mut fields = BTreeMap::new();
-    validate_core_fields(source, &raw, &mut fields)?;
+    let (dialect, target) = validate_core_fields(source, &raw, &mut fields)?;
     let source_path = path_setting(
         source,
         "paths.source",
@@ -162,8 +164,14 @@ pub fn parse(source: &str, input: &str) -> Result<Manifest, ManifestError> {
         ));
     }
     let extensions = parse_extensions(source, raw.languages.papyrus.extensions, &mut fields)?;
-    let user_flags = parse_user_flags(source, raw.languages.papyrus.user_flags, &mut fields)?;
-    let emit = parse_emit(source, raw.build.emit, &mut fields)?;
+    let user_flags = parse_user_flags(
+        source,
+        raw.languages.papyrus.user_flags,
+        dialect,
+        target.max_user_flag_bit,
+        &mut fields,
+    )?;
+    validate_emit(source, raw.build.emit, &mut fields)?;
     let dependencies = parse_dependencies(source, raw.dependencies, &mut fields)?;
     let lint_rules = parse_lint_rules(source, raw.lint.rules, &mut fields)?;
     Ok(Manifest {
@@ -173,21 +181,23 @@ pub fn parse(source: &str, input: &str) -> Result<Manifest, ManifestError> {
         version: raw.package.version.into_inner(),
         source_path,
         output_path,
-        language: "papyrus".into(),
-        dialect: raw.languages.papyrus.dialect.into_inner(),
+        compilation: CompilationContext {
+            dialect,
+            target,
+            user_flags,
+            fill_missing_arguments: raw
+                .languages
+                .papyrus
+                .fill_missing_arguments
+                .is_some_and(Spanned::into_inner),
+            build: BuildOptions {
+                profile: raw.build.profile.into_inner(),
+                debug_info: raw.build.debug_info.is_none_or(Spanned::into_inner),
+            },
+        },
         extensions,
-        user_flags,
-        fill_missing_arguments: raw
-            .languages
-            .papyrus
-            .fill_missing_arguments
-            .is_some_and(Spanned::into_inner),
         lint_rules,
-        target: raw.build.target.into_inner(),
-        profile: raw.build.profile.into_inner(),
-        debug_info: raw.build.debug_info.is_none_or(Spanned::into_inner),
         experimental_pex_dependencies: raw.experimental.pex_dependencies,
-        emit,
         dependencies,
     })
 }
@@ -197,7 +207,7 @@ fn validate_core_fields(
     source: &str,
     raw: &RawManifest,
     fields: &mut BTreeMap<String, SourceSpan>,
-) -> Result<(), ManifestError> {
+) -> Result<(PapyrusDialect, TargetProfile), ManifestError> {
     for (field, value) in [
         ("package.name", &raw.package.name),
         ("package.version", &raw.package.version),
@@ -238,23 +248,26 @@ fn validate_core_fields(
             Some(raw.build.emit.span()),
         ));
     }
-    if raw.languages.papyrus.dialect.get_ref() != "skyrim" {
-        return Err(invalid(
-            source,
-            "languages.papyrus.dialect",
-            "only skyrim is supported",
-            Some(raw.languages.papyrus.dialect.span()),
-        ));
-    }
-    if raw.build.target.get_ref() != "skyrim-se" {
-        return Err(invalid(
-            source,
-            "build.target",
-            "only skyrim-se is supported",
-            Some(raw.build.target.span()),
-        ));
-    }
-    Ok(())
+    let dialect =
+        PapyrusDialect::from_name(raw.languages.papyrus.dialect.get_ref()).ok_or_else(|| {
+            invalid(
+                source,
+                "languages.papyrus.dialect",
+                "unsupported Papyrus dialect",
+                Some(raw.languages.papyrus.dialect.span()),
+            )
+        })?;
+    let target = TargetProfile::from_name(raw.build.target.get_ref())
+        .filter(|target| target.accepts(dialect))
+        .ok_or_else(|| {
+            invalid(
+                source,
+                "build.target",
+                format!("unsupported target for {} Papyrus", dialect.as_str()),
+                Some(raw.build.target.span()),
+            )
+        })?;
+    Ok((dialect, target))
 }
 
 /// Parse and validate manifest extensions while preserving field spans.
@@ -285,103 +298,54 @@ fn parse_extensions(
     Ok(extensions)
 }
 
-/// Parse and validate manifest user flags while preserving field spans.
+/// Resolve names, scopes, and bits together, preserving the original declaration span.
 fn parse_user_flags(
     source: &str,
     values: Vec<Spanned<RawUserFlag>>,
+    dialect: PapyrusDialect,
+    maximum_bit: u8,
     fields: &mut BTreeMap<String, SourceSpan>,
-) -> Result<Vec<folio_profiles::UserFlag>, ManifestError> {
-    let mut seen_flags = std::collections::BTreeSet::new();
-    let user_flags = values
+) -> Result<Vec<UserFlag>, ManifestError> {
+    let flags = values
         .into_iter()
         .enumerate()
         .map(|(index, value)| {
             let field = format!("languages.papyrus.user-flags[{index}]");
-            let definition = match value.get_ref() {
-                RawUserFlag::Name(name) => folio_profiles::UserFlag::from(name.clone()),
-                RawUserFlag::Definition(definition) => definition.clone(),
-            };
-            let name = &definition.name;
-            if !name
-                .starts_with(|character: char| character.is_ascii_alphabetic() || character == '_')
-                || !name
-                    .chars()
-                    .all(|character| character.is_ascii_alphanumeric() || character == '_')
-            {
-                return Err(invalid(
-                    source,
-                    &field,
-                    "must be a Papyrus identifier",
-                    Some(value.span()),
-                ));
-            }
-            if name.eq_ignore_ascii_case("Hidden")
-                || name.eq_ignore_ascii_case("Conditional")
-                || folio_profiles::is_skyrim_keyword(name)
-            {
-                return Err(invalid(
-                    source,
-                    &field,
-                    "built-in Papyrus flags must not be redeclared",
-                    Some(value.span()),
-                ));
-            }
-            if !seen_flags.insert(name.to_ascii_lowercase()) {
-                return Err(invalid(
-                    source,
-                    &field,
-                    "duplicate flag name",
-                    Some(value.span()),
-                ));
-            }
-            if folio_profiles::resolve_user_flags(std::slice::from_ref(&definition), 31).is_err() {
-                return Err(invalid(
-                    source,
-                    &field,
-                    "invalid flag bit or declaration scopes",
-                    Some(value.span()),
-                ));
-            }
             fields.insert(field, span(source, value.span()));
-            Ok(definition)
+            match value.into_inner() {
+                RawUserFlag::Name(name) => UserFlag::from(name),
+                RawUserFlag::Definition(definition) => definition,
+            }
         })
-        .collect::<Result<Vec<_>, ManifestError>>()?;
-    folio_profiles::resolve_user_flags(&user_flags, 31).map_err(|_cause| {
-        invalid(
-            source,
-            "languages.papyrus.user-flags",
-            "flag names and bits must be unique and fit the target",
-            None,
-        )
-    })?;
-    Ok(user_flags)
+        .collect::<Vec<_>>();
+    dialect
+        .resolve_user_flags(&flags, maximum_bit)
+        .map_err(|error| {
+            let field = format!("languages.papyrus.user-flags[{}]", error.index);
+            let range = fields.get(&field).map(|span| span.start..span.end);
+            invalid(source, &field, error.reason, range)
+        })
 }
 
-/// Parse and validate manifest emit while preserving field spans.
-fn parse_emit(
+/// PEX is the sole artifact format supported by the manifest.
+fn validate_emit(
     source: &str,
     values: Spanned<Vec<Spanned<String>>>,
     fields: &mut BTreeMap<String, SourceSpan>,
-) -> Result<Vec<String>, ManifestError> {
-    let emit = values
-        .into_inner()
-        .into_iter()
-        .enumerate()
-        .map(|(index, value)| {
-            let field = format!("build.emit[{index}]");
-            if value.get_ref() != "pex" {
-                return Err(invalid(
-                    source,
-                    &field,
-                    "only pex is supported",
-                    Some(value.span()),
-                ));
-            }
-            fields.insert(field, span(source, value.span()));
-            Ok(value.into_inner())
-        })
-        .collect::<Result<Vec<_>, ManifestError>>()?;
-    Ok(emit)
+) -> Result<(), ManifestError> {
+    for (index, value) in values.into_inner().into_iter().enumerate() {
+        let field = format!("build.emit[{index}]");
+        if value.get_ref() != "pex" {
+            return Err(invalid(
+                source,
+                &field,
+                "only pex is supported",
+                Some(value.span()),
+            ));
+        }
+        fields.insert(field, span(source, value.span()));
+    }
+    Ok(())
 }
 
 /// Parse and validate manifest dependencies while preserving field spans.
@@ -618,7 +582,7 @@ pub fn validate_repo_key(key: &str) -> Result<(), &'static str> {
 fn invalid(
     source: &str,
     field: &str,
-    reason: &'static str,
+    reason: impl Into<String>,
     span: Option<Range<usize>>,
 ) -> ManifestError {
     ManifestError {
@@ -626,7 +590,7 @@ fn invalid(
         span,
         kind: ManifestErrorKind::InvalidValue {
             field: field.to_owned(),
-            reason,
+            reason: reason.into(),
         },
     }
 }

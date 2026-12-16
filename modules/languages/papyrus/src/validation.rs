@@ -2,10 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use folio_profiles::{FlagScope, UserFlag};
+use folio_profiles::{FlagScope, PapyrusDialect, UserFlag};
 use folio_source::TextRange;
 
-use crate::{Declaration, FunctionAst, Parse, SyntaxKind, SyntaxNode, declarations};
+use crate::{
+    Declaration, FunctionAst, Parse, SyntaxKind, SyntaxNode, declaration_initializer, declarations,
+};
 
 /// A source contract violation; adapters attach file identity and render the message.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +45,11 @@ pub fn validate_declarations(
         .map(|item| (item.range.start, item.declaration))
         .collect::<BTreeMap<_, _>>();
     let conditional = summaries.values().any(|decl| matches!(decl, Declaration::Script { flags, .. } if flags.iter().any(|flag| flag.eq_ignore_ascii_case("conditional"))));
+    let rules = FlagRules {
+        dialect: parse.dialect,
+        user_flags,
+        conditional_owner: conditional,
+    };
     let mut out = Vec::new();
     for node in root.descendants() {
         if !matches!(
@@ -67,15 +74,7 @@ pub fn validate_declarations(
                 continue;
             }
             if let Some((_, _, flags)) = crate::typed_member(&node) {
-                check_flags(
-                    &node,
-                    &flags,
-                    None,
-                    false,
-                    conditional,
-                    user_flags,
-                    &mut out,
-                );
+                rules.check(&node, &flags, None, false, &mut out);
             }
             continue;
         }
@@ -94,26 +93,26 @@ pub fn validate_declarations(
                 (modifiers, FlagScope::Function, false)
             },
             Declaration::State { flags, .. } => {
-                check_flags(&node, flags, None, false, conditional, user_flags, &mut out);
+                rules.check(&node, flags, None, false, &mut out);
                 continue;
             },
             Declaration::Import { .. } => continue,
         };
-        check_flags(
-            &node,
-            flags,
-            Some(scope),
-            auto,
-            conditional,
-            user_flags,
-            &mut out,
-        );
+        rules.check(&node, flags, Some(scope), auto, &mut out);
         match declaration {
-            Declaration::Property { ty, flags, .. } => check_property(&node, ty, flags, &mut out),
+            Declaration::Property { ty, flags, .. } => {
+                check_property(&node, ty, flags, parse.dialect, &mut out);
+            },
             Declaration::Variable { ty, .. } => {
-                if let Some(value) = initializer(&node) {
+                if let Some(value) = declaration_initializer(&node) {
                     if is_constant_literal(&value) {
-                        check_constant_type(&value, ty, "semantic.initializer-type", &mut out);
+                        check_constant_type(
+                            &value,
+                            ty,
+                            parse.dialect,
+                            "semantic.initializer-type",
+                            &mut out,
+                        );
                     } else {
                         issue(
                             &mut out,
@@ -125,7 +124,7 @@ pub fn validate_declarations(
                 }
             },
             Declaration::Function { .. } | Declaration::Event { .. } => {
-                check_parameters(&node, &mut out);
+                check_parameters(&node, parse.dialect, &mut out);
             },
             _ => {},
         }
@@ -134,102 +133,102 @@ pub fn validate_declarations(
     out
 }
 
-fn check_flags(
-    node: &SyntaxNode,
-    flags: &[String],
-    scope: Option<FlagScope>,
-    auto: bool,
+struct FlagRules<'a> {
+    dialect: PapyrusDialect,
+    user_flags: Option<&'a [UserFlag]>,
     conditional_owner: bool,
-    user_flags: Option<&[UserFlag]>,
-    out: &mut Vec<DeclarationIssue>,
-) {
-    let mut seen = BTreeSet::new();
-    for flag in flags {
-        let flag = flag.to_ascii_lowercase();
-        if !seen.insert(flag.clone()) {
-            issue(
-                out,
-                node,
-                "semantic.duplicate-flag",
-                format!("duplicate modifier or flag {flag}"),
-            );
-            continue;
-        }
-        let standard = match flag.as_str() {
-            "auto" => Some(
-                node.kind() == SyntaxKind::PropertyDecl || node.kind() == SyntaxKind::StateDecl,
-            ),
-            "autoreadonly" => Some(node.kind() == SyntaxKind::PropertyDecl),
-            "global" => Some(
-                node.kind() == SyntaxKind::FunctionDecl
-                    && !node.ancestors().any(|parent| {
-                        matches!(
-                            parent.kind(),
-                            SyntaxKind::StateDecl | SyntaxKind::PropertyDecl
-                        )
-                    }),
-            ),
-            "native" => Some(matches!(
-                node.kind(),
-                SyntaxKind::FunctionDecl | SyntaxKind::EventDecl
-            )),
-            "hidden" => Some(matches!(
-                scope,
-                Some(FlagScope::Script | FlagScope::Property)
-            )),
-            "conditional" => Some(
-                matches!(scope, Some(FlagScope::Script | FlagScope::Variable))
-                    || (scope == Some(FlagScope::Property) && auto),
-            ),
-            _ => None,
-        };
-        let allowed = standard.unwrap_or_else(|| {
-            let Some(scope) = scope else {
-                return false;
-            };
-            match user_flags {
-                None => !folio_profiles::is_skyrim_keyword(&flag),
-                Some(definitions) => definitions
-                    .iter()
-                    .find(|definition| definition.name.eq_ignore_ascii_case(&flag))
-                    .is_some_and(|definition| {
-                        definition.applies_to(scope)
-                            || (scope == FlagScope::Property
-                                && auto
-                                && definition.applies_to(FlagScope::Variable))
-                    }),
+}
+
+impl FlagRules<'_> {
+    fn check(
+        &self,
+        node: &SyntaxNode,
+        flags: &[String],
+        scope: Option<FlagScope>,
+        auto: bool,
+        out: &mut Vec<DeclarationIssue>,
+    ) {
+        let mut seen = BTreeSet::new();
+        // Declaration summaries already canonicalize modifiers and flag names.
+        for flag in flags {
+            if !seen.insert(flag) {
+                issue(
+                    out,
+                    node,
+                    "semantic.duplicate-flag",
+                    format!("duplicate modifier or flag {flag}"),
+                );
+                continue;
             }
-        });
-        if !allowed {
-            let unknown = standard.is_none()
-                && scope.is_some()
-                && user_flags.is_some_and(|definitions| {
-                    !definitions
-                        .iter()
-                        .any(|definition| definition.name.eq_ignore_ascii_case(&flag))
-                });
-            issue(
-                out,
-                node,
-                if unknown {
-                    "semantic.unknown-flag"
-                } else {
-                    "semantic.flag-scope"
+            let allowed = match flag.as_str() {
+                "auto" => matches!(
+                    node.kind(),
+                    SyntaxKind::PropertyDecl | SyntaxKind::StateDecl
+                ),
+                "autoreadonly" => node.kind() == SyntaxKind::PropertyDecl,
+                "global" => {
+                    node.kind() == SyntaxKind::FunctionDecl
+                        && !node.ancestors().any(|parent| {
+                            matches!(
+                                parent.kind(),
+                                SyntaxKind::StateDecl | SyntaxKind::PropertyDecl
+                            )
+                        })
                 },
-                format!("flag {flag} is not allowed on this declaration"),
-            );
-        } else if flag == "conditional" && scope != Some(FlagScope::Script) && !conditional_owner {
-            issue(
-                out,
-                node,
-                "semantic.conditional-owner",
-                "Conditional storage requires a Conditional script",
-            );
+                "native" => matches!(
+                    node.kind(),
+                    SyntaxKind::FunctionDecl | SyntaxKind::EventDecl
+                ),
+                _ => match (scope, self.metadata_scopes(flag)) {
+                    (None, _) => false,
+                    (Some(site), Some(scopes)) => site.accepts(scopes, auto),
+                    (Some(_), None) if self.user_flags.is_none() => {
+                        self.dialect.is_identifier(flag)
+                    },
+                    (Some(_), None) => {
+                        issue(
+                            out,
+                            node,
+                            "semantic.unknown-flag",
+                            format!("unknown flag {flag}"),
+                        );
+                        continue;
+                    },
+                },
+            };
+            if !allowed {
+                issue(
+                    out,
+                    node,
+                    "semantic.flag-scope",
+                    format!("flag {flag} is not allowed on this declaration"),
+                );
+            } else if flag == "conditional"
+                && scope != Some(FlagScope::Script)
+                && !self.conditional_owner
+            {
+                issue(
+                    out,
+                    node,
+                    "semantic.conditional-owner",
+                    "Conditional storage requires a Conditional script",
+                );
+            }
         }
+    }
+
+    fn metadata_scopes(&self, name: &str) -> Option<&[FlagScope]> {
+        if let Some(flag) = self.dialect.standard_flag(name) {
+            return Some(flag.scopes);
+        }
+        self.user_flags?
+            .iter()
+            .find(|flag| flag.name.eq_ignore_ascii_case(name))
+            .map(|flag| flag.scopes.as_slice())
     }
 }
 
-fn check_parameters(node: &SyntaxNode, out: &mut Vec<DeclarationIssue>) {
+fn check_parameters(node: &SyntaxNode, dialect: PapyrusDialect, out: &mut Vec<DeclarationIssue>) {
     let Some(parameters) = node
         .children()
         .find(|child| child.kind() == SyntaxKind::ParameterList)
@@ -241,7 +240,7 @@ fn check_parameters(node: &SyntaxNode, out: &mut Vec<DeclarationIssue>) {
         .children()
         .filter(|child| child.kind() == SyntaxKind::Parameter)
     {
-        if let Some(value) = initializer(&parameter) {
+        if let Some(value) = declaration_initializer(&parameter) {
             if !is_constant_literal(&value) {
                 issue(
                     out,
@@ -254,13 +253,19 @@ fn check_parameters(node: &SyntaxNode, out: &mut Vec<DeclarationIssue>) {
                 .find(|child| child.kind() == SyntaxKind::TypeRef)
                 .map(|node| crate::ast::type_text(&node))
             {
-                check_constant_type(&value, &ty, "semantic.parameter-default", out);
+                check_constant_type(&value, &ty, dialect, "semantic.parameter-default", out);
             }
         }
     }
 }
 
-fn check_property(node: &SyntaxNode, ty: &str, flags: &[String], out: &mut Vec<DeclarationIssue>) {
+fn check_property(
+    node: &SyntaxNode,
+    ty: &str,
+    flags: &[String],
+    dialect: PapyrusDialect,
+    out: &mut Vec<DeclarationIssue>,
+) {
     let auto = flags.iter().any(|flag| flag.eq_ignore_ascii_case("auto"));
     let readonly = flags
         .iter()
@@ -273,7 +278,7 @@ fn check_property(node: &SyntaxNode, ty: &str, flags: &[String], out: &mut Vec<D
             "Auto and AutoReadOnly are mutually exclusive",
         );
     }
-    let value = initializer(node);
+    let value = declaration_initializer(node);
     if readonly && value.is_none() {
         issue(
             out,
@@ -291,7 +296,7 @@ fn check_property(node: &SyntaxNode, ty: &str, flags: &[String], out: &mut Vec<D
                 "only generated properties accept literal initializers",
             );
         } else {
-            check_constant_type(&value, ty, "semantic.initializer-type", out);
+            check_constant_type(&value, ty, dialect, "semantic.initializer-type", out);
         }
     }
     if auto || readonly {
@@ -353,21 +358,15 @@ fn check_property(node: &SyntaxNode, ty: &str, flags: &[String], out: &mut Vec<D
     }
 }
 
-fn initializer(node: &SyntaxNode) -> Option<SyntaxNode> {
-    node.children_with_tokens()
-        .skip_while(|item| item.kind() != SyntaxKind::Equals)
-        .skip(1)
-        .find_map(rowan::NodeOrToken::into_node)
-}
-
 fn check_constant_type(
     node: &SyntaxNode,
     ty: &str,
+    dialect: PapyrusDialect,
     code: &'static str,
     out: &mut Vec<DeclarationIssue>,
 ) {
     let valid = crate::constant_literal_text(node)
-        .is_some_and(|text| crate::constant_literal_matches_type(&text, ty));
+        .is_some_and(|text| crate::constant_literal_matches_type(&text, ty, dialect));
     if !valid {
         issue(
             out,

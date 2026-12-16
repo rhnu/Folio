@@ -1,8 +1,48 @@
 use super::*;
 
+const OPTIONS: GenerationOptions<'static> = GenerationOptions {
+    source: "fixture",
+    dialect: PapyrusDialect::Skyrim,
+};
+
+#[test]
+fn staged_folders_preserve_source_paths_without_qualifying_names() {
+    let input = SourceInput {
+        path: "vendor/SDK/API.psc",
+        text: "ScriptName Api\nActor[] Function FindActors() Native Global\n",
+    };
+    let bundle = generate(OPTIONS, &[input]).unwrap();
+    assert_eq!(bundle.profile, OPTIONS.dialect.declaration_profile());
+    let api = &bundle.scripts[0];
+    assert_eq!(api.name, "Api");
+    assert_eq!(api.source.as_ref().unwrap().path, input.path);
+    assert_eq!(api.members[0].ty(), Some("Actor[]"));
+    assert!(api.members[0].is_native() && api.members[0].is_global());
+    let duplicate = SourceInput {
+        path: "other/Api.psc",
+        text: "ScriptName API\n",
+    };
+    assert!(generate(OPTIONS, &[input, duplicate]).is_err());
+}
+
+#[test]
+fn native_accessors_preserve_independent_read_and_write_permissions() {
+    let bundle = generate(
+        OPTIONS,
+        &[SourceInput {
+            path: "Demo.psc",
+            text: "ScriptName Demo\nInt Property Count\nInt Function Get() Native\nEndProperty\nInt Property Update\nFunction Set(Int value) Native\nEndProperty\n",
+        }],
+    )
+    .unwrap();
+    let members = &bundle.scripts[0].members;
+    assert!(members[0].is_readable() && !members[0].is_writable());
+    assert!(!members[1].is_readable() && members[1].is_writable());
+}
+
 #[test]
 fn generation_preserves_full_width_mask_literals() {
-    let bundle = generate(GenerationOptions { source: "fixture" }, &[SourceInput {
+    let bundle = generate(OPTIONS, &[SourceInput {
         path: "Masks.psc",
         text: "ScriptName Masks\nInt Property HighBit = 0x80000000 AutoReadOnly\nFunction Take(Int mask = 0xFFFFFFFF) Native\n",
     }]).unwrap();
@@ -16,7 +56,7 @@ fn generation_preserves_full_width_mask_literals() {
 
 #[test]
 fn generation_preserves_nontrailing_defaults_and_required_parameters() {
-    let bundle = generate(GenerationOptions { source: "fixture" }, &[SourceInput {
+    let bundle = generate(OPTIONS, &[SourceInput {
         path: "Demo.psc",
         text: "ScriptName Demo\nFunction Travel(Int destination = -1, Demo driver) Native\nEvent Arrived(Int destination = -1, Demo driver)\nEndEvent\nState Busy\nFunction Travel(Int destination = -1, Demo driver)\nEndFunction\nEndState\n",
     }]).unwrap();
@@ -47,7 +87,7 @@ fn declaration_generation_rejects_invalid_headers_and_constants() {
     ] {
         assert!(
             generate(
-                GenerationOptions { source: "fixture" },
+                OPTIONS,
                 &[SourceInput {
                     path: "Demo.psc",
                     text,
@@ -61,7 +101,7 @@ fn declaration_generation_rejects_invalid_headers_and_constants() {
 
 #[test]
 fn declaration_generation_normalizes_signed_constants_without_compiling_bodies() {
-    let bundle = generate(GenerationOptions { source: "fixture" }, &[SourceInput {
+    let bundle = generate(OPTIONS, &[SourceInput {
         path: "Demo.psc",
         text: "Scriptname Demo\nInt value = - 0x10\nFunction F()\n MissingRuntimeApi()\nEndFunction\n",
     }]).unwrap();
@@ -81,7 +121,7 @@ mod pex;
 
 #[test]
 fn generation_keeps_docs_for_scripts_and_members() {
-    let bundle = generate(GenerationOptions { source: "fixture" }, &[SourceInput {
+    let bundle = generate(OPTIONS, &[SourceInput {
         path: "Demo.psc",
         text: "ScriptName Demo\n{ Script docs }\nInt Property Value Auto\n{ Property docs }\nFunction Run() Native\n{ Callable docs }\nAuto State Busy\n; State section\nEvent OnInit()\n{ Event docs }\nEndEvent\nEndState\n",
     }]).unwrap();

@@ -9,10 +9,11 @@ use std::{
     time::Instant,
 };
 
-use folio_build::{ProjectAnalysis, ProjectAnalysisView};
+use folio_build::ProjectAnalysisView;
 use folio_ide::{Documents, PositionEncoding};
+use folio_papyrus::PapyrusDialect;
 use folio_project_model::Metadata;
-use folio_project_resolve::{LoadedProject, io::FolioHome};
+use folio_project_resolve::io::FolioHome;
 use folio_source::FileId;
 use serde_json::{Value, json};
 
@@ -25,7 +26,6 @@ mod capabilities;
 mod diagnostics;
 mod editor;
 mod loading;
-mod overlays;
 mod presentation;
 mod project;
 mod requests;
@@ -39,17 +39,14 @@ pub(super) struct Server {
     manifest_path: Option<PathBuf>,
     output: Output,
     documents: Documents,
-    projected_inputs: Option<Arc<LoadedProject>>,
+    project: Option<project::EditorProject>,
+    format_dialect: Option<PapyrusDialect>,
     loader: Option<loading::Loader>,
     loading: bool,
     reload: scheduling::ReloadSchedule,
     queries: scheduling::QueryPool,
     completions: editor::CompletionCache,
     deferred: VecDeque<editor::DeferredQuery>,
-    view: Option<Arc<ProjectAnalysisView>>,
-    ide: Option<folio_ide::IdeSnapshot>,
-    metadata: Option<Arc<Metadata>>,
-    paths: BTreeMap<PathBuf, FileId>,
     published: BTreeSet<String>,
     diagnostics: BTreeMap<String, Vec<Value>>,
     watchers: Option<Value>,
@@ -78,17 +75,14 @@ impl Server {
             manifest_path,
             output,
             documents: Documents::default(),
-            projected_inputs: None,
+            project: None,
+            format_dialect: None,
             loader: None,
             loading: false,
             reload: scheduling::ReloadSchedule::default(),
             queries: scheduling::QueryPool::new(),
             completions: editor::CompletionCache::default(),
             deferred: VecDeque::new(),
-            view: None,
-            ide: None,
-            metadata: None,
-            paths: BTreeMap::new(),
             published: BTreeSet::new(),
             diagnostics: BTreeMap::new(),
             watchers: None,

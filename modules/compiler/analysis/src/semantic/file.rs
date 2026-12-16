@@ -164,7 +164,7 @@ fn accessor_member(
             .map(|parameter| {
                 (
                     parameter.name,
-                    Type::from_spelling(&parameter.ty),
+                    Type::from_spelling(&parameter.ty, script.dialect),
                     parameter
                         .default
                         .clone()

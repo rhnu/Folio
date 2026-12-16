@@ -19,7 +19,7 @@ pub enum DeclarationFormat {
 #[derive(Debug)]
 pub enum DecodeError {
     Syntax(serde_json::Error),
-    Binary(String),
+    Binary(Box<dyn std::error::Error + Send + Sync>),
     UnsupportedSchema(u32),
     Invalid { field: String, reason: &'static str },
 }
@@ -37,7 +37,15 @@ impl std::fmt::Display for DecodeError {
     }
 }
 
-impl std::error::Error for DecodeError {}
+impl std::error::Error for DecodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Syntax(error) => Some(error),
+            Self::Binary(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 /// Detect the carrier from bytes and apply the same declaration validator.
 ///
@@ -62,7 +70,7 @@ pub fn decode(input: &[u8]) -> Result<DeclarationBundle, DecodeError> {
     Ok(bundle)
 }
 
-/// Encode an already validated declaration model in either supported carrier.
+/// Validate and encode a declaration model in either supported carrier.
 ///
 /// # Errors
 /// Returns an error if validation, serialization, compression, or carrier size checks fail.
@@ -71,9 +79,6 @@ pub fn encode(
     format: DeclarationFormat,
 ) -> Result<Vec<u8>, DecodeError> {
     validate(bundle)?;
-    let mut upgraded = bundle.clone();
-    upgraded.schema = SCHEMA_VERSION;
-    let bundle = &upgraded;
     let bytes = match format {
         DeclarationFormat::Json => {
             serde_json::to_vec_pretty(bundle).map_err(DecodeError::Syntax)?
@@ -118,7 +123,7 @@ fn decode_binary(input: &[u8]) -> Result<DeclarationBundle, DecodeError> {
         return Err(binary("truncated header"));
     }
     let schema = u32::from_le_bytes(input[8..12].try_into().expect("header checked"));
-    if !matches!(schema, 1 | SCHEMA_VERSION) {
+    if schema != SCHEMA_VERSION {
         return Err(DecodeError::UnsupportedSchema(schema));
     }
     let raw_len = u64::from_le_bytes(input[12..20].try_into().expect("header checked"));
@@ -152,15 +157,15 @@ fn decode_binary(input: &[u8]) -> Result<DeclarationBundle, DecodeError> {
     if blake3::hash(&payload).as_bytes() != &input[28..60] {
         return Err(binary("payload digest mismatch"));
     }
-    let bundle = wire::decode(&payload, schema)?;
+    let bundle = wire::decode(&payload)?;
     if bundle.schema != schema {
         return Err(binary("payload/header schema mismatch"));
     }
     Ok(bundle)
 }
 
-pub(crate) fn binary(error: impl std::fmt::Display) -> DecodeError {
-    DecodeError::Binary(error.to_string())
+pub(crate) fn binary(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> DecodeError {
+    DecodeError::Binary(error.into())
 }
 
 #[cfg(test)]

@@ -131,7 +131,9 @@ fn hierarchy_uses_the_selected_whole_script_and_root_source_precedence() {
     host.set_external_declarations(vec![DeclarationBundle {
         format: folio_format_declarations::FORMAT.into(),
         schema: folio_format_declarations::SCHEMA_VERSION,
-        profile: folio_format_declarations::PROFILE.into(),
+        profile: folio_papyrus::PapyrusDialect::Skyrim
+            .declaration_profile()
+            .into(),
         origin: Origin {
             source: "Synthetic".into(),
             input_digest: None,

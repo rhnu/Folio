@@ -76,23 +76,28 @@ fn duplicate_project_source_keeps_previous_generation() {
 fn cached_projection_keeps_source_edits_and_language_policy_current() {
     let mut loaded = support::fixture("Scriptname Root\n", "Root");
     support::add_declarations(&mut loaded, "api", support::declarations());
-    let mut metadata = support::resolve(&loaded);
     let mut service = ProjectAnalysis::new();
-    let first = service.sync_project(&loaded, &metadata).unwrap();
+    let first = service.sync_project(&support::resolve(&loaded)).unwrap();
+    let first = first.view();
     let file = first.analysis.file_ids().next().unwrap();
     loaded.source_inputs[0].text = Arc::from("Scriptname Other\n");
-    loaded.root.manifest.user_flags.push("Custom".into());
-    metadata.fill_missing_arguments = true;
-    let edited = service.sync_project(&loaded, &metadata).unwrap();
+    loaded.root.manifest.compilation.fill_missing_arguments = true;
+    let mut flag = folio_profiles::UserFlag::from("Custom");
+    flag.bit = Some(2);
+    loaded
+        .root
+        .manifest
+        .compilation
+        .user_flags
+        .push(flag.clone());
+    let edited = service.sync_project(&support::resolve(&loaded)).unwrap();
+    let edited = edited.view();
     assert!(
         matches!(edited.issues.as_slice(), [SourceIssue::NameMismatch { declared, .. }] if declared == "Other")
     );
     assert_eq!(edited.analysis.revision(file), Some(Revision(2)));
     assert!(edited.analysis.fill_missing_arguments());
-    assert_eq!(
-        edited.analysis.user_flags(),
-        &[folio_profiles::UserFlag::from("Custom")]
-    );
+    assert_eq!(edited.analysis.user_flags(), &[flag]);
     assert_eq!(first.analysis.text(file), Some("Scriptname Root\n"));
 }
 
@@ -100,9 +105,9 @@ fn cached_projection_keeps_source_edits_and_language_policy_current() {
 fn projection_refreshes_replaced_declaration_content_and_root_selection() {
     let mut loaded = support::fixture("Scriptname Root\n", "Root");
     support::add_declarations(&mut loaded, "api", support::declarations());
-    let metadata = support::resolve(&loaded);
     let mut service = ProjectAnalysis::new();
-    let first = service.sync_project(&loaded, &metadata).unwrap();
+    let first = service.sync_project(&support::resolve(&loaded)).unwrap();
+    let first = first.view();
     // Documentation can change without changing semantic provider identity.
     let bundle = Arc::make_mut(loaded.declaration_bundles.get_mut("dependency:0").unwrap());
     bundle
@@ -111,7 +116,8 @@ fn projection_refreshes_replaced_declaration_content_and_root_selection() {
         .find(|script| script.name == "Actor")
         .unwrap()
         .documentation = Some("Updated API".into());
-    let updated = service.sync_project(&loaded, &metadata).unwrap();
+    let updated = service.sync_project(&support::resolve(&loaded)).unwrap();
+    let updated = updated.view();
     let actor = updated
         .analysis
         .external_declarations()
@@ -134,8 +140,8 @@ fn projection_refreshes_replaced_declaration_content_and_root_selection() {
     loaded.root.source_files[0].script_candidate = "Actor".into();
     loaded.source_inputs[0].script_candidate = "Actor".into();
     loaded.source_inputs[0].text = Arc::from("Scriptname Actor\n");
-    let metadata = support::resolve(&loaded);
-    let selected = service.sync_project(&loaded, &metadata).unwrap();
+    let selected = service.sync_project(&support::resolve(&loaded)).unwrap();
+    let selected = selected.view();
     assert!(
         selected
             .analysis
@@ -153,12 +159,12 @@ fn projection_refreshes_replaced_declaration_content_and_root_selection() {
 #[test]
 fn cached_projection_rejects_missing_selected_source_without_removing_previous_file() {
     let mut loaded = support::fixture("Scriptname Root\n", "Root");
-    let metadata = support::resolve(&loaded);
     let mut service = ProjectAnalysis::new();
-    let first = service.sync_project(&loaded, &metadata).unwrap();
+    let first = service.sync_project(&support::resolve(&loaded)).unwrap();
+    let first = first.view();
     loaded.source_inputs.clear();
     assert!(matches!(
-        service.sync_project(&loaded, &metadata),
+        service.sync_project(&support::resolve(&loaded)),
         Err(ProjectionError::MissingSelectedProvider)
     ));
     assert_eq!(
@@ -168,30 +174,35 @@ fn cached_projection_rejects_missing_selected_source_without_removing_previous_f
 }
 
 #[test]
-fn cached_projection_refreshes_changed_dependency_mapping_with_unchanged_metadata_and_bundles() {
-    for change_identity in [false, true] {
-        let mut loaded = support::fixture("Scriptname Root\n", "Root");
-        support::add_declarations(&mut loaded, "api", support::declarations());
-        let metadata = support::resolve(&loaded);
-        let mut service = ProjectAnalysis::new();
-        let first = service.sync_project(&loaded, &metadata).unwrap();
-        assert!(first.analysis.external_script("Actor").is_some());
-        if change_identity {
-            let SourceId::Dependency { digest, .. } = &mut loaded.dependencies[0].source_id else {
-                panic!("fixture dependency must have a declaration identity");
-            };
-            *digest = "changed-identity".into();
-        } else {
-            loaded.dependencies[0].source_key = "unmapped-dependency".into();
-        }
-        // A fresh projection cannot associate the stale provider selection with this mapping.
-        let fresh = selected_inputs(&loaded, &metadata).unwrap();
-        assert_eq!(
-            fresh.declarations,
-            [] as [folio_format_declarations::DeclarationBundle; 0]
-        );
-        let changed = service.sync_project(&loaded, &metadata).unwrap();
-        assert_eq!(changed.analysis.external_declarations(), []);
-        assert!(first.analysis.external_script("Actor").is_some());
-    }
+fn missing_selected_dependency_does_not_publish_an_empty_api() {
+    let mut loaded = support::fixture("Scriptname Root\n", "Root");
+    support::add_declarations(&mut loaded, "api", support::declarations());
+    let mut service = ProjectAnalysis::new();
+    let original = service.sync_project(&support::resolve(&loaded)).unwrap();
+    loaded.dependencies[0].source_key = "unmapped-dependency".into();
+    let changed = loaded.resolve().unwrap();
+    assert!(matches!(
+        service.sync_project(&changed),
+        Err(ProjectionError::MissingDeclaration(_))
+    ));
+    assert_eq!(
+        service.analysis.view().generation(),
+        original.view().analysis.generation()
+    );
+    assert!(original.view().analysis.external_script("Actor").is_some());
+}
+
+#[test]
+fn changing_only_artifact_options_reuses_analysis_but_preserves_both_contexts() {
+    let mut loaded = support::fixture("Scriptname Root\n", "Root");
+    let mut service = ProjectAnalysis::new();
+    let original = service.sync_project(&support::resolve(&loaded)).unwrap();
+    loaded.root.manifest.compilation.build.debug_info = false;
+    let updated = service.sync_project(&support::resolve(&loaded)).unwrap();
+    assert_eq!(
+        original.view().analysis.generation(),
+        updated.view().analysis.generation()
+    );
+    assert!(original.project().context().build.debug_info);
+    assert!(!updated.project().context().build.debug_info);
 }

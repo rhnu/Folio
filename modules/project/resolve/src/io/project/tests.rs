@@ -1,16 +1,18 @@
-use folio_project_model::{LoadedDependency, LoadedRoot};
-use folio_project_resolve::io::{FolioHome, WatchPlan};
+use folio_project_model::{DeclarationLocation, DeclaredScript, LoadedDependency, LoadedRoot};
 
-use super::*;
-use crate::server::presentation;
+use super::{
+    super::{FolioHome, WatchPlan},
+    *,
+};
 
 fn project() -> LoadedProject {
-    let manifest=folio_project_resolve::manifest::parse("folio.toml",
+    let manifest=crate::manifest::parse("folio.toml",
         "[package]\nname='demo'\nversion='0.1.0'\n[languages.papyrus]\ndialect='skyrim'\nextensions=['psc']\n[build]\ntarget='skyrim-se'\nprofile='dev'\nemit=['pex']\n[[dependencies]]\nname='api'\nkind='psc'\npath='../api'\nencoding='windows1252'\n").unwrap();
     let source = "ScriptName External\nString Function Run() Native\n{Original documentation.}\n";
     let bundle = generate(
         GenerationOptions {
             source: "dependency/0",
+            dialect: manifest.compilation.dialect,
         },
         &[SourceInput {
             path: "External.psc",
@@ -72,14 +74,16 @@ fn project() -> LoadedProject {
 
 #[test]
 fn dependency_buffers_update_docs_and_navigation_without_compiling_bodies() {
-    let mut loaded = project();
+    let loaded = project();
     let original_id = loaded.dependencies[0].source_id.clone();
     let path = PathBuf::from("D:/synthetic/api/External.psc");
     let text = Arc::<str>::from(
         "; unsaved\nScriptName External\nString Function Run() Native\n{New café documentation.}\n",
     );
     let buffers = BTreeMap::from([(path.clone(), Arc::clone(&text))]);
-    assert!(apply_dependency_overlays(&mut loaded, &buffers).unwrap());
+    let disk = loaded.resolve().unwrap();
+    let revision = disk.with_overlays(buffers).unwrap();
+    let loaded = revision.loaded();
     assert_eq!(loaded.dependencies[0].source_id, original_id);
     assert_eq!(loaded.dependencies[0].scripts[0].location.line, Some(2));
     assert_eq!(
@@ -89,34 +93,96 @@ fn dependency_buffers_update_docs_and_navigation_without_compiling_bodies() {
         Some("New café documentation.")
     );
     assert!(loaded.source_inputs.is_empty());
-    let metadata = folio_project_resolve::resolve(&loaded.root, &loaded.dependencies).unwrap();
-    let (selected_path, selected_text) =
-        presentation::external_source(&metadata, &loaded, "External", &buffers).unwrap();
+    let (selected_path, selected_text) = revision.declaration_source("External").unwrap().unwrap();
+    let original = disk.declaration_source("External").unwrap().unwrap();
+    assert!(original.1.contains("Original documentation"));
     assert_eq!(selected_path, path);
-    assert_eq!(selected_text, text.as_ref());
+    assert_eq!(selected_text, text);
 }
 
 #[test]
 fn dependency_signature_edits_change_provider_identity_and_reject_wrong_filenames() {
-    let mut loaded = project();
-    let original_id = loaded.dependencies[0].source_id.clone();
+    let disk = project().resolve().unwrap();
+    let original_id = disk.loaded().dependencies[0].source_id.clone();
     let path = PathBuf::from("D:/synthetic/api/External.psc");
+    let changed = disk
+        .with_overlays(BTreeMap::from([(
+            path.clone(),
+            Arc::from("ScriptName External\nInt Function Run(Int count = 3) Native\n"),
+        )]))
+        .unwrap();
+    assert_ne!(changed.loaded().dependencies[0].source_id, original_id);
     assert!(
-        apply_dependency_overlays(
-            &mut loaded,
-            &BTreeMap::from([(
-                path.clone(),
-                Arc::from("ScriptName External\nInt Function Run(Int count = 3) Native\n")
-            )])
-        )
-        .unwrap()
+        disk.with_overlays(BTreeMap::from([(path, Arc::from("ScriptName Wrong\n"))]))
+            .is_err()
     );
-    assert_ne!(loaded.dependencies[0].source_id, original_id);
+    assert_eq!(disk.loaded().dependencies[0].source_id, original_id);
+}
+
+#[test]
+fn root_edits_share_the_disk_selection_until_membership_changes() {
+    let mut loaded = project();
+    loaded.root_key = "D:/workspace/folio.toml".into();
+    let first = "Source/Scripts/Root.psc";
+    let path = PathBuf::from("D:/workspace").join(first);
+    loaded.root.source_files.push(SourceFile {
+        path: first.into(),
+        display_path: first.into(),
+        script_candidate: "Root".into(),
+    });
+    loaded.source_inputs.push(LoadedSourceInput {
+        package_key: loaded.root_key.clone(),
+        display_path: first.into(),
+        canonical_path: path.clone(),
+        text: Arc::from("ScriptName Root\n"),
+        script_candidate: "Root".into(),
+    });
+    let disk = loaded.resolve().unwrap();
+    let changed = disk
+        .with_overlays(BTreeMap::from([(
+            path,
+            Arc::from("ScriptName Root Hidden\n"),
+        )]))
+        .unwrap();
+    let input = &disk.loaded().source_inputs[0];
+    assert_eq!(disk.source_text(input).as_ref(), "ScriptName Root\n");
+    assert_eq!(
+        changed.source_text(input).as_ref(),
+        "ScriptName Root Hidden\n"
+    );
+    assert!(std::ptr::eq(disk.metadata(), changed.metadata()));
+
+    let added = disk
+        .with_overlays(BTreeMap::from([
+            (
+                PathBuf::from("D:/workspace/Source/Scripts/new/Extra.psc"),
+                Arc::from("ScriptName Extra\n"),
+            ),
+            (
+                PathBuf::from("D:/workspace/other/Outside.psc"),
+                Arc::from("ScriptName Outside\n"),
+            ),
+        ]))
+        .unwrap();
     assert!(
-        apply_dependency_overlays(
-            &mut loaded,
-            &BTreeMap::from([(path, Arc::from("ScriptName Wrong\n"))])
-        )
-        .is_err()
+        added
+            .metadata()
+            .scripts
+            .iter()
+            .any(|script| script.script == "extra")
+    );
+    assert!(
+        !added
+            .metadata()
+            .scripts
+            .iter()
+            .any(|script| script.script == "outside")
+    );
+    assert!(
+        !disk
+            .metadata()
+            .scripts
+            .iter()
+            .any(|script| script.script == "extra")
     );
 }

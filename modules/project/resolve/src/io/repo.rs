@@ -60,6 +60,7 @@ impl FolioHome {
         Ok(Self { path })
     }
 
+    #[must_use]
     pub fn repo(&self) -> PathBuf { self.path.join("repo") }
 
     fn contained(&self, path: &Path) -> Result<PathBuf, LoadError> {

@@ -1,7 +1,15 @@
-use folio_analysis::AnalysisHost;
-use folio_build::{ProjectAnalysisView, ProjectSource};
+use std::path::PathBuf;
+
+use folio_build::ProjectAnalysis;
+use folio_format_declarations::DeclarationBundle;
 use folio_papyrus::PapyrusDialect;
-use folio_source::Revision;
+use folio_project_model::{
+    DeclarationLocation, DeclaredScript, LoadedDependency, LoadedRoot, SourceFile, SourceId,
+};
+use folio_project_resolve::{
+    LoadedProject,
+    io::{FolioHome, InputSnapshot, LoadedSourceInput, WatchPlan},
+};
 
 use super::*;
 
@@ -62,44 +70,99 @@ fn only_identical_automatic_requests_are_coalesced() {
 
 const SOURCE: &str = "ScriptName Demo\n{Demo documentation.}\nInt Function Add(Int left, Int right = 2)\n{Adds values.}\n Return left + right\nEndFunction\nInt Function Use()\n Return Add(1)\nEndFunction\n";
 
-fn context() -> QueryContext { context_with(Vec::new()) }
+fn context() -> QueryContext { context_source(SOURCE) }
 
-fn context_with(external: Vec<folio_format_declarations::DeclarationBundle>) -> QueryContext {
-    context_source(SOURCE, external)
-}
+fn context_source(source: &str) -> QueryContext { context_project(source, None, None) }
 
-fn context_source(
+fn context_project(
     source: &str,
-    external: Vec<folio_format_declarations::DeclarationBundle>,
+    api: Option<DeclarationBundle>,
+    psc: Option<&str>,
 ) -> QueryContext {
-    let file = FileId(1);
-    let path = PathBuf::from("D:/synthetic/Demo.psc");
-    let uri = path_to_uri(&path);
-    let mut host = AnalysisHost::new();
-    host.set_external_declarations(external);
-    host.upsert(file, Revision(1), Arc::from(source), PapyrusDialect::Skyrim)
-        .unwrap();
-    let view = ProjectAnalysisView {
-        analysis: host.view(),
-        sources: BTreeMap::from([(
-            file,
-            ProjectSource {
-                package_key: "demo".into(),
-                canonical_path: path.clone(),
+    let mut manifest = String::from(
+        "[package]\nname='demo'\nversion='0.1.0'\n[languages.papyrus]\ndialect='skyrim'\nextensions=['psc']\n[build]\ntarget='skyrim-se'\nprofile='dev'\nemit=['pex']\n",
+    );
+    if api.is_some() {
+        manifest.push_str("\n[[dependencies]]\nname='api'\n");
+        manifest.push_str(if psc.is_some() {
+            "kind='psc'\npath='../api'\n"
+        } else {
+            "kind='decl'\npath='../api.json'\n"
+        });
+    }
+    let manifest = folio_project_resolve::manifest::parse("folio.toml", &manifest).unwrap();
+    let mut loaded = LoadedProject {
+        root_key: "D:/synthetic/src/folio.toml".into(),
+        root: LoadedRoot {
+            source_key: "D:/synthetic/src/folio.toml".into(),
+            source_id: SourceId::Project,
+            manifest,
+            source_files: vec![SourceFile {
+                path: "Demo.psc".into(),
                 display_path: "Demo.psc".into(),
                 script_candidate: "Demo".into(),
-                dialect: PapyrusDialect::Skyrim,
-                text: Arc::from(source),
-            },
-        )]),
-        issues: Vec::new(),
+            }],
+        },
+        source_inputs: vec![LoadedSourceInput {
+            package_key: "D:/synthetic/src/folio.toml".into(),
+            canonical_path: PathBuf::from("D:/synthetic/src/Demo.psc"),
+            display_path: "Demo.psc".into(),
+            script_candidate: "Demo".into(),
+            text: Arc::from(source),
+        }],
+        dependencies: Vec::new(),
+        declaration_bundles: BTreeMap::new(),
+        input_snapshots: Vec::new(),
+        watch_plan: WatchPlan::default(),
+        folio_home: FolioHome {
+            path: PathBuf::from("D:/synthetic/home"),
+        },
     };
+    if let Some(bundle) = api {
+        let spec = &loaded.root.manifest.dependencies[0];
+        let script = &bundle.scripts[0];
+        loaded.dependencies.push(LoadedDependency {
+            source_key: "dependency:0".into(),
+            source_id: SourceId::Dependency {
+                index: 0,
+                kind: spec.kind,
+                path: spec.path.value.clone(),
+                digest: folio_format_declarations::semantic_digest(&bundle),
+            },
+            kind: spec.kind,
+            name: "api".into(),
+            declared_path: spec.path.value.clone(),
+            canonical_path: PathBuf::from("D:/synthetic/api"),
+            declaration: spec.path.span.clone(),
+            profile: bundle.profile.clone(),
+            scripts: vec![DeclaredScript {
+                name: script.name.clone(),
+                location: DeclarationLocation {
+                    carrier_path: spec.path.value.clone(),
+                    script_name: script.name.clone(),
+                    source_path: script.source.as_ref().map(|source| source.path.clone()),
+                    line: script.source.as_ref().map(|source| source.line),
+                    column: script.source.as_ref().map(|source| source.column),
+                },
+            }],
+        });
+        loaded
+            .declaration_bundles
+            .insert("dependency:0".into(), Arc::new(bundle));
+    }
+    if let Some(psc) = psc {
+        loaded.input_snapshots.push(InputSnapshot::File {
+            path: PathBuf::from("D:/synthetic/api/External.psc"),
+            bytes: Arc::from(psc.as_bytes()),
+        });
+    }
+    let snapshot = ProjectAnalysis::new()
+        .sync_project(&loaded.resolve().unwrap())
+        .unwrap();
+    let project = EditorProject::new(&snapshot);
+    let file = *project.documents.paths.values().next().unwrap();
     QueryContext {
-        view: Some(folio_ide::IdeSnapshot::new(Arc::new(view))),
-        metadata: None,
-        loaded: None,
-        paths: BTreeMap::from([(path, file)]),
-        uris: BTreeMap::from([(uri, file)]),
+        project,
         versions: BTreeMap::from([(file, Some(7))]),
         encoding: PositionEncoding::Utf16,
         generation: 4,
@@ -107,14 +170,13 @@ fn context_source(
         markdown: true,
         commands: true,
         virtual_documents: true,
-        overlays: BTreeMap::new(),
         completions: CompletionCache::default(),
     }
 }
 
 fn query(context: &QueryContext, byte: usize) -> Value {
     let position = folio_ide::position(SOURCE, byte, context.encoding).unwrap();
-    json!({"textDocument":{"uri":context.uris.keys().next().unwrap()},
+    json!({"textDocument":{"uri":context.project.documents.uris.keys().next().unwrap()},
         "position":{"line":position.line,"character":position.character}})
 }
 
@@ -178,10 +240,10 @@ fn hover_has_owner_complete_declaration_documentation_and_navigation() {
         )
         .unwrap();
     let text = result["contents"]["value"].as_str().unwrap();
-    assert!(text.starts_with("Demo\n"));
     let mut sections = text.split("\n\n---\n\n");
     let header = sections.next().unwrap();
-    assert!(header.starts_with("Demo\n\n"));
+    assert!(header.starts_with("Demo · demo 0.1.0"));
+    assert!(header.contains("Demo.psc"));
     assert!(header.contains("Int Function Add(Int left, Int right = 2)"));
     assert!(sections.next().unwrap().contains("Adds values."));
     assert!(
@@ -228,7 +290,7 @@ fn virtual_unknown_callable_navigation_uses_exact_generated_member_position() {
             "parameters":[{"name":"value","ty":"Int","default":{"kind":"unknown"}}]
         }]}]
     })).unwrap();
-    let context = context_with(vec![bundle]);
+    let context = context_project(SOURCE, Some(bundle), None);
     let symbol = Symbol::Member {
         script: "External".into(),
         name: "Run".into(),
@@ -256,7 +318,7 @@ fn virtual_unknown_callable_navigation_uses_exact_generated_member_position() {
 #[test]
 fn reference_lens_resolves_to_the_real_call() {
     let context = context();
-    let uri = context.uris.keys().next().unwrap();
+    let uri = context.project.documents.uris.keys().next().unwrap();
     let lenses = context
         .answer(
             "textDocument/codeLens",
@@ -287,8 +349,8 @@ fn reference_lens_resolves_to_the_real_call() {
 #[test]
 fn implementation_lenses_apply_to_scripts_and_instance_callables() {
     let source = "ScriptName Demo\nInt Property Amount Auto\nFunction Utility() Global\nEndFunction\nFunction Run()\nEndFunction\n";
-    let context = context_source(source, Vec::new());
-    let uri = context.uris.keys().next().unwrap();
+    let context = context_source(source);
+    let uri = context.project.documents.uris.keys().next().unwrap();
     let lenses = context
         .answer(
             "textDocument/codeLens",

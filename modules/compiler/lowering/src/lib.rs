@@ -103,7 +103,7 @@ pub fn lower_script(
     user_flags: &[UserFlag],
 ) -> Result<Script, Vec<Diagnostic>> {
     let mut errors = Vec::new();
-    if target.id != TargetProfile::skyrim_se().id {
+    if !target.accepts(source.dialect) {
         errors.push(Diagnostic::new(
             "target.unimplemented",
             Severity::Error,
@@ -119,9 +119,32 @@ pub fn lower_script(
         ));
         return Err(errors);
     };
-    validate_flag_allocations(user_flags, name.span, &mut errors);
+    let definitions = source
+        .dialect
+        .standard_flags()
+        .iter()
+        .map(|flag| UserFlag {
+            name: flag.name.into(),
+            bit: Some(flag.bit),
+            scopes: flag.scopes.to_vec(),
+        })
+        .chain(user_flags.iter().cloned())
+        .collect::<Vec<_>>();
+    let user_flags = definitions.as_slice();
+    let Some(flag_table) = user_flags
+        .iter()
+        .map(|flag| Some((flag.name.clone(), flag.bit?)))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Err(vec![reject(
+            "target.flag-allocation",
+            "user flag lacks an allocated bit",
+            name.span,
+        )]);
+    };
     let mut script = Script {
         target,
+        flag_table,
         name: name.text.clone(),
         parent: source
             .parent
@@ -151,7 +174,7 @@ pub fn lower_script(
         source: name.span,
         decisions: Vec::new(),
     };
-    script.external_slots = external_slots(source);
+    script.external_slots = external_slots(source, &mut errors);
     if source.states.iter().filter(|state| state.auto).count() > 1 {
         errors.push(reject(
             "target.multiple-auto-states",
@@ -200,24 +223,34 @@ fn mir_diagnostic(error: &folio_mir::ValidationError) -> Diagnostic {
 }
 
 /// Project inherited variable identities without emitting parent storage.
-fn external_slots(source: &folio_hir::Script) -> Vec<ExternalSlot> {
+fn external_slots(source: &folio_hir::Script, errors: &mut Vec<Diagnostic>) -> Vec<ExternalSlot> {
     source
         .external_members
         .iter()
         .filter(|member| matches!(member.kind, MemberKind::Variable))
-        .map(|member| ExternalSlot {
-            owner: match &member.symbol {
-                Symbol::Member { script, .. } => script.clone(),
-                _ => String::new(),
-            },
-            name: member_name(&member.symbol).unwrap_or_default().into(),
-            ty: type_name(&member.ty).unwrap_or_else(|| "None".into()),
+        .filter_map(|member| {
+            if let Symbol::Member { script, name } = &member.symbol
+                && let Some(ty) = type_name(&member.ty)
+            {
+                Some(ExternalSlot {
+                    owner: script.clone(),
+                    name: name.clone(),
+                    ty,
+                })
+            } else {
+                errors.push(reject(
+                    "target.invalid-type",
+                    "invalid inherited storage",
+                    member.span,
+                ));
+                None
+            }
         })
         .collect()
 }
 
 mod script;
-use script::{lower_bodies, lower_members, lower_native_members, validate_flag_allocations};
+use script::{lower_bodies, lower_members, lower_native_members};
 
 fn validate_function_shapes(source: &folio_hir::Script, errors: &mut Vec<Diagnostic>) {
     let functions = source
@@ -225,7 +258,11 @@ fn validate_function_shapes(source: &folio_hir::Script, errors: &mut Vec<Diagnos
         .iter()
         .chain(&source.external_members)
         .filter_map(|member| match member.kind {
-            MemberKind::Function { global, .. } => Some((member, global)),
+            MemberKind::Function { global, .. }
+                if !matches!(member.symbol, Symbol::PropertyAccessor { .. }) =>
+            {
+                Some((member, global))
+            },
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -236,11 +273,11 @@ fn validate_function_shapes(source: &folio_hir::Script, errors: &mut Vec<Diagnos
         let Some(name) = member_name(&member.symbol) else {
             continue;
         };
-        let in_state = matches!(member.symbol, Symbol::StateMember { .. });
-        if in_state
-            && (name.eq_ignore_ascii_case("OnBeginState")
-                || name.eq_ignore_ascii_case("OnEndState"))
-            && (!event || member.ty != Type::Void || !member.parameters.is_empty())
+        if matches!(member.symbol, Symbol::PropertyAccessor { .. }) {
+            continue;
+        }
+        if (name.eq_ignore_ascii_case("OnBeginState") || name.eq_ignore_ascii_case("OnEndState"))
+            && (!event || global || member.ty != Type::Void || !member.parameters.is_empty())
         {
             errors.push(reject(
                 "target.state-event-signature",
@@ -256,9 +293,7 @@ fn validate_function_shapes(source: &folio_hir::Script, errors: &mut Vec<Diagnos
                 continue;
             }
             // Only instance functions participate in state dispatch.
-            if (in_state || matches!(other.symbol, Symbol::StateMember { .. }))
-                && (global || other_global)
-            {
+            if global || other_global {
                 continue;
             }
             let same_script = match (&member.symbol, &other.symbol) {
@@ -305,25 +340,29 @@ fn flag_bits(
 ) -> u32 {
     let mut bits = 0u32;
     for flag in flags {
-        let bit = if flag.eq_ignore_ascii_case("hidden") {
-            matches!(scope, FlagScope::Script | FlagScope::Property).then_some(0)
-        } else if flag.eq_ignore_ascii_case("conditional") {
-            matches!(scope, FlagScope::Script | FlagScope::Variable).then_some(1)
-        } else if matches!(
+        if matches!(
             flag.to_ascii_lowercase().as_str(),
             "auto" | "autoreadonly" | "global" | "native"
         ) {
-            None
-        } else {
-            user_flags
-                .iter()
-                .find(|definition| definition.name.eq_ignore_ascii_case(flag))
-                .filter(|definition| definition.scopes.contains(&scope))
-                .and_then(|definition| definition.bit)
+            continue;
+        }
+        let Some(definition) = user_flags
+            .iter()
+            .find(|definition| definition.name.eq_ignore_ascii_case(flag))
+        else {
+            errors.push(reject(
+                "target.unknown-flag",
+                format!("unknown user flag {flag}"),
+                span,
+            ));
+            continue;
         };
-        if let Some(bit) = bit {
-            if bit < 32 {
-                bits |= 1u32 << bit;
+        if definition.applies_to(scope) {
+            if let Some(bit) = definition
+                .bit
+                .and_then(|bit| 1u32.checked_shl(u32::from(bit)))
+            {
+                bits |= bit;
             } else {
                 errors.push(reject(
                     "target.flag-bit",
@@ -331,21 +370,6 @@ fn flag_bits(
                     span,
                 ));
             }
-        } else if !flag.eq_ignore_ascii_case("hidden")
-            && !flag.eq_ignore_ascii_case("conditional")
-            && !user_flags
-                .iter()
-                .any(|definition| definition.name.eq_ignore_ascii_case(flag))
-            && !matches!(
-                flag.to_ascii_lowercase().as_str(),
-                "auto" | "autoreadonly" | "global" | "native"
-            )
-        {
-            errors.push(reject(
-                "target.unknown-flag",
-                format!("unknown user flag {flag}"),
-                span,
-            ));
         }
     }
     bits

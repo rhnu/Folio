@@ -534,6 +534,19 @@ fn accessor_parameters_belong_to_their_property_only() {
             ty,
             span: at(),
         });
+        source.members.push(MemberFact {
+            symbol: accessor.clone(),
+            kind: MemberKind::Function {
+                event: false,
+                global: false,
+                native: false,
+            },
+            ty: Type::Void,
+            parameters: vec![parameter.clone()],
+            flags: vec![],
+            initial_literal: None,
+            span: at(),
+        });
         source.bodies.push(Body {
             symbol: accessor,
             return_type: Type::Void,

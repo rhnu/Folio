@@ -1,9 +1,15 @@
 //! Public crate behavior over in-memory inputs.
-use folio_declaration_tools::{PexInput, extract_pex};
+use folio_declaration_tools::{GenerationError, GenerationOptions, PexInput, extract_pex};
 use folio_format_declarations::{DeclarationFormat, MemberKind, ParameterDefault, decode, encode};
 use folio_format_pex::{
     PexFile, PexFunction, PexHeader, PexObject, PexParameter, PexProperty, PexState, PexValue,
     PexVariable,
+};
+use folio_papyrus::PapyrusDialect;
+
+const OPTIONS: GenerationOptions<'static> = GenerationOptions {
+    source: "binary-mod",
+    dialect: PapyrusDialect::Skyrim,
 };
 
 #[test]
@@ -11,7 +17,7 @@ fn extracts_callable_signature_without_inventing_event_or_defaults() {
     let file = actor_fixture();
     let bytes = file.write_to_vec().unwrap();
     let extracted = extract_pex(
-        "binary-mod",
+        OPTIONS,
         &[PexInput {
             path: "Actor.pex",
             bytes: &bytes,
@@ -76,7 +82,7 @@ fn extracts_callable_signature_without_inventing_event_or_defaults() {
 #[test]
 fn malformed_binary_reports_its_dependency_path() {
     let error = extract_pex(
-        "binary-mod",
+        OPTIONS,
         &[PexInput {
             path: "Broken.pex",
             bytes: &[0, 1, 2],
@@ -84,7 +90,7 @@ fn malformed_binary_reports_its_dependency_path() {
     )
     .err()
     .unwrap();
-    assert!(error.contains("Broken.pex"));
+    assert!(matches!(error, GenerationError::Pex { path, .. } if path == "Broken.pex"));
 }
 
 fn actor_fixture() -> PexFile {

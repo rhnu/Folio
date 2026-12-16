@@ -2,6 +2,12 @@
 
 CLI and LSP use the same project resolution and analysis view. Tooling does not duplicate Papyrus name resolution or type rules. Libraries return structured results; process entry points handle logging, output formats, and protocol messages.
 
+The [shared project check](../../modules/project/build/src/check.rs) combines
+semantic diagnostics and target feasibility. The CLI and language server use
+the same limits and source locations. Only a build retains the resulting MIR
+for PEX generation. Formatting and declaration extraction use the source
+dialect independently of target generation.
+
 ## CLI and machine output
 
 The CLI keeps command arguments and error classification in `main.rs`. Internal modules separate command coordination (`commands.rs`), text and JSON reports (`reporting.rs`), and project creation (`scaffold.rs`). They use the same shared project services and process logging boundary.

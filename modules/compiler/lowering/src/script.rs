@@ -1,42 +1,9 @@
 //! Script declaration, storage, and body assembly for target legalization.
 use super::{
-    BTreeSet, Decision, Diagnostic, FlagScope, Function, FunctionLowerer, Instruction, Local,
-    MemberKind, Op, Outcome, Property, Script, SourceSpan, Symbol, TargetProfile, UserFlag,
-    Variable, default_value, find_member, flag_bits, literal, member_name, reject, type_name,
+    Decision, Diagnostic, FlagScope, Function, FunctionLowerer, Instruction, Local, MemberKind, Op,
+    Outcome, Property, Script, Symbol, TargetProfile, UserFlag, Variable, default_value,
+    find_member, flag_bits, literal, member_name, reject, type_name,
 };
-
-/// Validate the stable flag allocation supplied by project planning.
-pub(super) fn validate_flag_allocations(
-    user_flags: &[UserFlag],
-    span: SourceSpan,
-    errors: &mut Vec<Diagnostic>,
-) {
-    let mut seen_flag_names = BTreeSet::new();
-    let mut seen_flag_bits = BTreeSet::new();
-    for definition in user_flags {
-        let flag = &definition.name;
-        let Some(bit) = definition.bit else {
-            errors.push(reject(
-                "target.flag-allocation",
-                "user flag lacks an allocated bit",
-                span,
-            ));
-            continue;
-        };
-        if flag.eq_ignore_ascii_case("hidden")
-            || flag.eq_ignore_ascii_case("conditional")
-            || !(2..32).contains(&bit)
-            || !seen_flag_names.insert(flag.to_lowercase())
-            || !seen_flag_bits.insert(bit)
-        {
-            errors.push(reject(
-                "target.flag-allocation",
-                format!("invalid or conflicting user flag allocation for {flag}"),
-                span,
-            ));
-        }
-    }
-}
 
 /// Lower variable and property declarations before attaching executable bodies.
 pub(super) fn lower_members(
@@ -122,36 +89,21 @@ pub(super) fn lower_bodies(
     errors: &mut Vec<Diagnostic>,
 ) {
     for body in &source.bodies {
-        let member = match find_member(source, &body.symbol) {
-            Some(member) => member,
-            None if matches!(body.symbol, Symbol::PropertyAccessor { .. }) => {
-                // Accessors are emitted as property functions, not script members.
-                let Symbol::PropertyAccessor { property, .. } = &body.symbol else {
-                    unreachable!()
-                };
-                let Some(property_member) = source.members.iter().find(|member| {
-                    member_name(&member.symbol)
-                        .is_some_and(|name| name.eq_ignore_ascii_case(property))
-                }) else {
-                    errors.push(reject(
-                        "lowering.missing-property",
-                        "property accessor lacks a property declaration",
-                        script.source,
-                    ));
-                    continue;
-                };
-                property_member
-            },
-            None => {
-                errors.push(reject(
-                    "lowering.missing-member",
-                    "body lacks a declaration",
-                    script.source,
-                ));
+        let Some(member) = find_member(source, &body.symbol) else {
+            errors.push(reject(
+                "lowering.missing-member",
+                "body lacks a declaration",
+                script.source,
+            ));
+            continue;
+        };
+        let mut function = match FunctionLowerer::new(source, member, body, target, user_flags) {
+            Ok(function) => function,
+            Err(error) => {
+                errors.push(error);
                 continue;
             },
         };
-        let mut function = FunctionLowerer::new(source, member, body, target, user_flags);
         function.lower();
         let (function, mut function_errors, decisions) = function.finish();
         errors.append(&mut function_errors);
@@ -207,6 +159,24 @@ pub(super) fn lower_native_members(
         let Some(name) = member_name(&member.symbol) else {
             continue;
         };
+        let Some(parameters) = member
+            .parameters
+            .iter()
+            .map(|item| {
+                Some(Local {
+                    name: item.name.clone(),
+                    ty: type_name(&item.ty)?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            errors.push(reject(
+                "target.invalid-type",
+                "invalid native parameter type",
+                member.span,
+            ));
+            continue;
+        };
         script.functions.push(Function {
             name: name.into(),
             state: match &member.symbol {
@@ -214,16 +184,7 @@ pub(super) fn lower_native_members(
                 _ => String::new(),
             },
             return_type,
-            parameters: member
-                .parameters
-                .iter()
-                .filter_map(|item| {
-                    type_name(&item.ty).map(|ty| Local {
-                        name: item.name.clone(),
-                        ty,
-                    })
-                })
-                .collect(),
+            parameters,
             locals: Vec::new(),
             instructions: Vec::new(),
             flags: flag_bits(
@@ -255,12 +216,11 @@ fn lower_property(
 
     if read_only
         && member.flags.iter().any(|flag| {
-            flag.eq_ignore_ascii_case("conditional")
-                || user_flags.iter().any(|definition| {
-                    definition.name.eq_ignore_ascii_case(flag)
-                        && definition.applies_to(FlagScope::Variable)
-                        && !definition.applies_to(FlagScope::Property)
-                })
+            user_flags.iter().any(|definition| {
+                definition.name.eq_ignore_ascii_case(flag)
+                    && definition.applies_to(FlagScope::Variable)
+                    && !definition.applies_to(FlagScope::Property)
+            })
         })
     {
         errors.push(reject(

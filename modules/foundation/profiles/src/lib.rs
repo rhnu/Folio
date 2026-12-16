@@ -1,38 +1,13 @@
-//! Typed identifiers for source languages and compilation targets.
+//! Validated source language rules and generation targets, independent of projects.
 
 mod flags;
-pub use flags::{FlagScope, UserFlag, is_skyrim_keyword, resolve_user_flags};
+mod papyrus;
 
-/// A source language selected for analysis.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct LanguageId(String);
-
-impl LanguageId {
-    /// Creates an identifier when its textual name is nonempty.
-    pub fn new(name: impl Into<String>) -> Option<Self> {
-        let name = name.into();
-        (!name.trim().is_empty()).then_some(Self(name))
-    }
-
-    pub fn as_str(&self) -> &str { &self.0 }
-}
-
-/// A target platform selected for compilation.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct TargetId(String);
-
-impl TargetId {
-    /// Creates an identifier when its textual name is nonempty.
-    pub fn new(name: impl Into<String>) -> Option<Self> {
-        let name = name.into();
-        (!name.trim().is_empty()).then_some(Self(name))
-    }
-
-    pub fn as_str(&self) -> &str { &self.0 }
-}
+pub use flags::{FlagScope, StandardFlag, UserFlag, UserFlagError};
+pub use papyrus::PapyrusDialect;
 
 /// A VM and ABI contract independent of installed SDK declarations.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct TargetProfile {
     pub id: &'static str,
     pub pex_major: u8,
@@ -51,8 +26,6 @@ pub struct TargetProfile {
     /// Actual arguments in a packed call after filling defaults.
     pub max_call_arguments: usize,
     pub max_user_flag_bit: u8,
-    pub supports_structs: bool,
-    pub supports_guards: bool,
 }
 
 impl TargetProfile {
@@ -72,15 +45,19 @@ impl TargetProfile {
             max_frame_slots: u16::MAX as usize,
             max_call_arguments: 511,
             max_user_flag_bit: 31,
-            supports_structs: false,
-            supports_guards: false,
         }
     }
 
     /// Resolve only targets with an implemented code generator.
-    pub fn implemented(id: &TargetId) -> Option<Self> {
-        id.as_str()
-            .eq_ignore_ascii_case("skyrim-se")
-            .then_some(Self::skyrim_se())
+    pub fn from_name(name: &str) -> Option<Self> {
+        let skyrim = Self::skyrim_se();
+        name.eq_ignore_ascii_case(skyrim.id).then_some(skyrim)
+    }
+
+    /// Only source and target pairs with a complete lowering may be selected.
+    pub fn accepts(&self, dialect: PapyrusDialect) -> bool {
+        match dialect {
+            PapyrusDialect::Skyrim => self.id == Self::skyrim_se().id,
+        }
     }
 }

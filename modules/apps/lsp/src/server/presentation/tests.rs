@@ -29,7 +29,7 @@ fn virtual_uris_are_names_not_paths() {
 
 #[test]
 fn code_fences_cannot_be_terminated_by_string_defaults() {
-    let rendered = code("Function Run(String s = \"~~~p\")");
+    let rendered = code("Function Run(String s = \"~~~p\")", PapyrusDialect::Skyrim);
     assert!(rendered.starts_with("~~~~papyrus\n"));
     assert!(rendered.ends_with("\n~~~~"));
 }
@@ -37,11 +37,11 @@ fn code_fences_cannot_be_terminated_by_string_defaults() {
 #[test]
 fn long_signatures_wrap_only_between_parameters() {
     let declaration = "String Function LongFunctionName(String firstParameter = \"a,b with many characters in the literal\", Int secondParameter = 12) Native";
-    let rendered = readable_declaration(declaration);
+    let rendered = readable_declaration(declaration, PapyrusDialect::Skyrim);
     assert!(rendered.contains("\"a,b with many characters in the literal\""));
     assert!(rendered.contains("\n    Int secondParameter = 12"));
     assert!(rendered.ends_with(") Native"));
-    let before = folio_papyrus::lex(declaration)
+    let before = folio_papyrus::lex(declaration, PapyrusDialect::Skyrim)
         .into_iter()
         .filter(|token| {
             !matches!(
@@ -53,7 +53,7 @@ fn long_signatures_wrap_only_between_parameters() {
         })
         .map(|token| token.text(declaration).to_owned())
         .collect::<Vec<_>>();
-    let after = folio_papyrus::lex(&rendered)
+    let after = folio_papyrus::lex(&rendered, PapyrusDialect::Skyrim)
         .into_iter()
         .filter(|token| {
             !matches!(

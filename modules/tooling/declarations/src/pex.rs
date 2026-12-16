@@ -1,10 +1,13 @@
 //! Pure conversion of Skyrim PEX binaries into the API facts they actually retain.
 
 use folio_format_declarations::{
-    DeclarationBundle, FORMAT, Member, MemberData, Origin, PROFILE, Parameter, ParameterDefault,
-    PropertyAccess, Script, State,
+    DeclarationBundle, Member, MemberData, Parameter, ParameterDefault, PropertyAccess, Script,
+    State,
 };
 use folio_format_pex::{PexFile, PexFunction, PexTarget};
+use folio_papyrus::PapyrusDialect;
+
+use crate::{GenerationError, GenerationOptions, digest_input, error};
 
 /// One binary and its directory-relative path; no filesystem access occurs here.
 pub struct PexInput<'a> {
@@ -21,25 +24,33 @@ pub struct ExtractedPex {
 /// Decode every object as one script, preserving PEX's callable ambiguity.
 /// # Errors
 /// Returns an error for malformed or unsupported PEX, empty inputs, or invalid recovered declarations.
-pub fn extract_pex(source: &str, inputs: &[PexInput<'_>]) -> Result<ExtractedPex, String> {
+pub fn extract_pex(
+    options: GenerationOptions<'_>,
+    inputs: &[PexInput<'_>],
+) -> Result<ExtractedPex, GenerationError> {
     let mut sorted = inputs.iter().collect::<Vec<_>>();
     sorted.sort_by(|left, right| left.path.cmp(right.path));
     let mut digest = blake3::Hasher::new();
     let mut scripts = Vec::new();
     for input in sorted {
-        digest.update(&(input.path.len() as u64).to_le_bytes());
-        digest.update(input.path.as_bytes());
-        digest.update(&(input.bytes.len() as u64).to_le_bytes());
-        digest.update(input.bytes);
-        let file = PexFile::read_from_slice(input.bytes)
-            .map_err(|cause| format!("{}: {cause}", input.path))?;
-        if file.target() != PexTarget::skyrim() {
-            return Err(format!("{}: PEX target is not Skyrim", input.path));
+        digest_input(&mut digest, input.path, input.bytes);
+        let file = PexFile::read_from_slice(input.bytes).map_err(|cause| GenerationError::Pex {
+            path: input.path.into(),
+            cause,
+        })?;
+        let source_dialect = match file.target() {
+            PexTarget::Skyrim => PapyrusDialect::Skyrim,
+        };
+        if source_dialect != options.dialect {
+            return Err(error(
+                input.path,
+                "PEX API is incompatible with the project dialect",
+            ));
         }
         let warnings = file.debug_warnings().count();
         if warnings > 0 {
             tracing::warn!(
-                source,
+                source = options.source,
                 path = input.path,
                 warnings,
                 "inconsistent PEX debug mappings ignored during API extraction"
@@ -50,23 +61,16 @@ pub fn extract_pex(source: &str, inputs: &[PexInput<'_>]) -> Result<ExtractedPex
         }
     }
     if scripts.is_empty() {
-        return Err("PEX dependency contains no script objects".into());
+        return Err(error(
+            options.source,
+            "PEX dependency contains no script objects",
+        ));
     }
     scripts.sort_by_key(|(script, _)| script.name.to_ascii_lowercase());
     let (scripts, paths): (Vec<_>, Vec<_>) = scripts.into_iter().unzip();
-    let bundle = DeclarationBundle {
-        format: FORMAT.into(),
-        schema: folio_format_declarations::SCHEMA_VERSION,
-        profile: PROFILE.into(),
-        origin: Origin {
-            source: source.into(),
-            input_digest: Some(digest.finalize().to_hex().to_string()),
-        },
-        scripts,
-    };
-    folio_format_declarations::validate(&bundle).map_err(|cause| cause.to_string())?;
+    let bundle = options.bundle(digest.finalize(), scripts)?;
     tracing::info!(
-        source,
+        source = options.source,
         scripts = bundle.scripts.len(),
         "extracted PEX declarations"
     );
@@ -185,3 +189,6 @@ fn documentation(file: &PexFile, id: folio_format_pex::PexStringId) -> Option<St
     let text = string(file, id).trim();
     (!text.is_empty()).then(|| text.to_owned())
 }
+
+#[cfg(test)]
+mod tests;

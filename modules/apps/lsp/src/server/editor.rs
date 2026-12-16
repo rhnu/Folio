@@ -4,9 +4,9 @@ use folio_ide::PositionIndex;
 use folio_source::{SourceSpan, TextRange};
 
 use super::{
-    Arc, BTreeMap, BTreeSet, FileId, Instant, LoadedProject, LspError, Metadata, Mutex, Ordering,
-    PathBuf, PositionEncoding, Server, Value, json, presentation, requests, scheduling, send,
-    settings, uri_to_path,
+    Arc, BTreeMap, BTreeSet, FileId, Instant, LspError, Mutex, Ordering, PositionEncoding, Server,
+    Value, json, presentation, project::EditorProject, requests, scheduling, send, settings,
+    uri_to_path,
 };
 use crate::protocol::{parse_position, path_to_uri, range_json};
 
@@ -17,11 +17,7 @@ pub(super) use completions::CompletionCache;
 
 #[derive(Clone)]
 pub(super) struct QueryContext {
-    view: Option<folio_ide::IdeSnapshot>,
-    metadata: Option<Arc<Metadata>>,
-    loaded: Option<Arc<LoadedProject>>,
-    paths: BTreeMap<PathBuf, FileId>,
-    uris: BTreeMap<String, FileId>,
+    project: EditorProject,
     versions: BTreeMap<FileId, Option<i32>>,
     encoding: PositionEncoding,
     generation: u64,
@@ -29,7 +25,6 @@ pub(super) struct QueryContext {
     markdown: bool,
     commands: bool,
     virtual_documents: bool,
-    overlays: BTreeMap<PathBuf, Arc<str>>,
     completions: CompletionCache,
 }
 
@@ -139,7 +134,9 @@ impl Server {
         loading_wait_us: u128,
     ) -> Result<(), LspError> {
         let context_started = Instant::now();
-        let mut context = self.query_context();
+        let Some(mut context) = self.query_context() else {
+            return self.reply(&id, &empty_answer(method));
+        };
         let method = method.to_owned();
         let params = params.clone();
         let generation = Arc::clone(&self.generation);
@@ -176,7 +173,7 @@ impl Server {
                     query_cancelled.lock().is_ok_and(|items| items.contains(&query_key)),
                 )
             });
-            context.view = context.view.map(|view| view.with_cancellation(Arc::clone(&obsolete)));
+            context.project.view = context.project.view.with_cancellation(Arc::clone(&obsolete));
             let result = context.answer_cancellable(&method, &params, &*obsolete);
             let query_us = started.elapsed().as_micros();
             let publication_started = Instant::now();
@@ -240,18 +237,12 @@ impl Server {
     }
 
     /// Capture all query inputs before a worker starts using the immutable generation.
-    fn query_context(&self) -> QueryContext {
-        QueryContext {
-            view: self.ide.clone(),
-            metadata: self.metadata.clone(),
-            loaded: self.projected_inputs.clone(),
-            paths: self.paths.clone(),
-            uris: self
-                .paths
-                .iter()
-                .map(|(path, file)| (path_to_uri(path), *file))
-                .collect(),
-            versions: self
+    fn query_context(&self) -> Option<QueryContext> {
+        let project = self.project.as_ref()?;
+        Some(QueryContext {
+            project: project.clone(),
+            versions: project
+                .documents
                 .paths
                 .iter()
                 .map(|(path, file)| (*file, self.documents.version(path)))
@@ -262,13 +253,8 @@ impl Server {
             markdown: self.client.presentation.markdown,
             commands: self.client.presentation.commands,
             virtual_documents: self.client.presentation.declaration_documents,
-            overlays: self
-                .documents
-                .overlays()
-                .map(|(path, text)| (path.clone(), Arc::<str>::from(text)))
-                .collect(),
             completions: self.completions.clone(),
-        }
+        })
     }
 
     pub(super) fn poll_deferred(&mut self) -> Result<(), LspError> {
@@ -334,9 +320,11 @@ impl QueryContext {
     ) -> QueryResult {
         if obsolete()
             || self
+                .project
                 .view
-                .as_ref()
-                .is_some_and(|view| view.analysis.try_warm_semantics(obsolete).is_err())
+                .analysis
+                .try_warm_semantics(obsolete)
+                .is_err()
         {
             Err((-32800, "request cancelled".into()))
         } else {
@@ -345,9 +333,6 @@ impl QueryContext {
     }
 
     fn answer(&self, method: &str, params: &Value) -> QueryResult {
-        if self.view.is_none() {
-            return Ok(empty_answer(method));
-        }
         match method {
             "textDocument/hover"
             | "textDocument/definition"
@@ -361,81 +346,64 @@ impl QueryContext {
     }
 
     fn file(&self, uri: &str) -> Option<FileId> {
-        if let Some(file) = self.uris.get(uri) {
+        if let Some(file) = self.project.documents.uris.get(uri) {
             return Some(*file);
         }
         // Selected dependency snapshots have no root FileId. Resolve their exact URIs
         // without consulting a filesystem that may have changed since this generation.
-        if self.selected_document(uri).is_some() {
+        if self.project.documents.external_uris.contains_key(uri)
+            || presentation::virtual_owner(uri).is_some()
+        {
             return None;
         }
-        self.paths.get(&uri_to_path(uri)?).copied()
+        self.project
+            .documents
+            .paths
+            .get(&uri_to_path(uri)?)
+            .copied()
     }
 
     fn at(&self, params: &Value) -> Option<(FileId, usize)> {
         let file = self.file(params["textDocument"]["uri"].as_str()?)?;
-        let text = self.view.as_ref()?.analysis.text(file)?;
+        let text = self.project.view.analysis.text(file)?;
         let byte = folio_ide::offset(text, parse_position(&params["position"])?, self.encoding)?;
         Some((file, byte))
     }
 
     fn locations(&self, spans: &[SourceSpan]) -> Vec<Value> {
-        let Some(view) = &self.view else {
-            return Vec::new();
-        };
+        let view = &self.project.view;
         spans
             .iter()
             .filter_map(|span| presentation::source_location(view, *span, self.encoding))
             .collect()
     }
 
-    fn document_source(&self, uri: &str) -> Option<String> {
-        if let Some(text) = self.selected_document(uri) {
-            return Some(text);
-        }
-        // Keep canonical path aliases available at the protocol boundary.
-        let path = uri_to_path(uri)?;
-        let loaded = self.loaded.as_ref()?;
-        let metadata = self.metadata.as_ref()?;
-        for selection in &metadata.scripts {
-            if let Some((candidate, text)) =
-                presentation::external_source(metadata, loaded, &selection.script, &self.overlays)
-                && candidate == path
-            {
-                return Some(text);
-            }
-        }
-        None
-    }
-
-    /// Exact document identity is supplied by the immutable project snapshot.
-    fn selected_document(&self, uri: &str) -> Option<String> {
+    fn document_source(&self, uri: &str) -> Option<Arc<str>> {
         if let Some(owner) = presentation::virtual_owner(uri) {
-            return self.declaration_text(&owner);
+            return self.declaration_text(&owner).map(Arc::from);
         }
-        let loaded = self.loaded.as_ref()?;
-        let metadata = self.metadata.as_ref()?;
-        for selection in &metadata.scripts {
-            if let Some((candidate, text)) =
-                presentation::external_source(metadata, loaded, &selection.script, &self.overlays)
-                && path_to_uri(&candidate) == uri
-            {
-                return Some(text);
-            }
-        }
-        None
+        let documents = &self.project.documents;
+        let owner = documents
+            .external_uris
+            .get(uri)
+            .or_else(|| documents.external_paths.get(&uri_to_path(uri)?))?;
+        Some(self.project.declaration_source(owner)?.1)
     }
 
     fn occurrence(&self, params: &Value) -> Option<Symbol> {
         if let Some((file, byte)) = self.at(params) {
-            let occurrence = folio_ide::symbol_at(self.view.as_ref()?, file, byte)?;
+            let occurrence = folio_ide::symbol_at(&self.project.view, file, byte)?;
             return Some(occurrence.symbol);
         }
         let uri = params["textDocument"]["uri"].as_str()?;
         let text = self.document_source(uri)?;
         let byte = folio_ide::offset(&text, parse_position(&params["position"])?, self.encoding)?;
+        self.external_symbol(uri, &text, byte)
+    }
+
+    fn external_symbol(&self, uri: &str, text: &str, byte: usize) -> Option<Symbol> {
         if let Some(owner) = presentation::virtual_owner(uri) {
-            let document = folio_ide::declaration_document(self.view.as_ref()?, &owner)?;
+            let document = folio_ide::declaration_document(&self.project.view, &owner)?;
             let prefix = text.len().checked_sub(document.text.len())?;
             if let Some((symbol, _)) = document
                 .declarations
@@ -445,7 +413,7 @@ impl QueryContext {
                 return Some(symbol.clone());
             }
         }
-        folio_ide::external_declaration_symbol(&text, byte)
+        folio_ide::external_declaration_symbol(text, byte, self.project.resolved.context().dialect)
     }
 }
 

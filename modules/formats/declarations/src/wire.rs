@@ -1,13 +1,12 @@
-//! Schema 2 binary wire types. Documentation is appended to schema 1 tuples.
+//! Fixed-position `MessagePack` tuples for declaration carriers.
 
 mod guards;
-mod legacy;
 pub(crate) use guards::guard_json;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     DeclarationBundle, DecodeError, FORMAT, Member, MemberData, MemberKind, Origin, Parameter,
-    ParameterDefault, PropertyAccess, SCHEMA_VERSION, Script, SourceLocation, State, codec::binary,
+    ParameterDefault, PropertyAccess, Script, SourceLocation, State, codec::binary,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -62,13 +61,10 @@ pub(crate) fn encode(bundle: &DeclarationBundle) -> Result<Vec<u8>, DecodeError>
     Ok(payload)
 }
 
-pub(crate) fn decode(input: &[u8], schema: u32) -> Result<DeclarationBundle, DecodeError> {
+pub(crate) fn decode(input: &[u8]) -> Result<DeclarationBundle, DecodeError> {
     guards::guard_messagepack(input)?;
-    let Bundle(schema, profile, source, input_digest, scripts) = match schema {
-        1 => legacy::decode(input)?,
-        SCHEMA_VERSION => rmp_serde::from_slice(input).map_err(binary)?,
-        _ => return Err(DecodeError::UnsupportedSchema(schema)),
-    };
+    let Bundle(schema, profile, source, input_digest, scripts) =
+        rmp_serde::from_slice(input).map_err(binary)?;
     Ok(DeclarationBundle {
         format: FORMAT.into(),
         schema,

@@ -112,10 +112,12 @@ pub(crate) fn add_declarations(project: &mut LoadedProject, name: &str, bundle: 
 }
 
 pub(crate) fn declarations() -> DeclarationBundle {
-    folio_format_declarations::decode(br#"{"format":"folio-declarations","schema":1,"profile":"papyrus-skyrim","origin":{"source":"self-authored"},"scripts":[{"name":"Sky"},{"name":"Actor"}]}"#).expect("test fixture operation succeeds")
+    folio_format_declarations::decode(br#"{"format":"folio-declarations","schema":2,"profile":"papyrus-skyrim","origin":{"source":"self-authored"},"scripts":[{"name":"Sky"},{"name":"Actor"}]}"#).expect("test fixture operation succeeds")
 }
 
-pub(crate) fn resolve(project: &LoadedProject) -> folio_project_model::Metadata {
-    folio_project_resolve::graph::resolve(&project.root, &project.dependencies)
+pub(crate) fn resolve(project: &LoadedProject) -> folio_project_resolve::ResolvedProject {
+    project
+        .clone()
+        .resolve()
         .expect("test fixture operation succeeds")
 }

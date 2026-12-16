@@ -127,6 +127,24 @@ pub enum MemberKind {
     UnknownCallable,
 }
 
+/// Members in different namespaces may share the same case-insensitive name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MemberNamespace {
+    Callable,
+    Property,
+    Variable,
+}
+
+impl MemberKind {
+    pub const fn namespace(self) -> MemberNamespace {
+        match self {
+            Self::Function | Self::Event | Self::UnknownCallable => MemberNamespace::Callable,
+            Self::Property => MemberNamespace::Property,
+            Self::Variable => MemberNamespace::Variable,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Parameter {

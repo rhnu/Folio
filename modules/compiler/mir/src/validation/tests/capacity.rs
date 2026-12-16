@@ -7,6 +7,7 @@ fn script() -> Script {
         name: "Example".into(),
         parent: "Base".into(),
         flags: 0,
+        flag_table: vec![],
         auto_state: String::new(),
         variables: vec![],
         external_slots: vec![],

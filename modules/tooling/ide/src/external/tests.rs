@@ -4,7 +4,7 @@ use super::*;
 fn inverse_declaration_navigation_preserves_state_and_type_owner() {
     let text = "Scriptname Child Extends Base\nBase Property Owner Auto\nState Busy\n Function Work()\n EndFunction\nEndState\n";
     assert_eq!(
-        external_declaration_symbol(text, text.find("Work").unwrap()),
+        external_declaration_symbol(text, text.find("Work").unwrap(), PapyrusDialect::Skyrim),
         Some(Symbol::StateMember {
             script: "Child".into(),
             state: "Busy".into(),
@@ -12,11 +12,11 @@ fn inverse_declaration_navigation_preserves_state_and_type_owner() {
         })
     );
     assert_eq!(
-        external_declaration_symbol(text, text.find("Base").unwrap()),
+        external_declaration_symbol(text, text.find("Base").unwrap(), PapyrusDialect::Skyrim),
         Some(Symbol::Script("Base".into()))
     );
     assert_eq!(
-        external_declaration_symbol(text, text.find("Owner").unwrap()),
+        external_declaration_symbol(text, text.find("Owner").unwrap(), PapyrusDialect::Skyrim),
         Some(Symbol::Member {
             script: "Child".into(),
             name: "Owner".into()
@@ -32,7 +32,7 @@ fn locates_inherited_member_in_its_state_and_ignores_body_locals() {
         state: "busy".into(),
         name: "pulse".into(),
     };
-    let range = external_declaration_range(text, &symbol).unwrap();
+    let range = external_declaration_range(text, &symbol, PapyrusDialect::Skyrim).unwrap();
     assert_eq!(&text[range.start..range.end], "Pulse");
     assert_eq!(text[..range.start].lines().count(), 6);
     assert!(
@@ -41,7 +41,8 @@ fn locates_inherited_member_in_its_state_and_ignores_body_locals() {
             &Symbol::Member {
                 script: "Base".into(),
                 name: "value".into()
-            }
+            },
+            PapyrusDialect::Skyrim
         )
         .is_none()
     );
@@ -61,7 +62,7 @@ fn locates_script_property_and_variable_name_spans() {
             name: "count".into(),
         },
     ] {
-        let range = external_declaration_range(text, &symbol).unwrap();
+        let range = external_declaration_range(text, &symbol, PapyrusDialect::Skyrim).unwrap();
         let expected = match &symbol {
             Symbol::Script(_) => "Base",
             Symbol::Member { name, .. } => name,
@@ -74,15 +75,40 @@ fn locates_script_property_and_variable_name_spans() {
 #[test]
 fn refuses_wrong_script_and_ambiguous_member() {
     let text = "ScriptName Base\nInt Property Value Auto\nInt Function Value() Native\n";
-    assert!(external_declaration_range(text, &Symbol::Script("Other".into())).is_none());
+    assert!(
+        external_declaration_range(
+            text,
+            &Symbol::Script("Other".into()),
+            PapyrusDialect::Skyrim
+        )
+        .is_none()
+    );
     assert!(
         external_declaration_range(
             text,
             &Symbol::Member {
                 script: "Base".into(),
                 name: "Value".into()
-            }
+            },
+            PapyrusDialect::Skyrim
         )
         .is_none()
     );
+}
+
+#[test]
+fn flag_spellings_remain_navigable_only_in_type_and_script_positions() {
+    let text = "ScriptName Example Extends Hidden Tag\nConditional Property Link Auto Hidden\n";
+    for name in ["Hidden", "Conditional"] {
+        assert_eq!(
+            external_declaration_symbol(text, text.find(name).unwrap(), PapyrusDialect::Skyrim),
+            Some(Symbol::Script(name.into()))
+        );
+    }
+    for flag in ["Tag", "Hidden"] {
+        assert_eq!(
+            external_declaration_symbol(text, text.rfind(flag).unwrap(), PapyrusDialect::Skyrim),
+            None
+        );
+    }
 }
