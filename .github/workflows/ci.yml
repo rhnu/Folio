@@ -1,4 +1,4 @@
-name: check
+name: ci
 
 on:
   push:
@@ -24,7 +24,7 @@ jobs:
         run: cargo dev check --locked
 
   release-windows:
-    name: Publish Windows x64 executable
+    name: Publish Windows x64 ZIP
     needs: check
     if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
     runs-on: windows-latest
@@ -36,13 +36,24 @@ jobs:
           persist-credentials: false
       - name: Build the CLI and language server
         run: cargo build --release --locked --package folio-cli --bin folio
-      - name: Publish folio.exe to the tag's release
+      - name: Package the Windows x64 executable
+        id: package
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object name -eq 'folio-cli').version
+          if (-not $version) { throw 'Could not determine the folio-cli version' }
+          $archive = "target/release/folio-$version-windows-x64.zip"
+          Compress-Archive -LiteralPath target/release/folio.exe -DestinationPath $archive -Force
+          "archive=$archive" >> $env:GITHUB_OUTPUT
+      - name: Publish the ZIP to the tag's release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          ARCHIVE: ${{ steps.package.outputs.archive }}
         run: |
           if gh release view --json id -- "$GITHUB_REF_NAME" > /dev/null; then
-            gh release upload --clobber -- "$GITHUB_REF_NAME" target/release/folio.exe
+            gh release upload --clobber -- "$GITHUB_REF_NAME" "$ARCHIVE"
           else
-            gh release create --verify-tag --generate-notes -- "$GITHUB_REF_NAME" target/release/folio.exe
+            gh release create --verify-tag --generate-notes -- "$GITHUB_REF_NAME" "$ARCHIVE"
           fi

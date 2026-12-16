@@ -144,9 +144,9 @@ Effective code lines contain Rust token content: blank lines, comment-only lines
 
 Rusteward returns status 0 for passing checks, 1 for formatting or lint failures, and 2 for operational errors. Clippy warnings fail the check; custom rule warnings remain nonfatal under the default policy.
 
-The [GitHub Actions workflow](../../.github/workflows/check.yml) installs the repository-selected Rust toolchain and Rusteward through `RhNu/Rusteward@main`, then runs `cargo dev check --locked` on Ubuntu and Windows.
+The [`ci` workflow](../../.github/workflows/ci.yml) installs the repository-selected Rust toolchain and Rusteward through `RhNu/Rusteward@main`, then runs `cargo dev check --locked` on Ubuntu and Windows.
 
-Pushing any Git tag publishes a Windows x64 build after both checks pass. The release job builds the tagged revision with `cargo build --release --locked --package folio-cli --bin folio`. Its only binary asset is `folio.exe`, which includes the `lsp` subcommand. The job creates a GitHub Release with generated notes if needed. For an existing release it uploads or replaces only `folio.exe`, preserving the release notes and other assets. Branch pushes, pull requests and tag deletions skip publication.
+Pushing any Git tag publishes a Windows x64 build after both checks pass. The release job builds the tagged revision with `cargo build --release --locked --package folio-cli --bin folio`. It reads the `folio-cli` version from Cargo metadata and packages `folio.exe` at the root of `folio-<version>-windows-x64.zip`. The executable includes the `lsp` subcommand. The job creates a GitHub Release with generated notes if needed. For an existing release it uploads or replaces only the matching ZIP, preserving the release notes and other assets. Branch pushes, pull requests and tag deletions skip publication.
 
 ## Rust test organization
 

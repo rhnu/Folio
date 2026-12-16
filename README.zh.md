@@ -6,7 +6,7 @@ Folio 是面向 Papyrus 项目的工具链。它读取 `folio.toml`，加载本�
 
 ## 快速开始
 
-在 Windows x64 上，从 [GitHub Releases](https://github.com/RhNu/Folio/releases) 下载 `folio.exe`，将它所在的目录加入 `PATH`。这个文件同时提供命令行工具和语言服务器（`folio lsp`）。
+在 Windows x64 上，从 [GitHub Releases](https://github.com/RhNu/Folio/releases) 下载 `folio-<版本号>-windows-x64.zip`，解压出 `folio.exe`，将它所在的目录加入 `PATH`。这个文件同时提供命令行工具和语言服务器（`folio lsp`）。
 
 使用以下命令创建并构建项目。
 
