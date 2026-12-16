@@ -117,7 +117,7 @@ impl Server {
         generation: u64,
         result: Result<Option<Vec<folio_diagnostics::Diagnostic>>, String>,
     ) -> Result<(), LspError> {
-        self.reload.finish(false);
+        self.reload.finish();
         if generation != self.generation.load(Ordering::SeqCst) || self.shutdown {
             return Ok(());
         }
@@ -129,12 +129,12 @@ impl Server {
                     .expect("published before diagnostics")
                     .clone();
                 self.publish(&project.view, generation, diagnostics)?;
-                self.reload.finish(true);
             },
             Ok(None) => {},
             Err(message) => {
                 self.loading = false;
                 self.clear_view()?;
+                self.poll_deferred()?;
                 tracing::error!(project=%self.project_id,generation,%message,"LSP project analysis unavailable");
                 self.status("error", "failed", &message, None)?;
                 if self.last_error.as_ref() != Some(&message) {
@@ -156,7 +156,6 @@ impl Server {
         self.advance_generation()?;
         self.reload.request(refresh_disk, Instant::now());
         if refresh_disk {
-            self.disk_epoch += 1;
             self.changed_paths.clear();
             self.format_dialect = None;
         }
@@ -182,7 +181,7 @@ impl Server {
             }
         }
         // A queued job takes the current buffer map when it starts.
-        if self.loading && self.reload.queued() {
+        if self.loading && self.reload.queued() && self.deferred.is_empty() {
             return Ok(());
         }
         self.reload_report(false)
@@ -192,6 +191,14 @@ impl Server {
         self.documents
             .close(uri)
             .expect("detaching a routed open document");
+        if !self.loading
+            && self.project.as_ref().is_some_and(|p| {
+                !p.documents.paths.contains_key(path)
+                    && !p.documents.external_paths.contains_key(path)
+            })
+        {
+            return Ok(());
+        }
         self.rebind_diagnostics(path, uri)?;
         if uri_to_path(uri).as_ref() != Some(path) {
             return self.reload_report(true);
@@ -207,9 +214,8 @@ impl Server {
         };
         let Some(file) = project.documents.paths.get(path) else {
             if let Some(owner) = project.documents.external_paths.get(path)
-                && let Some((_, current)) = project.declaration_source(owner)
-                && disk_matches(path, &current)
                 && !self.loading
+                && project.resolved.dependency_matches_disk(owner)
             {
                 return Ok(());
             }
@@ -262,7 +268,6 @@ impl Server {
     pub(super) fn stop(&mut self, removed: bool) -> Result<(), LspError> {
         self.shutdown = true;
         self.advance_generation()?;
-        self.poll_deferred()?;
         if removed {
             self.clear_view()?;
             send(
@@ -303,7 +308,7 @@ impl Server {
         {
             match event {
                 loading::Event::Watches(epoch, plan, dialect)
-                    if epoch == self.disk_epoch && !self.shutdown =>
+                    if epoch == self.reload.disk_epoch() && !self.shutdown =>
                 {
                     self.format_dialect = dialect;
                     self.updates.watches = true;
@@ -325,7 +330,9 @@ impl Server {
                 _ => {},
             }
         }
-        if !self.shutdown && self.reload.take_due(Instant::now()).is_some() {
+        if !self.shutdown
+            && let Some(disk_epoch) = self.reload.take_due(Instant::now())
+        {
             if self.loader.is_none() {
                 self.loader = Some(loading::Loader::new(
                     self.cwd.clone(),
@@ -337,7 +344,7 @@ impl Server {
             }
             let job = loading::Job {
                 generation: self.generation.load(Ordering::SeqCst),
-                disk_epoch: self.disk_epoch,
+                disk_epoch,
                 paths: std::mem::take(&mut self.changed_paths),
                 previous: self.project.clone(),
                 outlines: self.outlines.clone(),
@@ -353,7 +360,6 @@ impl Server {
                 .expect("loader initialized before submitting a job")
                 .submit(job)?;
         }
-        self.poll_deferred()?;
         Ok(())
     }
 

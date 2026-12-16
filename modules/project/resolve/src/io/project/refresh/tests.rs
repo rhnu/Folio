@@ -58,12 +58,12 @@ fn identical_sources_reuse_the_revision_and_changes_update_text_and_physical_byt
 #[test]
 fn new_sources_and_dependency_overlaps_require_full_selection() {
     let (disk, path) = disk_source();
-    assert!(disk.only_root_files(&BTreeSet::from([path.clone()])));
-    assert!(!disk.only_root_files(&BTreeSet::from([path.with_file_name("Extra.psc")])));
+    assert!(disk.ordinary_root(&path));
+    assert!(!disk.ordinary_root(&path.with_file_name("Extra.psc")));
     let mut overlap = disk.loaded().clone();
     overlap.dependencies[0].canonical_path = path.parent().unwrap().into();
     let overlap = overlap.resolve().unwrap();
-    assert!(!overlap.only_root_files(&BTreeSet::from([path])));
+    assert!(!overlap.ordinary_root(&path));
 }
 
 #[test]
@@ -74,4 +74,32 @@ fn invalid_source_update_never_replaces_the_disk_text() {
         Err(LoadError::SourceDeclarations { .. })
     ));
     assert_eq!(&*disk.loaded().source_inputs[0].text, "ScriptName Main\n");
+}
+
+#[test]
+fn root_text_edits_reuse_the_live_dependency_selection_until_the_dependency_closes() {
+    let (disk, root) = disk_source();
+    let api = disk.declaration_source("External").unwrap().unwrap().0;
+    let mut buffers = BTreeMap::from([(
+        api.clone(),
+        Arc::from("ScriptName External\nInt Function Run() Native\n"),
+    )]);
+    let live = disk.with_overlays(buffers.clone()).unwrap();
+    assert_ne!(
+        live.loaded().dependencies[0].source_id,
+        disk.loaded().dependencies[0].source_id
+    );
+    buffers.insert(root.clone(), Arc::from("ScriptName Main Hidden\n"));
+    let edited = live.with_overlays(buffers.clone()).unwrap();
+    assert!(std::ptr::eq(live.metadata(), edited.metadata()));
+    assert_eq!(
+        &**edited.source_text(edited.disk_source(&root).unwrap()),
+        "ScriptName Main Hidden\n"
+    );
+    buffers.remove(&api);
+    let closed = edited.with_overlays(buffers).unwrap();
+    assert_eq!(
+        closed.loaded().dependencies[0].source_id,
+        disk.loaded().dependencies[0].source_id
+    );
 }

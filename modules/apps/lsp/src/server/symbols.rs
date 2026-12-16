@@ -95,10 +95,10 @@ impl Source {
             .unwrap_or_else(|| PositionIndex::new(&self.text))
     }
 
-    fn load(&self, home: &FolioHome) -> Entry {
-        let key = key(&self.text, self.dialect);
-        let cached = home
-            .read_editor_cache(&key)
+    fn load(&self, home: &FolioHome, read_cache: bool) -> Entry {
+        let cached = read_cache
+            .then(|| home.read_editor_cache(&key(&self.text, self.dialect)))
+            .flatten()
             .and_then(|bytes| decode(&bytes, &self.text));
         let persisted = cached.is_some();
         let outline = cached
@@ -138,7 +138,8 @@ impl Source {
             .as_ref()
             .is_none_or(|entry| entry.dialect != self.dialect || entry.text != self.text)
         {
-            *slot = Some(self.load(home));
+            // Probe disk on first access or for known disk text, never on every edit.
+            *slot = Some(self.load(home, slot.is_none() || self.disk));
         }
         let entry = slot.as_mut().expect("loaded outline");
         if let Some((view, file)) = &self.ready {
@@ -310,12 +311,10 @@ impl Index {
         transport: Transport,
     ) {
         let ready = Source::ready(server, path, &text);
-        let disk = server.project.as_ref().is_some_and(|p| {
-            p.resolved
-                .disk_sources()
-                .iter()
-                .any(|s| s.canonical_path == path && s.text == text)
-        });
+        let disk = server
+            .project
+            .as_ref()
+            .is_some_and(|p| p.resolved.disk_source(path).is_some_and(|s| s.text == text));
         let source = Source {
             path: path.to_owned(),
             text,

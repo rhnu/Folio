@@ -32,13 +32,21 @@ struct DependencyTexts {
 struct Selection {
     loaded: LoadedProject,
     metadata: Arc<Metadata>,
+    roots: Arc<BTreeMap<PathBuf, usize>>,
 }
 
 impl Selection {
     fn new(loaded: LoadedProject) -> Result<Self, LoadError> {
         let metadata = graph::resolve(&loaded.root, &loaded.dependencies)
             .map_err(|cause| LoadError::Resolve(Box::new(cause)))?;
+        let roots = loaded
+            .source_inputs
+            .iter()
+            .enumerate()
+            .map(|(index, source)| (source.canonical_path.clone(), index))
+            .collect();
         Ok(Self {
+            roots: Arc::new(roots),
             loaded,
             metadata: Arc::new(metadata),
         })
@@ -70,6 +78,21 @@ impl ResolvedProject {
     pub fn disk_sources(&self) -> &[LoadedSourceInput] { &self.disk.loaded.source_inputs }
 
     #[must_use]
+    pub fn disk_source(&self, path: &Path) -> Option<&LoadedSourceInput> {
+        Some(&self.disk_sources()[*self.disk.roots.get(path)?])
+    }
+
+    fn ordinary_root(&self, path: &Path) -> bool {
+        self.disk.roots.contains_key(path)
+            && !self
+                .disk
+                .loaded
+                .dependencies
+                .iter()
+                .any(|dependency| path.starts_with(&dependency.canonical_path))
+    }
+
+    #[must_use]
     pub fn loaded(&self) -> &LoadedProject { &self.current.loaded }
 
     #[must_use]
@@ -86,12 +109,28 @@ impl ResolvedProject {
             .unwrap_or(&source.text)
     }
 
-    /// Replace all open buffers without reading disk. Always start at the original
-    /// selection so closing a buffer also removes its unsaved declarations or root.
+    /// Replace all open buffers without reading disk. Only changes to provider inputs
+    /// require rebuilding the selection from the original disk revision.
     ///
     /// # Errors
     /// Reports invalid new roots, missing input snapshots and invalid unsaved dependency APIs.
     pub fn with_overlays(&self, buffers: BTreeMap<PathBuf, Arc<str>>) -> Result<Self, LoadError> {
+        // Unrelated edits must not regenerate the same live PSC dependencies.
+        if buffers.iter().all(|(path, text)| {
+            self.overlays
+                .get(path)
+                .is_some_and(|old| Arc::ptr_eq(text, old) || text == old)
+                || self.ordinary_root(path)
+        }) && self
+            .overlays
+            .keys()
+            .all(|path| buffers.contains_key(path) || self.ordinary_root(path))
+        {
+            return Ok(Self {
+                overlays: Arc::new(buffers),
+                ..self.clone()
+            });
+        }
         let mut loaded = Cow::Borrowed(&self.disk.loaded);
         if !buffers.is_empty() {
             add_unsaved_sources(&mut loaded, &buffers)?;
@@ -134,16 +173,7 @@ impl ResolvedProject {
         &self,
         owner: &str,
     ) -> Result<Option<(PathBuf, Arc<str>)>, LoadError> {
-        let scripts = &self.metadata().scripts;
-        let name = owner.to_ascii_lowercase();
-        let Ok(position) = scripts.binary_search_by(|entry| entry.script.cmp(&name)) else {
-            return Ok(None);
-        };
-        let provider = &scripts[position].selected;
-        let Some(path) = self.declaration_path(provider) else {
-            return Ok(None);
-        };
-        let SourceId::Dependency { index, .. } = provider.package.source else {
+        let Some((path, index)) = self.dependency_location(owner) else {
             return Ok(None);
         };
         let text = match self.overlays.get(&path) {
@@ -151,6 +181,39 @@ impl ResolvedProject {
             None => self.dependency_texts.get(&self.disk.loaded, index, &path)?,
         };
         Ok(Some((path, text)))
+    }
+
+    fn dependency_location(&self, owner: &str) -> Option<(PathBuf, usize)> {
+        let scripts = &self.metadata().scripts;
+        let name = owner.to_ascii_lowercase();
+        let position = scripts
+            .binary_search_by(|entry| entry.script.cmp(&name))
+            .ok()?;
+        let provider = &scripts[position].selected;
+        let SourceId::Dependency { index, .. } = provider.package.source else {
+            return None;
+        };
+        Some((self.declaration_path(provider)?, index))
+    }
+
+    /// Check both the disk snapshot and the live declaration when closing a PSC buffer.
+    /// A saved overlay can match the file while the retained disk revision is still older.
+    #[must_use]
+    pub fn dependency_matches_disk(&self, owner: &str) -> bool {
+        let Some((path, index)) = self.dependency_location(owner) else {
+            return false;
+        };
+        let loaded = &self.disk.loaded;
+        let snapshot = loaded.input_snapshots.iter().find(|s| {
+            matches!(s,
+            InputSnapshot::File {path: p,..} if p == &path)
+        });
+        snapshot.is_some_and(|s| super::verify_snapshots(std::slice::from_ref(s)).is_ok())
+            && self.overlays.get(&path).is_none_or(|text| {
+                self.dependency_texts
+                    .get(loaded, index, &path)
+                    .is_ok_and(|disk| disk == *text)
+            })
     }
 }
 

@@ -7,12 +7,12 @@ fn edits_coalesce_and_wait_for_the_running_generation() {
     schedule.request(false, now);
     schedule.request(false, now);
     assert_eq!(schedule.take_due(now), None);
-    assert_eq!(schedule.take_due(now + Duration::from_secs(1)), Some(false));
+    assert_eq!(schedule.take_due(now + Duration::from_secs(1)), Some(0));
     schedule.request(false, now);
     assert_eq!(schedule.take_due(now + Duration::from_secs(2)), None);
-    schedule.finish(false);
-    assert_eq!(schedule.take_due(now + Duration::from_secs(2)), Some(false));
-    schedule.finish(true);
+    schedule.finish();
+    assert_eq!(schedule.take_due(now + Duration::from_secs(2)), Some(0));
+    schedule.finish();
     assert_eq!(schedule.take_due(now + Duration::from_secs(3)), None);
 }
 
@@ -21,13 +21,13 @@ fn cancelled_disk_refresh_survives_a_newer_buffer_only_request() {
     let mut schedule = ReloadSchedule::default();
     let now = Instant::now();
     schedule.request(true, now);
-    assert_eq!(schedule.take_due(now + Duration::from_secs(1)), Some(true));
+    assert_eq!(schedule.take_due(now), Some(1));
     schedule.request(false, now);
-    schedule.finish(false);
-    assert_eq!(schedule.take_due(now + Duration::from_secs(2)), Some(true));
-    schedule.finish(true);
+    schedule.finish();
+    assert_eq!(schedule.take_due(now + Duration::from_secs(2)), Some(1));
+    schedule.finish();
     schedule.request(false, now);
-    assert_eq!(schedule.take_due(now + Duration::from_secs(3)), Some(false));
+    assert_eq!(schedule.take_due(now + Duration::from_secs(3)), Some(1));
 }
 
 fn request(id: &str, generation: u64, interactive: bool, key: Option<&str>) -> QueryMeta {
@@ -170,4 +170,16 @@ fn accepted_work_executes_or_cancels_exactly_once_and_rejection_runs_neither() {
         *events.lock().unwrap(),
         [("old", false), ("new", true), ("waiting", false)]
     );
+}
+
+#[test]
+fn independent_projects_can_queue_the_same_feature_at_the_same_generation() {
+    let mut queue = QueryQueue::new(2);
+    let first = request("one", 1, false, Some("lens"));
+    let mut second = request("two", 1, false, Some("lens"));
+    second.project = "second".into();
+    queue.push(first, 1).unwrap();
+    assert_eq!(queue.push(second, 2).unwrap(), [] as [i32; 0]);
+    assert_eq!(queue.pop(), Some(1));
+    assert_eq!(queue.pop(), Some(2));
 }

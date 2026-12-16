@@ -17,7 +17,7 @@ impl ResolvedProject {
     /// # Errors
     /// Reports failures reading or decoding an existing input.
     pub fn refresh_sources(&self, paths: &BTreeSet<PathBuf>) -> Result<Option<Self>, LoadError> {
-        if !self.overlays.is_empty() || !self.only_root_files(paths) {
+        if !self.overlays.is_empty() || !paths.iter().all(|path| self.ordinary_root(path)) {
             return Ok(None);
         }
         match self.refresh_files(paths) {
@@ -29,21 +29,6 @@ impl ResolvedProject {
             },
             result => result,
         }
-    }
-
-    /// A directory dependency can overlap the root. Its API must then be regenerated too.
-    fn only_root_files(&self, paths: &BTreeSet<PathBuf>) -> bool {
-        let loaded = self.loaded();
-        paths.iter().all(|path| {
-            loaded
-                .source_inputs
-                .iter()
-                .any(|source| &source.canonical_path == path)
-                && !loaded
-                    .dependencies
-                    .iter()
-                    .any(|dependency| path.starts_with(&dependency.canonical_path))
-        })
     }
 
     fn refresh_files(&self, paths: &BTreeSet<PathBuf>) -> Result<Option<Self>, LoadError> {
@@ -138,6 +123,7 @@ impl ResolvedProject {
         let disk = Arc::new(Selection {
             loaded,
             metadata: Arc::clone(&self.disk.metadata),
+            roots: Arc::clone(&self.disk.roots),
         });
         Ok(Some(Self {
             current: Arc::clone(&disk),

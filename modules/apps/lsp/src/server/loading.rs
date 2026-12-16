@@ -179,11 +179,13 @@ impl Worker {
         let load_us = started.elapsed().as_micros();
         let projection_started = Instant::now();
         let disk = self.disk.as_ref().expect("loaded project");
-        let disk_changed = job
+        let previous = job
             .previous
             .as_ref()
-            .is_none_or(|prior| !prior.resolved.shares_disk_with(disk));
-        let resolved = disk
+            .filter(|prior| prior.resolved.shares_disk_with(disk));
+        let disk_changed = previous.is_none();
+        let resolved = previous
+            .map_or(disk, |prior| &prior.resolved)
             .with_overlays(job.overlays)
             .map_err(|error| error.to_string())?;
         if obsolete() {
@@ -239,23 +241,8 @@ impl Worker {
             Err(BuildError::Cancelled) => return Ok(None),
             Err(error) => return Err(error.to_string()),
         };
-        let rules = &resolved.loaded().root.manifest.lint_rules;
-        if &self.lint.rules != rules {
-            self.lint.rules.clone_from(rules);
-            self.lint.files.clear();
-        }
-        let lint = LintConfig::from_rules(rules).map_err(|error| error.to_string())?;
-        let view = snapshot.view();
-        self.lint
-            .files
-            .retain(|file, _| view.sources.contains_key(file));
-        for &file in view.sources.keys() {
-            if obsolete() {
-                return Ok(None);
-            }
-            if let Some(script) = view.analysis.hir(file) {
-                diagnostics.extend(self.lint.issues(file, script, &lint).iter().cloned());
-            }
+        if !self.lint.append(&snapshot, &obsolete, &mut diagnostics)? {
+            return Ok(None);
         }
         tracing::debug!(
             generation = job.generation,
@@ -286,6 +273,31 @@ struct LintCache {
 }
 
 impl LintCache {
+    fn append(
+        &mut self,
+        snapshot: &folio_build::ProjectSnapshot,
+        obsolete: &dyn Fn() -> bool,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) -> Result<bool, String> {
+        let rules = &snapshot.project().loaded().root.manifest.lint_rules;
+        if &self.rules != rules {
+            self.rules.clone_from(rules);
+            self.files.clear();
+        }
+        let lint = LintConfig::from_rules(rules).map_err(|error| error.to_string())?;
+        let view = snapshot.view();
+        self.files.retain(|file, _| view.sources.contains_key(file));
+        for &file in view.sources.keys() {
+            if obsolete() {
+                return Ok(false);
+            }
+            if let Some(script) = view.analysis.hir(file) {
+                diagnostics.extend(self.issues(file, script, &lint).iter().cloned());
+            }
+        }
+        Ok(true)
+    }
+
     fn issues(
         &mut self,
         file: folio_source::FileId,

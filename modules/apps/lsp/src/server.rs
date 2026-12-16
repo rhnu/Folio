@@ -48,7 +48,6 @@ pub(super) struct Server {
     project_id: String,
     shared: folio_project_resolve::io::SharedDeclarations,
     outlines: symbols::Cache,
-    disk_epoch: u64,
     changed_paths: BTreeSet<PathBuf>,
     watchers_plan: Option<folio_project_resolve::io::WatchPlan>,
     updates: ProjectUpdates,
@@ -85,7 +84,6 @@ impl Server {
             project_id: project_id.to_owned(),
             shared: workspace.shared.clone(),
             outlines: workspace.index.cache.clone(),
-            disk_epoch: 0,
             changed_paths: BTreeSet::new(),
             watchers_plan: None,
             updates: ProjectUpdates::default(),
@@ -141,7 +139,7 @@ impl Server {
             }
         }
         drop(publication);
-        Ok(())
+        self.poll_deferred()
     }
 
     fn reply(&self, id: &Value, result: &Value) -> Result<(), LspError> {
@@ -152,7 +150,7 @@ impl Server {
     }
 
     /// Invalidation and final worker publication share a barrier to close the stale-send race.
-    fn advance_generation(&self) -> Result<u64, LspError> {
+    fn advance_generation(&mut self) -> Result<(), LspError> {
         let publication = self
             .publication
             .lock()
@@ -160,7 +158,7 @@ impl Server {
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         drop(publication);
         self.queries.retain_generation(&self.project_id, generation);
-        Ok(generation)
+        self.poll_deferred()
     }
 
     fn error(&self, id: &Value, code: i32, message: &str) -> Result<(), LspError> {

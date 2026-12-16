@@ -178,6 +178,10 @@ impl Workspace {
         let mut rebind = false;
         for manifest in manifests {
             if !self.discovery.changed(&manifest) {
+                // An unopened mod may only have been seen by workspace symbol discovery.
+                if !manifest.exists() {
+                    self.index.manifest_changed(&manifest);
+                }
                 continue;
             }
             self.index.manifest_changed(&manifest);

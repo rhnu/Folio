@@ -9,33 +9,38 @@ use std::{
 #[derive(Default)]
 pub(super) struct ReloadSchedule {
     deadline: Option<Instant>,
-    refresh_disk: bool,
+    disk_epoch: u64,
     running: bool,
 }
 
 impl ReloadSchedule {
     pub fn queued(&self) -> bool { self.deadline.is_some() }
 
+    pub fn disk_epoch(&self) -> u64 { self.disk_epoch }
+
     pub fn request(&mut self, refresh_disk: bool, now: Instant) {
-        self.refresh_disk |= refresh_disk;
-        self.deadline = Some(now + Duration::from_millis(40));
+        let cold = self.disk_epoch == 0 && refresh_disk;
+        if refresh_disk {
+            self.disk_epoch += 1;
+        }
+        // Never move an existing deadline back during a continuous burst of edits.
+        self.deadline.get_or_insert(if cold {
+            now
+        } else {
+            now + Duration::from_millis(40)
+        });
     }
 
-    pub fn take_due(&mut self, now: Instant) -> Option<bool> {
+    pub fn take_due(&mut self, now: Instant) -> Option<u64> {
         if self.running || self.deadline.is_none_or(|deadline| deadline > now) {
             return None;
         }
         self.running = true;
         self.deadline = None;
-        Some(self.refresh_disk)
+        Some(self.disk_epoch)
     }
 
-    pub fn finish(&mut self, published: bool) {
-        self.running = false;
-        if published {
-            self.refresh_disk = false;
-        }
-    }
+    pub fn finish(&mut self) { self.running = false; }
 }
 
 type Task = Box<dyn FnOnce() + Send>;
