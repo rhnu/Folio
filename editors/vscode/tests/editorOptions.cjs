@@ -18,7 +18,7 @@ test('editor settings retain explicit false values alongside defaults', () => {
 
 test('navigation permits source and declaration documents and rejects executable schemes', () => {
   assert.equal(isNavigationUri('file:///C:/Mod/Source/Test.psc'), true);
-  assert.equal(isNavigationUri('folio-declaration:/ObjectReference.psc'), true);
+  assert.equal(isNavigationUri('folio-declaration:/project-1/ObjectReference.psc'), true);
   for (const uri of ['command:workbench.action.openSettings', 'https://example.com', 'untitled:Test', 'file:/a\n', null]) {
     assert.equal(isNavigationUri(uri), false);
   }
@@ -37,7 +37,7 @@ test('ranges reject reversed selections and locations validate both target and r
   assert.equal(isRange(selection), true);
   assert.equal(isRange({ start: selection.end, end: selection.start }), false);
   assert.equal(isRange({ start: { line: 2, character: 0 }, end: { line: 1, character: 50 } }), false);
-  assert.equal(isLocation({ uri: 'folio-declaration:/Script.psc', range: selection }), true);
+  assert.equal(isLocation({ uri: 'folio-declaration:/project-1/Script.psc', range: selection }), true);
   assert.equal(isLocation({ uri: 'command:arbitrary', range: selection }), false);
   assert.equal(isLocation({ uri: 'file:///test.psc' }), false);
 });

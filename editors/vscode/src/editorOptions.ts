@@ -40,10 +40,15 @@ export function isRange(value: unknown): value is ProtocolRange {
       || (range.start.line === range.end.line && range.start.character <= range.end.character));
 }
 
+/** Virtual declarations are identified by project and script, independently of the active tab. */
+export function declarationProject(uri: string): string | undefined {
+  return /^folio-declaration:\/([a-zA-Z0-9-]+)\/[^/?#\\]+\.psc$/.exec(uri)?.[1];
+}
+
 /** Restricts navigation to source documents and Folio's read-only declarations. */
 export function isNavigationUri(value: unknown): value is string {
-  return typeof value === 'string' && /^(?:file|folio-declaration):/i.test(value)
-    && !/[\u0000-\u001f\u007f]/u.test(value);
+  return typeof value === 'string' && !/[\u0000-\u001f\u007f]/u.test(value)
+    && (/^file:/i.test(value) || declarationProject(value) !== undefined);
 }
 
 export function isLocation(value: unknown): value is ProtocolLocation {

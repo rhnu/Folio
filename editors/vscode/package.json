@@ -79,7 +79,7 @@
           "type": "string",
           "default": "",
           "scope": "resource",
-          "description": "Optional folio.toml path, absolute or relative to the open workspace folder."
+          "description": "Override automatic project discovery for this workspace folder with an absolute or folder-relative folio.toml path."
         },
         "folio.server.logFilter": {
           "type": "string",
@@ -121,7 +121,7 @@
   "scripts": {
     "compile": "tsc -p .",
     "check": "tsc -p . --noEmit",
-    "test": "npm run compile && node --test tests/editorOptions.cjs tests/serverStatus.cjs tests/declarationRefresh.cjs",
+    "test": "npm run compile && node --test tests/discovery.cjs tests/editorOptions.cjs tests/serverStatus.cjs tests/declarationRefresh.cjs",
     "vscode:prepublish": "npm run compile",
     "package": "vsce package",
     "publish": "vsce publish"

@@ -1,26 +1,29 @@
-/** Coalesces project generations without carrying them across server sessions. */
+/** Coalesce changes independently so parallel projects can use the same generations. */
 export class DeclarationRefresh {
-  private generation: number | undefined;
-  private pending = false;
+  private readonly generations = new Map<string, number>();
+  private pending = new Set<string>();
 
-  request(generation?: number): boolean {
-    if (generation !== undefined) {
-      if (!Number.isSafeInteger(generation) || generation < 0
-        || (this.generation !== undefined && generation <= this.generation)) { return false; }
-      this.generation = generation;
-    }
-    this.pending = true;
+  request(project: string, generation: number): boolean {
+    if (!project || !Number.isSafeInteger(generation) || generation < 0
+      || generation <= (this.generations.get(project) ?? -1)) { return false; }
+    this.generations.set(project, generation);
+    this.pending.add(project);
     return true;
   }
 
-  take(): boolean {
-    const pending = this.pending;
-    this.pending = false;
-    return pending;
+  take(): ReadonlySet<string> {
+    const projects = this.pending;
+    this.pending = new Set<string>();
+    return projects;
+  }
+
+  remove(project: string): void {
+    this.generations.delete(project);
+    this.pending.add(project);
   }
 
   reset(): void {
-    this.generation = undefined;
-    this.pending = false;
+    this.generations.clear();
+    this.pending.clear();
   }
 }
