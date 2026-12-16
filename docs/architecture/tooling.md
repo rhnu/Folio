@@ -124,7 +124,7 @@ Executable lookup checks the extension setting, then `PATH`, then the repository
 
 ## Repository maintenance
 
-[Rusteward](https://github.com/RhNu/Rusteward) provides Rust formatting, Clippy, source-layout policies, and effective code-line checks across the Cargo workspace. These contributor commands are separate from Folio's Papyrus `fmt` and `lint` operations. The repository's `rust-toolchain.toml` selects Rust and the rustfmt/Clippy components.
+[Rusteward](https://github.com/RhNu/Rusteward) provides Rust formatting, Clippy, source-layout policies, and effective code-line checks across the Cargo workspace. These contributor commands are separate from Folio's Papyrus `fmt` and `lint` operations. The workspace follows the stable Rust channel with rustfmt and Clippy through [`rust-toolchain.toml`](../../rust-toolchain.toml). Cargo manifests use edition 2024 and declare no minimum Rust version.
 
 Install Rusteward once with `cargo install --git https://github.com/RhNu/Rusteward.git --locked rusteward`. Run these commands from the workspace or any member directory:
 

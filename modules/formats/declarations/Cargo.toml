@@ -2,7 +2,6 @@
 name = "folio-format-declarations"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
 
 [dependencies]
 folio-profiles = { path = "../../foundation/profiles" }

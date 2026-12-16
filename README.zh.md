@@ -78,7 +78,7 @@ path = "../OtherMod/Source/Scripts"
 
 [Papyrus 语言参考](docs/papyrus.md) 整理 Skyrim 基线、[游戏方言差异](docs/papyrus/dialects.md)和[引擎语义](docs/papyrus/runtime.md)，并注明来源及尚未解决的规范问题。Folio 实现 `skyrim` 方言和 `skyrim-se` 生成目标。源码与依赖声明允许带默认值的参数位于必填参数之前，并共享字面量默认值、属性形式和声明标志校验；语义分析检查词法作用域、转换、访问器权限和继承契约。[编译管线](docs/architecture/compiler.md) 说明当前实现。Folio 扩展和尚未完成的 CK／引擎验证仍明确记录在参考文档及[符合性路线图](docs/planning/roadmap.md#papyrus-conformance)中。[工具与编辑器服务](docs/architecture/tooling.md) 介绍格式化、lint、诊断、导航及语言服务器的项目模型。
 
-VS Code 客户端提供 `.psc` 文件图标、语法与语义高亮、带文档和来源链接的声明 hover、针对关键字、内置类型、字面量和运算符的离线 Skyrim 语言 hover、补全、签名提示、引用查询、继承导航、CodeLens、参数提示、经过验证的项目符号重命名、符号搜索和格式化。语言 hover 在源码和只读 API 文档中提供字面量值、示例与 Creation Kit 参考链接。没有 PSC 源码的依赖以只读 API 声明视图打开。它优先使用配置的 Folio 可执行文件或目录，然后搜索 `PATH`。在 `editors/vscode` 运行 `npm ci` 和 `npm run package` 可打包客户端。VSIX 不包含 Folio 可执行文件。安装、设置、调试和发布方式见[扩展 README](editors/vscode/README.md)。
+客户端需要 VS Code 1.150.0 或更高版本。它提供 `.psc` 文件图标、语法与语义高亮、带文档和来源链接的声明 hover、针对关键字、内置类型、字面量和运算符的离线 Skyrim 语言 hover、补全、签名提示、引用查询、继承导航、CodeLens、参数提示、经过验证的项目符号重命名、符号搜索和格式化。语言 hover 在源码和只读 API 文档中提供字面量值、示例与 Creation Kit 参考链接。没有 PSC 源码的依赖以只读 API 声明视图打开。它优先使用配置的 Folio 可执行文件或目录，然后搜索 `PATH`。在 `editors/vscode` 运行 `npm ci` 和 `npm run package` 可打包客户端。VSIX 不包含 Folio 可执行文件。安装、设置、调试和发布方式见[扩展 README](editors/vscode/README.md)。
 
 项目加载与分析在后台运行。VS Code 状态栏显示加载阶段和进度；项目就绪后刷新语义高亮、CodeLens 和参数提示。会话缓存复用未变化的依赖声明，并在编辑器查询之间共享分析结果和符号索引。补全先从名称索引筛选再生成候选；交互查询优先于自动刷新，同时保证后台工作获得执行机会。
 
@@ -93,7 +93,7 @@ Rust crate 位于 `modules/<domain>/<crate>`，VS Code 客户端位于 `editors/
 
 [AGENTS.md](AGENTS.md) 记录项目约束。公开配置或行为变化时，同步更新两个语言版本的 README 和所属专题。未完成工作与验证缺口集中在[路线图](docs/planning/roadmap.md)。
 
-使用 [Rusteward](https://github.com/RhNu/Rusteward) 格式化 Rust 代码并执行质量检查。通过 `cargo install --git https://github.com/RhNu/Rusteward.git --locked rusteward` 安装，然后运行：
+工作区跟随 Rust 稳定通道，并启用 rustfmt 和 Clippy。使用 [Rusteward](https://github.com/RhNu/Rusteward) 格式化 Rust 代码并执行质量检查。通过 `cargo install --git https://github.com/RhNu/Rusteward.git --locked rusteward` 安装，然后运行：
 
 ```powershell
 cargo dev format --locked

@@ -6,12 +6,12 @@ TextMate highlighting uses conventional scopes. The server refines resolved func
 
 ## Package and install locally
 
-Use Node.js 22 or later. Run these commands from this directory:
+The extension requires VS Code 1.150.0 or later. To build the VSIX, use Node.js 22 or later and run the following commands from this directory.
 
 ```powershell
 npm ci
 npm run package
-code --install-extension .\folio-vscode-0.2.1.vsix
+code --install-extension .\folio-vscode-0.3.0.vsix
 ```
 
 Packaging compiles TypeScript and generates `folio-vscode-<version>.vsix`, with the version taken from `package.json`. Use that filename if the package version differs from the example. VS Code also supports **Install from VSIX** in the Extensions view. Repackage and install a new VSIX after changes.
