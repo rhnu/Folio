@@ -1,10 +1,12 @@
 //! Pure navigation into a supplied PSC snapshot; never resolves filesystem paths.
 
+use std::sync::Arc;
+
 use folio_hir::{MemberNamespace, Symbol, SymbolKey};
 use folio_papyrus::{PapyrusDialect, SyntaxKind, SyntaxNode, parse};
 use folio_source::{FileId, TextRange};
 
-use crate::{IdeSnapshot, symbols::declaration_name};
+use crate::{DeclarationDocument, IdeSnapshot, symbols::declaration_name};
 
 /// Preserve the selected semantic owner when navigating inherited external members.
 pub fn referenced_symbol(view: &IdeSnapshot, file: FileId, byte: usize) -> Option<Symbol> {
@@ -57,39 +59,31 @@ pub fn external_declaration_symbol(
     if declaration != range {
         return None;
     }
-    (declaration_range(&root, &symbol) == Some(range)).then_some(symbol)
+    let key = SymbolKey::new(&symbol);
+    let mut matches = declarations(&root, &owner).filter(|(item, _)| SymbolKey::new(item) == key);
+    (matches.next()?.1 == range && matches.next().is_none()).then_some(symbol)
 }
 
-/// Find one declaration name in the matching script and state, without checking bodies.
-/// Ambiguous declarations produce no navigation.
-pub fn external_declaration_range(
-    text: &str,
-    symbol: &Symbol,
-    dialect: PapyrusDialect,
-) -> Option<TextRange> {
-    declaration_range(&parse(text, dialect).syntax(), symbol)
-}
-
-fn declaration_range(root: &SyntaxNode, symbol: &Symbol) -> Option<TextRange> {
-    let script = root
-        .children()
-        .find(|node| node.kind() == SyntaxKind::ScriptDecl)?;
-    let (script_name, script_range) = declaration_name(&script, "scriptname")?;
-    let wanted = SymbolKey::new(symbol);
-    match symbol {
-        Symbol::Script(_) => {
-            return (wanted == SymbolKey::new(&Symbol::Script(script_name)))
-                .then_some(script_range);
-        },
-        Symbol::Member { .. } | Symbol::StateMember { .. } => {},
-        _ => return None,
+pub(crate) fn psc_document(text: Arc<str>, dialect: PapyrusDialect) -> DeclarationDocument {
+    let root = parse(&text, dialect).syntax();
+    let mut names = Vec::new();
+    if let Some(script) = root.children().find(|node| node.kind() == SyntaxKind::ScriptDecl)
+        && let Some((owner, range)) = declaration_name(&script, "scriptname")
+    {
+        names.push((Symbol::Script(owner.clone()), range));
+        names.extend(declarations(&root, &owner));
     }
-    let mut matches = root
-        .descendants()
-        .filter_map(|node| exported_member(&node, &script_name))
-        .filter(|(symbol, _)| SymbolKey::new(symbol) == wanted);
-    let (_, range) = matches.next()?;
-    matches.next().is_none().then_some(range)
+    DeclarationDocument::new(text, names)
+}
+
+/// Only the root and state blocks export members. Avoid scanning statement bodies.
+fn declarations<'a>(root: &'a SyntaxNode, owner: &'a str) -> impl Iterator<Item = (Symbol, TextRange)> + 'a {
+    let state_members = root.children()
+        .filter(|node| node.kind() == SyntaxKind::StateDecl)
+        .flat_map(|state| state.children())
+        .filter(|block| block.kind() == SyntaxKind::Block)
+        .flat_map(|block| block.children());
+    root.children().chain(state_members).filter_map(|node| exported_member(&node, owner))
 }
 
 /// Accessor functions and locals belong to the enclosing member.

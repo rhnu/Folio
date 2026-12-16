@@ -371,13 +371,27 @@ fn member_declaration(member: &Member) -> String {
 pub struct DeclarationDocument {
     pub text: Arc<str>,
     pub declarations: Vec<(Symbol, TextRange)>,
-    ranges: HashMap<SymbolKey, TextRange>,
+    ranges: HashMap<SymbolKey, Option<TextRange>>,
     lines: Arc<LineIndex>,
 }
 
 impl DeclarationDocument {
+    pub(crate) fn new(text: Arc<str>, declarations: Vec<(Symbol, TextRange)>) -> Self {
+        let mut ranges = HashMap::with_capacity(declarations.len());
+        for (symbol, range) in &declarations {
+            // A duplicated declaration in an edited dependency has no unique target.
+            ranges.entry(SymbolKey::new(symbol)).and_modify(|value| *value = None).or_insert(Some(*range));
+        }
+        let lines = Arc::new(LineIndex::from_arc(Arc::clone(&text)));
+        Self { text, declarations, ranges, lines }
+    }
+
+    pub(crate) fn span(&self, symbol: &Symbol) -> Option<TextRange> {
+        self.ranges.get(&SymbolKey::new(symbol)).copied().flatten()
+    }
+
     pub fn declaration_range(&self, symbol: &Symbol, encoding: crate::PositionEncoding) -> Option<crate::Range> {
-        let range = *self.ranges.get(&SymbolKey::new(symbol))?;
+        let range = self.span(symbol)?;
         crate::PositionIndex { text: &self.text, lines: Arc::clone(&self.lines) }.range(range, encoding)
     }
 }
@@ -439,13 +453,7 @@ pub(crate) fn render_document(script: &folio_format_declarations::Script) -> Dec
         }
         text.push_str("EndState\n\n");
     }
-    let mut ranges = HashMap::with_capacity(declarations.len());
-    for (symbol, range) in &declarations {
-        ranges.entry(SymbolKey::new(symbol)).or_insert(*range);
-    }
-    let text: Arc<str> = text.into();
-    let lines = Arc::new(LineIndex::from_arc(Arc::clone(&text)));
-    DeclarationDocument { text, declarations, ranges, lines }
+    DeclarationDocument::new(text.into(), declarations)
 }
 
 fn append_documentation(text: &mut String, documentation: Option<&str>) {

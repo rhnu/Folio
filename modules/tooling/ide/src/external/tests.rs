@@ -1,5 +1,25 @@
 use super::*;
 
+fn external_declaration_range(text: &str, symbol: &Symbol, dialect: PapyrusDialect) -> Option<TextRange> {
+    psc_document(text.into(), dialect).span(symbol)
+}
+
+#[test]
+fn edited_dependency_replaces_its_index_but_older_readers_keep_the_original() {
+    let view = crate::tests::project(&[("Main", "ScriptName Main\n")]);
+    let symbol = Symbol::Member {
+        namespace: MemberNamespace::Callable,
+        script: "Api".into(),
+        name: "Work".into(),
+    };
+    let read = |text: &str| view.psc_document("Api", text.into(), PapyrusDialect::Skyrim);
+    let original = read("ScriptName Api\nFunction Work() Native\n");
+    let edited = read("ScriptName Api\nFunction Other() Native\n");
+    assert_eq!(edited.span(&symbol), None);
+    let span = original.span(&symbol).unwrap();
+    assert_eq!(&original.text[span.start..span.end], "Work");
+}
+
 #[test]
 fn inverse_declaration_navigation_preserves_state_and_type_owner() {
     let text = "Scriptname Child Extends Base\nBase Property Owner Auto\nState Busy\n Function Work()\n EndFunction\nEndState\n";

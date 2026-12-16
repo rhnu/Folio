@@ -26,6 +26,7 @@ struct SyntaxCache {
 struct QueryCache {
     syntax: BTreeMap<FileId, Arc<SyntaxCache>>,
     api: Arc<ApiDocuments>,
+    psc: Mutex<HashMap<(String, folio_papyrus::PapyrusDialect), Arc<DeclarationDocument>>>,
     occurrences: BTreeMap<FileId, OnceLock<Vec<SymbolOccurrence>>>,
     declarations: OnceLock<DeclarationIndex>,
     references: OnceLock<HashMap<SymbolKey, Vec<SymbolOccurrence>>>,
@@ -74,6 +75,7 @@ impl IdeSnapshot {
             cache: Arc::new(QueryCache {
                 syntax,
                 api,
+                psc: Mutex::default(),
                 occurrences,
                 declarations: OnceLock::new(),
                 references: OnceLock::new(),
@@ -133,6 +135,24 @@ impl IdeSnapshot {
         let document = Arc::new(crate::presentation::render_document(script));
         let mut documents = api.lock().expect("API cache lock");
         Some(Arc::clone(documents.entry(script.name.clone()).or_insert(document)))
+    }
+
+    /// Index each selected dependency lazily. Navigation needs the exact source
+    /// buffer, since comments can move a declaration without changing its API.
+    ///
+    /// # Panics
+    /// Panics if another thread panicked while accessing this snapshot's PSC cache.
+    pub fn psc_document(&self, owner: &str, text: Arc<str>, dialect: folio_papyrus::PapyrusDialect) -> Arc<DeclarationDocument> {
+        let key = (owner.to_ascii_lowercase(), dialect);
+        let cache = &self.cache.psc;
+        if let Some(document) = cache.lock().expect("PSC cache lock").get(&key)
+            && (Arc::ptr_eq(&document.text, &text) || document.text == text)
+        {
+            return Arc::clone(document);
+        }
+        let document = Arc::new(crate::external::psc_document(text, dialect));
+        cache.lock().expect("PSC cache lock").insert(key, Arc::clone(&document));
+        document
     }
 
     fn declarations(&self) -> Option<&DeclarationIndex> {

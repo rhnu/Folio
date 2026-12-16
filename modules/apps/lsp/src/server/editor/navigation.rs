@@ -82,14 +82,11 @@ impl QueryContext {
         }
         let owner = folio_ide::symbol_script(symbol)?;
         if let Some((path, text)) = self.project.declaration_source(owner)
-            && let Some(range) = folio_ide::external_declaration_range(
-                &text,
-                symbol,
-                self.project.resolved.context().dialect,
-            )
+            && let Some(range) = view.psc_document(owner, text, self.project.resolved.context().dialect)
+                .declaration_range(symbol, self.encoding)
         {
             return Some(
-                json!({"uri":self.opened.uri(&path)?,"range":range_json(folio_ide::range(&text, range, self.encoding)?)}),
+                json!({"uri":self.opened.uri(&path)?,"range":range_json(range)}),
             );
         }
         if !self.virtual_documents {
