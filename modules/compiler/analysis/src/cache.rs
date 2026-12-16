@@ -7,7 +7,8 @@ use std::{
 
 use crate::AnalysisCancelled;
 
-pub(crate) struct SingleFlight<T> {
+/// Compute one immutable result across readers with independent cancellation.
+pub struct SingleFlight<T> {
     value: OnceLock<T>,
     running: Mutex<bool>,
     ready: Condvar,
@@ -24,10 +25,17 @@ impl<T> Default for SingleFlight<T> {
 }
 
 impl<T> SingleFlight<T> {
-    pub(crate) fn get(&self) -> Option<&T> { self.value.get() }
+    pub fn get(&self) -> Option<&T> { self.value.get() }
 
-    /// Only one caller computes; cancellation releases ownership for a later retry.
-    pub(crate) fn warm(
+    /// Only one caller computes. Cancellation releases ownership for a later retry.
+    /// The computation must not recursively wait for this cell.
+    ///
+    /// # Errors
+    /// Returns an error if this request was cancelled before publication.
+    ///
+    /// # Panics
+    /// Propagates panics in the computation after releasing waiting readers.
+    pub fn warm(
         &self,
         cancelled: &dyn Fn() -> bool,
         compute: impl FnOnce() -> Result<T, AnalysisCancelled>,
@@ -58,11 +66,11 @@ impl<T> SingleFlight<T> {
             );
         }
         let _ownership = Running(self);
-        tracing::debug!("claimed semantic initialization");
+        tracing::debug!("claimed shared query initialization");
         let value =
-            compute().inspect_err(|_| tracing::debug!("semantic initialization cancelled"))?;
+            compute().inspect_err(|_| tracing::debug!("shared query initialization cancelled"))?;
         if cancelled() {
-            tracing::debug!("discarded cancelled semantic initialization");
+            tracing::debug!("discarded cancelled shared query initialization");
             return Err(AnalysisCancelled);
         }
         let _already_published = self.value.set(value);

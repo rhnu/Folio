@@ -82,6 +82,13 @@ impl ResolvedProject {
         Some(&self.disk_sources()[*self.disk.roots.get(path)?])
     }
 
+    /// Current root text, including buffers that introduced a new source.
+    #[must_use]
+    pub fn root_text(&self, path: &Path) -> Option<&Arc<str>> {
+        let index = *self.current.roots.get(path)?;
+        Some(self.source_text(&self.loaded().source_inputs[index]))
+    }
+
     fn ordinary_root(&self, path: &Path) -> bool {
         self.disk.roots.contains_key(path)
             && !self

@@ -113,7 +113,7 @@ impl Workspace {
         Ok(id)
     }
 
-    pub(crate) fn poll_background(&mut self) -> Result<(), LspError> {
+    pub(crate) fn poll_background(&mut self) -> Result<bool, LspError> {
         let mut rebind = false;
         for project in self.projects.values_mut() {
             project.poll_background()?;
@@ -129,7 +129,7 @@ impl Workspace {
         if !self.shutdown {
             self.flush_updates()?;
         }
-        Ok(())
+        Ok(self.projects.values().any(|p| p.reload.busy()))
     }
 
     pub(crate) fn handle(&mut self, message: &Value) -> Result<bool, LspError> {

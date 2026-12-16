@@ -206,3 +206,30 @@ fn changing_only_artifact_options_reuses_analysis_but_preserves_both_contexts() 
     assert!(original.project().context().build.debug_info);
     assert!(!updated.project().context().build.debug_info);
 }
+
+#[test]
+fn live_root_edits_and_discard_keep_file_identity_and_snapshot_isolation() {
+    let disk = support::resolve(&support::fixture("Scriptname Root\n", "Root"));
+    let path = disk.loaded().source_inputs[0].canonical_path.clone();
+    let mut service = ProjectAnalysis::new();
+    let first = service.sync_project(&disk).unwrap();
+    let file = first.view().analysis.file_ids().next().unwrap();
+    let edited = disk
+        .with_overlays(BTreeMap::from([(path, Arc::from("Scriptname Other\n"))]))
+        .unwrap();
+    let live = service.sync_project(&edited).unwrap();
+    let repeated = service.sync_project(&edited).unwrap();
+    let closed = service.sync_project(&disk).unwrap();
+    assert_eq!(first.view().analysis.text(file), Some("Scriptname Root\n"));
+    assert_eq!(live.view().analysis.text(file), Some("Scriptname Other\n"));
+    assert!(matches!(
+        live.view().issues.as_slice(),
+        [SourceIssue::NameMismatch { .. }]
+    ));
+    assert_eq!(
+        repeated.view().analysis.revision(file),
+        live.view().analysis.revision(file)
+    );
+    assert_eq!(closed.view().analysis.text(file), Some("Scriptname Root\n"));
+    assert_eq!(closed.view().issues, [] as [SourceIssue; 0]);
+}

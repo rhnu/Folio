@@ -14,6 +14,8 @@ pub(super) struct ReloadSchedule {
 }
 
 impl ReloadSchedule {
+    pub fn busy(&self) -> bool { self.running || self.queued() }
+
     pub fn queued(&self) -> bool { self.deadline.is_some() }
 
     pub fn disk_epoch(&self) -> u64 { self.disk_epoch }

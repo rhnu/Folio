@@ -5,6 +5,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
+use folio_analysis::{AnalysisCancelled, SingleFlight};
 use folio_build::ProjectAnalysisView;
 use folio_hir::{Symbol, SymbolKey};
 use folio_source::{FileId, LineIndex, SourceSpan};
@@ -15,6 +16,8 @@ mod hierarchy;
 pub(crate) use hierarchy::HierarchyIndex;
 
 type DeclarationIndex = HashMap<SymbolKey, Vec<SourceSpan>>;
+type PscDocuments =
+    Mutex<HashMap<(String, folio_papyrus::PapyrusDialect), Arc<DeclarationDocument>>>;
 type ApiDocuments = Mutex<HashMap<String, Arc<DeclarationDocument>>>;
 
 #[derive(Default)]
@@ -26,11 +29,11 @@ struct SyntaxCache {
 struct QueryCache {
     syntax: BTreeMap<FileId, Arc<SyntaxCache>>,
     api: Arc<ApiDocuments>,
-    psc: Mutex<HashMap<(String, folio_papyrus::PapyrusDialect), Arc<DeclarationDocument>>>,
-    occurrences: BTreeMap<FileId, OnceLock<Vec<SymbolOccurrence>>>,
-    declarations: OnceLock<DeclarationIndex>,
-    references: OnceLock<HashMap<SymbolKey, Vec<SymbolOccurrence>>>,
-    hierarchy: OnceLock<HierarchyIndex>,
+    psc: Arc<PscDocuments>,
+    occurrences: BTreeMap<FileId, Arc<SingleFlight<Vec<SymbolOccurrence>>>>,
+    declarations: Arc<SingleFlight<DeclarationIndex>>,
+    references: SingleFlight<HashMap<SymbolKey, Vec<SymbolOccurrence>>>,
+    hierarchy: SingleFlight<HierarchyIndex>,
 }
 
 /// Shares lazy query indices across requests over precisely the same analysis inputs.
@@ -60,32 +63,54 @@ impl IdeSnapshot {
                 (file, cache.unwrap_or_default())
             })
             .collect();
-        let api = previous
-            .filter(|old| {
-                std::ptr::eq(
-                    old.analysis.external_declarations(),
-                    project.analysis.external_declarations(),
-                )
-            })
-            .map_or_default(|old| Arc::clone(&old.cache.api));
+        let same_api = previous.filter(|old| {
+            std::ptr::eq(
+                old.analysis.external_declarations(),
+                project.analysis.external_declarations(),
+            )
+        });
+        // Occurrences also depend on type references and named argument definitions
+        // from other files. A matching local parse alone cannot prove their validity.
+        let stable = same_api.filter(|old| old.same_definitions(&project));
         let occurrences = project
             .analysis
             .file_ids()
-            .map(|file| (file, OnceLock::new()))
+            .map(|file| {
+                let cell = stable.and_then(|old| {
+                    let before = old.analysis.cached_hir(file)?;
+                    let after = project.analysis.cached_hir(file)?;
+                    Arc::ptr_eq(before, after).then(|| Arc::clone(&old.cache.occurrences[&file]))
+                });
+                (file, cell.unwrap_or_default())
+            })
             .collect();
         Self {
             project,
             cache: Arc::new(QueryCache {
                 syntax,
-                api,
-                psc: Mutex::default(),
+                api: same_api.map_or_default(|old| Arc::clone(&old.cache.api)),
+                psc: same_api.map_or_default(|old| Arc::clone(&old.cache.psc)),
                 occurrences,
-                declarations: OnceLock::new(),
-                references: OnceLock::new(),
-                hierarchy: OnceLock::new(),
+                declarations: stable.map_or_default(|old| Arc::clone(&old.cache.declarations)),
+                references: SingleFlight::default(),
+                hierarchy: SingleFlight::default(),
             }),
             cancelled: Arc::new(|| false),
         }
+    }
+
+    fn same_definitions(&self, next: &ProjectAnalysisView) -> bool {
+        self.analysis.file_ids().eq(next.analysis.file_ids())
+            && next.analysis.file_ids().all(|file| {
+                self.analysis
+                    .cached_hir(file)
+                    .zip(next.analysis.cached_hir(file))
+                    .is_some_and(|(before, after)| {
+                        Arc::ptr_eq(before, after)
+                            || (before.name == after.name
+                                && before.declarations == after.declarations)
+                    })
+            })
     }
 
     /// Adds cooperative cancellation while keeping every completed immutable index shared.
@@ -124,12 +149,14 @@ impl IdeSnapshot {
 
     pub(crate) fn outline_ref(&self, file: FileId) -> Option<&Arc<Outline>> {
         let cell = &self.cache.syntax.get(&file)?.outline;
-        cached(self, cell, || {
-            let parse = self.analysis.parse(file)?;
-            Some(Arc::new(Outline::new(crate::symbols::outline(
-                &parse.syntax(),
-            ))))
-        })
+        if self.is_cancelled() {
+            return None;
+        }
+        if let Some(outline) = cell.get() {
+            return Some(outline);
+        }
+        let parse = self.analysis.parse(file)?;
+        Some(cell.get_or_init(|| Arc::new(Outline::new(crate::symbols::outline(&parse.syntax())))))
     }
 
     pub(crate) fn api_document(&self, name: &str) -> Option<Arc<DeclarationDocument>> {
@@ -255,25 +282,15 @@ impl IdeSnapshot {
     }
 }
 
-/// Build outside the cell: interruption never commits an incomplete index, and
-/// simultaneous requests may finish independently without holding a shared mutex.
+/// One builder per index. References depend on occurrences, which may consult
+/// declarations. The reverse dependencies would re-enter an unfinished query.
 fn cached<'a, T>(
     view: &IdeSnapshot,
-    cell: &'a OnceLock<T>,
+    cell: &'a SingleFlight<T>,
     build: impl FnOnce() -> Option<T>,
 ) -> Option<&'a T> {
-    if view.is_cancelled() {
-        return None;
-    }
-    if let Some(value) = cell.get() {
-        return Some(value);
-    }
-    let value = build()?;
-    if view.is_cancelled() {
-        return None;
-    }
-    drop(cell.set(value));
-    cell.get()
+    cell.warm(&|| view.is_cancelled(), || build().ok_or(AnalysisCancelled))
+        .ok()
 }
 
 impl From<ProjectAnalysisView> for IdeSnapshot {

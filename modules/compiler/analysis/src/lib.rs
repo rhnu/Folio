@@ -13,6 +13,7 @@ use folio_source::{FileId, LineIndex, Revision, SourceSpan};
 use salsa::Setter as _;
 
 mod cache;
+pub use cache::SingleFlight;
 mod intrinsics;
 mod semantic;
 pub use intrinsics::{IntrinsicSignature, intrinsic_signature};
@@ -441,6 +442,11 @@ impl AnalysisView {
     /// Reports errors in external declarations without pretending they have a source `FileId`.
     pub fn project_diagnostics(&self) -> Vec<Diagnostic> {
         self.semantic().project_diagnostics.clone()
+    }
+
+    /// Inspect completed bindings without triggering semantic work on a cold view.
+    pub fn cached_hir(&self, file: FileId) -> Option<&Arc<Script>> {
+        Some(&self.semantic.get()?.file(file)?.script)
     }
 
     /// Returns a partial typed model even when sibling syntax or names are invalid.

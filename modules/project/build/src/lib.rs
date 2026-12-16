@@ -304,9 +304,6 @@ impl ProjectSnapshot {
 
 /// API documentation and source positions matter to the IDE, even when PEX can be reused.
 fn same_declarations(previous: &ResolvedProject, current: &ResolvedProject) -> bool {
-    if std::ptr::eq(previous.metadata(), current.metadata()) {
-        return true;
-    }
     let old = previous.loaded();
     let new = current.loaded();
     previous.context().dialect == current.context().dialect
@@ -344,20 +341,28 @@ impl ProjectAnalysis {
         &mut self,
         project: &ResolvedProject,
     ) -> Result<ProjectSnapshot, ProjectionError> {
-        let reuse = self
+        if self
             .selected
             .as_ref()
-            .is_some_and(|cached| same_declarations(cached, project));
-        let (sources, declarations) = if reuse {
-            (selected_root_sources(project)?, None)
+            .is_some_and(|old| std::ptr::eq(old.metadata(), project.metadata()))
+        {
+            self.update_texts(project)?;
         } else {
-            let selected = selected_inputs(project)?;
-            (selected.sources, Some(selected.declarations))
-        };
-        tracing::debug!(reuse, "selected declaration projection cache");
-        self.apply_sources(sources)?;
-        if let Some(declarations) = declarations {
-            self.analysis.set_external_declarations(declarations);
+            let reuse = self
+                .selected
+                .as_ref()
+                .is_some_and(|cached| same_declarations(cached, project));
+            let (sources, declarations) = if reuse {
+                (selected_root_sources(project)?, None)
+            } else {
+                let selected = selected_inputs(project)?;
+                (selected.sources, Some(selected.declarations))
+            };
+            tracing::debug!(reuse, "selected declaration projection cache");
+            self.apply_sources(sources)?;
+            if let Some(declarations) = declarations {
+                self.analysis.set_external_declarations(declarations);
+            }
         }
         self.selected = Some(project.clone());
         let context = project.context();
@@ -368,6 +373,48 @@ impl ProjectAnalysis {
             project: project.clone(),
             view: Arc::new(self.source_view()),
         })
+    }
+
+    // Immutable selection identity guarantees the same paths, dialect and provider set.
+    // Keep file IDs and avoid walking SDK scripts or rebuilding the active source map.
+    fn update_texts(&mut self, project: &ResolvedProject) -> Result<(), ProjectionError> {
+        let mut changes = Vec::new();
+        for (key, active) in &self.active {
+            let text = project
+                .root_text(&key.canonical_path)
+                .ok_or(ProjectionError::MissingSelectedProvider)?;
+            if Arc::ptr_eq(text, &active.source.text) || **text == *active.source.text {
+                continue;
+            }
+            let revision = Revision(
+                active
+                    .revision
+                    .0
+                    .checked_add(1)
+                    .ok_or(ProjectionError::RevisionExhausted(active.file))?,
+            );
+            changes.push((key.clone(), active.file, revision, Arc::clone(text)));
+        }
+        self.analysis
+            .apply_batch(
+                changes
+                    .iter()
+                    .map(|(_, file, revision, text)| InputEdit::Upsert {
+                        file: *file,
+                        revision: *revision,
+                        text: Arc::clone(text),
+                        dialect: project.context().dialect,
+                    }),
+            )
+            .map_err(ProjectionError::Input)?;
+        tracing::debug!(changed = changes.len(), "updated selected root texts");
+        for (key, file, revision, text) in changes {
+            let active = self.active.get_mut(&key).expect("known active source");
+            active.source.text = text;
+            active.revision = revision;
+            self.known.insert(key, (file, revision));
+        }
+        Ok(())
     }
 
     /// Pure source projection; no file access or duplicate parser is involved.
