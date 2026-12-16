@@ -1,8 +1,8 @@
 //! Rich hover, definition locations, and project-wide navigation.
-use folio_hir::SymbolKey;
+use folio_hir::MemberNamespace;
 
 use super::{
-    QueryContext, QueryResult, Symbol, TextRange, Value, json, parse_position, presentation,
+    QueryContext, QueryResult, Symbol, Value, json, parse_position, presentation,
     range_json, requests,
 };
 
@@ -21,6 +21,15 @@ impl QueryContext {
         if method == "textDocument/hover" {
             return Ok(self.hover(params).unwrap_or(Value::Null));
         }
+        if method == "textDocument/documentHighlight" {
+            let Some((file, byte)) = self.at(params) else {
+                return Ok(json!([]));
+            };
+            let positions = view.positions(file).expect("project source");
+            return Ok(Value::Array(folio_ide::document_highlights(view, file, byte).iter().filter_map(|span| {
+                Some(json!({"range":range_json(positions.range(span.range, self.encoding)?),"kind":1}))
+            }).collect()));
+        }
         let Some(symbol) = self.occurrence(params) else {
             return Ok(Value::Null);
         };
@@ -28,7 +37,7 @@ impl QueryContext {
             "textDocument/definition" | "textDocument/declaration" => {
                 self.declaration_location(&symbol).unwrap_or(Value::Null)
             },
-            "textDocument/references" => json!(
+            "textDocument/references" => Value::Array(
                 self.locations(&folio_ide::references_of(
                     view,
                     &symbol,
@@ -37,30 +46,26 @@ impl QueryContext {
                         .unwrap_or(false)
                 ))
             ),
-            "textDocument/implementation" => json!(self.implementation_locations(&symbol)),
-            "textDocument/documentHighlight" => {
-                let Some((file, byte)) = self.at(params) else {
-                    return Ok(json!([]));
-                };
-                let text = view.analysis.text(file).unwrap_or("");
-                json!(folio_ide::document_highlights(view, file, byte).iter().filter_map(|span| {
-                    Some(json!({"range":range_json(folio_ide::range(text, span.range, self.encoding)?),"kind":1}))
-                }).collect::<Vec<_>>())
-            },
+            "textDocument/implementation" => Value::Array(self.implementation_locations(&symbol)),
             _ => Value::Null,
         };
         Ok(result)
     }
 
-    pub(super) fn declaration_text(&self, owner: &str) -> Option<String> {
-        let document = folio_ide::declaration_document(&self.project.view, owner)?;
+    fn declaration_prefix(&self, owner: &str) -> String {
         let origin =
             requests::symbol_origin(self.project.resolved.metadata(), owner).unwrap_or_default();
-        Some(format!(
-            "; {owner} · {}\n; Read-only API of the selected provider.\n\n{}",
+        format!(
+            "; {owner} · {}\n; Read-only API of the selected provider.\n\n",
             origin.replace(['\r', '\n'], " "),
-            document.text
-        ))
+        )
+    }
+
+    pub(super) fn declaration_text(&self, owner: &str) -> Option<String> {
+        let document = folio_ide::declaration_document(&self.project.view, owner)?;
+        let mut text = self.declaration_prefix(owner);
+        text.push_str(&document.text);
+        Some(text)
     }
 
     pub(super) fn implementation_locations(&self, symbol: &Symbol) -> Vec<Value> {
@@ -91,19 +96,14 @@ impl QueryContext {
             return None;
         }
         let document = folio_ide::declaration_document(view, owner)?;
-        let text = self.declaration_text(owner)?;
-        let prefix = text.len().checked_sub(document.text.len())?;
-        let key = SymbolKey::new(symbol);
-        let range = document
-            .declarations
-            .iter()
-            .find(|(candidate, _)| SymbolKey::new(candidate) == key)
-            .map(|(_, range)| TextRange {
-                start: range.start + prefix,
-                end: range.end + prefix,
-            })?;
+        let mut range = document.declaration_range(symbol, self.encoding)?;
+        // The project-specific provenance ends on a line boundary, so it only
+        // shifts line numbers in the shared API document.
+        let lines = u32::try_from(self.declaration_prefix(owner).lines().count()).ok()?;
+        range.start.line = range.start.line.checked_add(lines)?;
+        range.end.line = range.end.line.checked_add(lines)?;
         Some(
-            json!({"uri":presentation::virtual_uri(owner),"range":range_json(folio_ide::range(&text, range, self.encoding)?)}),
+            json!({"uri":presentation::virtual_uri(&self.project_id,owner),"range":range_json(range)}),
         )
     }
 
@@ -113,8 +113,7 @@ impl QueryContext {
         let dialect = self.project.resolved.context().dialect;
         let (item, range) = if let Some((file, byte)) = self.at(params) {
             let item = folio_ide::hover(view, file, byte)?;
-            let range =
-                folio_ide::range(view.analysis.text(file)?, item.span?.range, self.encoding)?;
+            let range = view.positions(file)?.range(item.span?.range, self.encoding)?;
             (item, range)
         } else {
             let text = self.document_source(uri)?;
@@ -171,10 +170,9 @@ impl QueryContext {
                 ));
             }
         }
-        if let Some(owner) = folio_ide::symbol_script(symbol)
+        if self.commands && let Some(owner) = folio_ide::symbol_script(symbol)
             && !matches!(symbol, Symbol::Script(_))
             && let Some(location) = self.declaration_location(&Symbol::Script(owner.into()))
-            && self.commands
         {
             links.push(presentation::command_link(
                 "Owning script",
@@ -183,26 +181,12 @@ impl QueryContext {
             ));
         }
         if self.commands {
-            let view = &self.project.view;
-            let references = folio_ide::references_of(view, symbol, false);
-            let references = self.locations(&references);
-            let implementations = self.implementation_locations(symbol);
-            for (label, command, locations) in [
-                ("project references", "folio.showReferences", references),
-                (
-                    "implementations",
-                    "folio.showImplementations",
-                    implementations,
-                ),
-            ] {
-                if locations.is_empty() {
-                    continue;
-                }
-                links.push(presentation::command_link(
-                    &format!("{} {label}", locations.len()),
-                    command,
-                    &json!([params["textDocument"]["uri"], params["position"], locations]),
-                ));
+            // The command resolves the locations only after a click, against the
+            // project and generation that produced this hover.
+            let args = json!([params["textDocument"]["uri"], params["position"], self.project_id, self.generation]);
+            links.push(presentation::command_link("Find project references", "folio.showReferences", &args));
+            if matches!(symbol, Symbol::Script(_) | Symbol::Member { namespace: MemberNamespace::Callable, .. } | Symbol::StateMember { .. }) {
+                links.push(presentation::command_link("Find implementations", "folio.showImplementations", &args));
             }
         }
         links

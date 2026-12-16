@@ -1,22 +1,14 @@
 //! Completion, signatures, lenses, hints, and verified workspace edits.
+use folio_ide::PositionIndex;
+
 use super::{
-    Arc, BTreeMap, FileId, Instant, PositionIndex, QueryContext, QueryResult, Symbol, TextRange,
+    Arc, BTreeMap, FileId, Instant, QueryContext, QueryResult, Symbol, TextRange,
     Value, empty_answer, json, presentation, range_json, requests,
 };
 
 impl QueryContext {
     pub(super) fn features(&self, method: &str, params: &Value) -> QueryResult {
         let view = &self.project.view;
-        if method == "workspace/symbol" {
-            return Ok(json!(
-                folio_ide::workspace_symbols(view, params["query"].as_str().unwrap_or(""))
-                    .iter()
-                    .filter_map(|item| Some(json!({"name":item.name,"kind":item.kind,
-                    "location":self.source_location(item.span)?,
-                    "containerName":item.container})))
-                    .collect::<Vec<_>>()
-            ));
-        }
         if method == "codeLens/resolve" {
             return self.resolve_lens(params);
         }
@@ -33,9 +25,9 @@ impl QueryContext {
             }
             return Ok(empty_answer(method));
         };
-        let text = view.analysis.text(file).expect("project source");
+        let positions = view.positions(file).expect("project source");
         let result = match method {
-            "textDocument/completion" => return self.completion(params, file, text),
+            "textDocument/completion" => return self.completion(params, file, &positions),
             "textDocument/signatureHelp" => {
                 let Some((_, byte)) = self.at(params) else {
                     return Ok(Value::Null);
@@ -57,7 +49,6 @@ impl QueryContext {
                 json!({"signatures":[signature],"activeSignature":0,"activeParameter":info.active_parameter})
             },
             "textDocument/documentSymbol" => {
-                let positions = PositionIndex::new(text);
                 json!(
                     folio_ide::document_symbols(view, file)
                         .iter()
@@ -70,17 +61,17 @@ impl QueryContext {
                 )
             },
             "textDocument/semanticTokens/full" => {
-                json!({"data":requests::encode_semantic_tokens(text,&folio_ide::semantic_tokens(view,file),self.encoding)})
+                json!({"data":requests::encode_semantic_tokens(&positions,&folio_ide::semantic_tokens(view,file),self.encoding)})
             },
-            "textDocument/codeLens" => self.lenses(file, uri),
-            "textDocument/inlayHint" => return self.inlay_hints(params, file, text),
+            "textDocument/codeLens" => self.lenses(file, uri, &positions),
+            "textDocument/inlayHint" => return self.inlay_hints(params, file, &positions),
             "textDocument/prepareRename" => {
                 let Some((_, byte)) = self.at(params) else {
                     return Err((-32602, "no editable symbol at position".into()));
                 };
                 let target = folio_ide::prepare_rename(view, file, byte)
                     .map_err(|error| (-32602, error.to_string()))?;
-                json!({"range":range_json(folio_ide::range(text,target.span.range,self.encoding).ok_or((-32602,"invalid rename range".into()))?),
+                json!({"range":range_json(positions.range(target.span.range,self.encoding).ok_or((-32602,"invalid rename range".into()))?),
                     "placeholder":target.placeholder})
             },
             "textDocument/rename" => return self.rename(params, file),
@@ -90,7 +81,7 @@ impl QueryContext {
     }
 
     /// Translate the completion query using the captured project view.
-    fn completion(&self, params: &Value, file: FileId, text: &str) -> QueryResult {
+    fn completion(&self, params: &Value, file: FileId, positions: &PositionIndex<'_>) -> QueryResult {
         let view = &self.project.view;
         let Some((_, byte)) = self.at(params) else {
             return Ok(json!([]));
@@ -106,7 +97,6 @@ impl QueryContext {
         );
         let candidates_us = started.elapsed().as_micros();
         let response_started = Instant::now();
-        let positions = PositionIndex::new(text);
         let completion_id = self
             .completions
             .insert(self.generation, Arc::clone(&candidates));
@@ -131,7 +121,7 @@ impl QueryContext {
             };
             items.push(json!({"label":item.label,"detail":item.detail,"kind":item.kind,
                         "textEdit":{"range":range_json(range),"newText":item.insert_text},
-                        "data":{"generation":self.generation,"completion":completion_id,"index":index}}));
+                        "data":{"project":self.project_id,"generation":self.generation,"completion":completion_id,"index":index}}));
         }
         tracing::debug!(
             ?file,
@@ -146,7 +136,7 @@ impl QueryContext {
     }
 
     /// Translate the inlay hints query using the captured project view.
-    fn inlay_hints(&self, params: &Value, file: FileId, text: &str) -> QueryResult {
+    fn inlay_hints(&self, params: &Value, file: FileId, positions: &PositionIndex<'_>) -> QueryResult {
         let view = &self.project.view;
         if !self.settings.parameter_names {
             return Ok(json!([]));
@@ -154,10 +144,10 @@ impl QueryContext {
         let Some(range) = crate::protocol::parse_range(&params["range"]) else {
             return Err((-32602, "invalid inlay hint range".into()));
         };
-        let Some(start) = folio_ide::offset(text, range.start, self.encoding) else {
+        let Some(start) = positions.offset(range.start, self.encoding) else {
             return Err((-32602, "invalid range start".into()));
         };
-        let Some(end) = folio_ide::offset(text, range.end, self.encoding) else {
+        let Some(end) = positions.offset(range.end, self.encoding) else {
             return Err((-32602, "invalid range end".into()));
         };
         if start > end {
@@ -167,7 +157,7 @@ impl QueryContext {
             folio_ide::inlay_hints(view, file, TextRange { start, end })
                 .iter()
                 .filter_map(|hint| {
-                    let position = folio_ide::position(text, hint.byte, self.encoding)?;
+                    let position = positions.position(hint.byte, self.encoding)?;
                     let mut label = json!({"value":hint.label});
                     if let Some(symbol) = &hint.parameter
                         && let Some(location) = self.declaration_location(symbol)
@@ -197,9 +187,8 @@ impl QueryContext {
         let mut grouped = BTreeMap::<FileId, Vec<Value>>::new();
         for edit in edits {
             let range = view
-                .analysis
-                .text(edit.span.file)
-                .and_then(|text| folio_ide::range(text, edit.span.range, self.encoding))
+                .positions(edit.span.file)
+                .and_then(|positions| positions.range(edit.span.range, self.encoding))
                 .ok_or_else(|| (-32602, String::from("invalid rename range")))?;
             grouped
                 .entry(edit.span.file)
@@ -227,7 +216,7 @@ impl QueryContext {
 
     fn resolve_completion(&self, params: &Value) -> QueryResult {
         let data = &params["data"];
-        if data["generation"].as_u64() != Some(self.generation) {
+        if data["project"].as_str() != Some(&self.project_id) || data["generation"].as_u64() != Some(self.generation) {
             return Err((-32801, "completion snapshot changed".into()));
         }
         let item = data["completion"]
@@ -258,7 +247,7 @@ impl QueryContext {
         Ok(result)
     }
 
-    fn lenses(&self, file: FileId, uri: &str) -> Value {
+    fn lenses(&self, file: FileId, uri: &str, positions: &PositionIndex<'_>) -> Value {
         if !self.settings.lenses.enabled || !self.commands {
             return json!([]);
         }
@@ -266,70 +255,42 @@ impl QueryContext {
         let Some(script) = view.analysis.hir(file) else {
             return json!([]);
         };
-        let text = view.analysis.text(file).unwrap_or("");
-        let mut declarations = script
-            .declarations
-            .iter()
-            .filter(|item| {
-                matches!(
-                    item.symbol,
-                    Symbol::Member { .. } | Symbol::StateMember { .. }
-                )
-            })
-            .map(|item| item.span)
-            .collect::<Vec<_>>();
-        if let Some(name) = &script.name {
-            declarations.insert(0, name.span);
-        }
+        // Member facts already carry their name spans and dispatch kind.
+        // Resolving each span back into a symbol would index every expression.
+        let root = script.name.iter().map(|name| (name.span, true, true));
+        let members = script.members.iter()
+            .filter(|member| matches!(member.symbol, Symbol::Member { .. } | Symbol::StateMember { .. }))
+            .map(|member| (member.span, false, matches!(member.kind, folio_hir::MemberKind::Function { global: false, .. })));
         let mut lenses = Vec::new();
-        for span in declarations {
-            let Some(range) = folio_ide::range(text, span.range, self.encoding) else {
+        for (span, is_script, hierarchy_target) in root.chain(members) {
+            if view.is_cancelled() {
+                return json!([]);
+            }
+            let Some(range) = positions.range(span.range, self.encoding) else {
                 continue;
             };
-            let Some(occurrence) = folio_ide::symbol_at(view, file, span.range.start) else {
-                continue;
-            };
-            let hierarchy_target = matches!(occurrence.symbol, Symbol::Script(_))
-                || script.members.iter().any(|member| {
-                    member.symbol == occurrence.symbol
-                        && matches!(
-                            member.kind,
-                            folio_hir::MemberKind::Function { global: false, .. }
-                        )
-                });
             for (enabled, kind) in [
                 (self.settings.lenses.kinds.references, "references"),
                 (
                     self.settings.lenses.kinds.implementations && hierarchy_target,
                     "implementations",
                 ),
-                (
-                    self.settings.lenses.kinds.source
-                        && matches!(occurrence.symbol, Symbol::Script(_)),
-                    "source",
-                ),
+                (self.settings.lenses.kinds.source && is_script, "source"),
+                (self.settings.lenses.kinds.implementations && is_script && script.parent.is_some(), "parent"),
             ] {
                 if enabled {
                     lenses.push(json!({"range":range_json(range),"data":{"uri":uri,
                         "position":{"line":range.start.line,"character":range.start.character},
-                        "generation":self.generation,"kind":kind}}));
+                        "project":self.project_id,"generation":self.generation,"kind":kind}}));
                 }
             }
-            if matches!(occurrence.symbol, Symbol::Script(_))
-                && self.settings.lenses.kinds.implementations
-                && script.parent.is_some()
-            {
-                lenses.push(json!({"range":range_json(range),"data":{"uri":uri,
-                    "position":{"line":range.start.line,"character":range.start.character},
-                    "generation":self.generation,"kind":"parent"}}));
-            }
         }
-        json!(lenses)
+        Value::Array(lenses)
     }
 
     fn resolve_lens(&self, params: &Value) -> QueryResult {
         let data = &params["data"];
-        if data["generation"].as_u64() != Some(self.generation) {
+        if data["project"].as_str() != Some(&self.project_id) || data["generation"].as_u64() != Some(self.generation) {
             return Err((-32801, "CodeLens snapshot changed".into()));
         }
         let query = json!({"textDocument":{"uri":data["uri"]},"position":data["position"]});
@@ -364,20 +325,20 @@ impl QueryContext {
                 json!({"title":title,"command":"folio.openLocation","arguments":[location["uri"],location["range"]]})
             },
             Some(kind @ ("references" | "implementations")) => {
-                let locations = if kind == "references" {
-                    self.locations(&folio_ide::references_of(view, &symbol, false))
+                let count = if kind == "references" {
+                    folio_ide::references_of(view, &symbol, false).len()
                 } else {
-                    self.implementation_locations(&symbol)
+                    folio_ide::implementation_symbols(view, &symbol).len()
                 };
                 let title = if kind == "references" {
-                    format!("{} project references", locations.len())
+                    format!("{count} project references")
                 } else if matches!(symbol, Symbol::Script(_)) {
-                    format!("{} derived scripts", locations.len())
+                    format!("{count} derived scripts")
                 } else {
-                    format!("{} overrides", locations.len())
+                    format!("{count} overrides")
                 };
                 json!({"title":title,"command":if kind=="references"{"folio.showReferences"}else{"folio.showImplementations"},
-                    "arguments":[data["uri"],data["position"],locations]})
+                    "arguments":[data["uri"],data["position"],self.project_id,self.generation]})
             },
             _ => return Err((-32602, "invalid CodeLens kind".into())),
         };

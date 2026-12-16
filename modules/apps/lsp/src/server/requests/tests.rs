@@ -1,4 +1,4 @@
-use folio_ide::PositionEncoding;
+use folio_ide::{PositionEncoding, PositionIndex};
 use folio_source::TextRange;
 
 use super::{encode_semantic_tokens, request_stale};
@@ -14,7 +14,7 @@ fn stale_or_cancelled_navigation_is_discarded() {
 fn semantic_token_deltas_use_negotiated_character_units() {
     use folio_ide::{SemanticToken, SemanticTokenKind};
 
-    let text = "🦊 Foo\nBar";
+    let positions = PositionIndex::new("🦊 Foo\nBar");
     let tokens = [
         SemanticToken {
             range: TextRange { start: 5, end: 8 },
@@ -30,11 +30,11 @@ fn semantic_token_deltas_use_negotiated_character_units() {
         },
     ];
     assert_eq!(
-        encode_semantic_tokens(text, &tokens, PositionEncoding::Utf16),
+        encode_semantic_tokens(&positions, &tokens, PositionEncoding::Utf16),
         [0, 3, 3, 0, 1, 1, 0, 3, 7, 0]
     );
     assert_eq!(
-        encode_semantic_tokens(text, &tokens, PositionEncoding::Utf8),
+        encode_semantic_tokens(&positions, &tokens, PositionEncoding::Utf8),
         [0, 5, 3, 0, 1, 1, 0, 3, 7, 0]
     );
 }

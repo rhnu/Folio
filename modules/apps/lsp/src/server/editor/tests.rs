@@ -160,9 +160,10 @@ fn context_project(
     let snapshot = ProjectAnalysis::new()
         .sync_project(&loaded.resolve().unwrap())
         .unwrap();
-    let project = EditorProject::new(&snapshot);
+    let project = EditorProject::new(&snapshot, None);
     let file = *project.documents.paths.values().next().unwrap();
     QueryContext {
+        project_id: "demo".into(),
         project,
         opened: OpenUris::default(),
         versions: BTreeMap::from([(file, 7)]),
@@ -238,10 +239,11 @@ fn reopened_disk_path_does_not_capture_an_existing_dependency_buffer() {
     context.opened = documents.opened;
     assert_eq!(context.file(&uri), None);
     assert_eq!(context.document_source(&uri).as_deref(), Some(source));
-    let symbols = context
-        .answer("workspace/symbol", &json!({"query":"Demo"}))
-        .unwrap();
-    assert_eq!(symbols, json!([]));
+    let view = &context.project.view;
+    let file = view.analysis.file_ids().next().unwrap();
+    let symbols = view.outline(file).unwrap().search(file, "demo");
+    assert_eq!(symbols.len(), 1);
+    assert!(context.source_location(symbols[0].span).is_none());
 }
 
 #[test]
@@ -270,6 +272,10 @@ fn completion_resolution_preserves_the_candidate_and_adds_selected_documentation
         .find(|item| item["label"] == "Add")
         .unwrap();
     assert!(item.get("documentation").is_none());
+    assert_eq!(item["data"]["project"], context.project_id);
+    let mut other = item.clone();
+    other["data"]["project"] = json!("other");
+    assert_eq!(context.answer("completionItem/resolve", &other).unwrap_err().0, -32801);
     let resolved = context.answer("completionItem/resolve", item).unwrap();
     assert_eq!(resolved["textEdit"], item["textEdit"]);
     assert!(
@@ -304,6 +310,11 @@ fn hover_has_owner_complete_declaration_documentation_and_navigation() {
         )
         .unwrap();
     let text = result["contents"]["value"].as_str().unwrap();
+    let link = text.split_once("command:folio.showReferences?").unwrap().1;
+    let encoded = link.split_once(')').unwrap().0;
+    let args: Value = serde_json::from_str(&crate::protocol::percent_decode(encoded).unwrap()).unwrap();
+    let anchor = query(&context, SOURCE.rfind("Add(1)").unwrap());
+    assert_eq!(args, json!([anchor["textDocument"]["uri"], anchor["position"], context.project_id, context.generation]));
     let mut sections = text.split("\n\n---\n\n");
     let header = sections.next().unwrap();
     assert!(header.starts_with("Demo · demo 0.1.0"));
@@ -367,7 +378,7 @@ fn virtual_unknown_callable_navigation_uses_exact_generated_member_position() {
         name: "Run".into(),
     };
     let location = context.declaration_location(&symbol).unwrap();
-    assert_eq!(location["uri"], "folio-declaration:/External.psc");
+    assert_eq!(location["uri"], "folio-declaration:/demo/External.psc");
     let params =
         json!({"textDocument":{"uri":location["uri"]},"position":location["range"]["start"]});
     let document = context
@@ -403,13 +414,23 @@ fn reference_lens_resolves_to_the_real_call() {
         .find(|lens| lens["data"]["kind"] == "references" && lens["range"]["start"]["line"] == 2)
         .unwrap();
     let result = context.answer("codeLens/resolve", target).unwrap();
-    let locations = result["command"]["arguments"][2].as_array().unwrap();
+    assert_eq!(result["command"]["title"], "1 project references");
+    let args = &result["command"]["arguments"];
+    assert_eq!(*args, json!([uri,target["range"]["start"],context.project_id,context.generation]));
+    let references = context.answer("textDocument/references", &json!({
+        "textDocument":{"uri":args[0]},"position":args[1],"context":{"includeDeclaration":false},
+        "folioProject":args[2],"folioGeneration":args[3]
+    })).unwrap();
+    let locations = references.as_array().unwrap();
     assert_eq!(locations.len(), 1);
     assert_eq!(
         locations[0]["range"]["start"],
         json!({"line":7,"character":8})
     );
     let mut stale = target.clone();
+    stale["data"]["project"] = json!("other");
+    assert_eq!(context.answer("codeLens/resolve", &stale).unwrap_err().0, -32801);
+    stale["data"]["project"] = json!(context.project_id);
     stale["data"]["generation"] = json!(3);
     assert_eq!(
         context.answer("codeLens/resolve", &stale).unwrap_err().0,

@@ -64,11 +64,10 @@ impl Server {
 
 /// Encodes sorted identifier spans in the position units negotiated by the client.
 pub(super) fn encode_semantic_tokens(
-    text: &str,
+    positions: &PositionIndex<'_>,
     tokens: &[folio_ide::SemanticToken],
     encoding: PositionEncoding,
 ) -> Vec<u32> {
-    let positions = PositionIndex::new(text);
     let mut data = Vec::with_capacity(tokens.len() * 5);
     let mut previous = Position {
         line: 0,
@@ -129,24 +128,17 @@ pub(super) fn document_symbol_json(
 }
 
 pub(super) fn symbol_origin(metadata: &Metadata, script: &str) -> Option<String> {
-    let selected = &metadata
-        .scripts
-        .iter()
-        .find(|item| item.script.eq_ignore_ascii_case(script))?
-        .selected;
-    let dependency_kind = metadata
-        .dependencies
-        .iter()
-        .find(|edge| edge.to == selected.package)
-        .map(|edge| edge.kind);
-    let kind = match dependency_kind {
-        Some(DependencyKind::Psc) => "PSC dependency",
-        Some(DependencyKind::Decl) => "declaration",
-        Some(DependencyKind::Repo) => "repository declaration",
-        Some(DependencyKind::Pex) => "PEX declaration",
-        None => match &selected.package.source {
-            SourceId::Project => "project",
-            SourceId::Dependency { .. } => "dependency",
+    // Provider selection is sorted by the resolver's ASCII-folded script key.
+    let key = script.to_ascii_lowercase();
+    let position = metadata.scripts.binary_search_by(|entry| entry.script.cmp(&key)).ok()?;
+    let selected = &metadata.scripts[position].selected;
+    let kind = match &selected.package.source {
+        SourceId::Project => "project",
+        SourceId::Dependency { kind, .. } => match kind {
+            DependencyKind::Psc => "PSC dependency",
+            DependencyKind::Decl => "declaration",
+            DependencyKind::Repo => "repository declaration",
+            DependencyKind::Pex => "PEX declaration",
         },
     };
     let path = selected.source_path.as_deref().or_else(|| {

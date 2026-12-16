@@ -120,7 +120,7 @@ fn selected_psc_and_virtual_declarations_share_language_help_and_preserve_member
     let source = "ScriptName External\nInt Property Count = 42 Auto\n{Counter documentation.}\nString Function Run(String label = \"hello\") Native\n";
     let mut context = dependency(source);
     let psc_uri = path_to_uri(&PathBuf::from("D:/synthetic/api/External.psc"));
-    let virtual_uri = presentation::virtual_uri("External");
+    let virtual_uri = presentation::virtual_uri(&context.project_id, "External");
     let virtual_text = context.document_source(&virtual_uri).unwrap();
     for (uri, text) in [(&psc_uri, source), (&virtual_uri, virtual_text.as_ref())] {
         for needle in ["ScriptName", "Int", "42", "Auto", "Native"] {
@@ -148,7 +148,7 @@ fn selected_psc_and_virtual_declarations_share_language_help_and_preserve_member
         )]))
         .unwrap();
     let snapshot = ProjectAnalysis::new().sync_project(&revision).unwrap();
-    context.project = EditorProject::new(&snapshot);
+    context.project = EditorProject::new(&snapshot, Some(&context.project));
     let result = value(&context, &psc_uri, &changed, "7");
     assert!(
         result["contents"]["value"]
@@ -161,7 +161,7 @@ fn selected_psc_and_virtual_declarations_share_language_help_and_preserve_member
 #[test]
 fn unsupported_document_and_comment_locations_have_no_hover() {
     let context = context();
-    let result = context.answer("textDocument/hover", &json!({"textDocument":{"uri":"folio-declaration:/Missing.psc"},"position":{"line":0,"character":0}})).unwrap();
+    let result = context.answer("textDocument/hover", &json!({"textDocument":{"uri":"folio-declaration:/demo/Missing.psc"},"position":{"line":0,"character":0}})).unwrap();
     assert_eq!(result, Value::Null);
     let source = "ScriptName Demo\nFunction Run()\n ; If Int\n Int value = 2 + 3\nEndFunction\n";
     let context = context_source(source);
