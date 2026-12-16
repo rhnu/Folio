@@ -14,6 +14,8 @@ pub(super) struct ReloadSchedule {
 }
 
 impl ReloadSchedule {
+    pub fn queued(&self) -> bool { self.deadline.is_some() }
+
     pub fn request(&mut self, refresh_disk: bool, now: Instant) {
         self.refresh_disk |= refresh_disk;
         self.deadline = Some(now + Duration::from_millis(40));
@@ -40,6 +42,7 @@ type Task = Box<dyn FnOnce() + Send>;
 
 /// Only replaceable background requests carry a key; request identities remain distinct.
 pub(super) struct QueryMeta {
+    pub project: String,
     pub id: String,
     pub generation: u64,
     pub interactive: bool,
@@ -71,7 +74,9 @@ impl<T> QueryQueue<T> {
     fn push(&mut self, meta: QueryMeta, value: T) -> Result<Vec<T>, T> {
         let replaced = if let Some(key) = &meta.coalesce_key {
             self.remove_where(|old| {
-                old.generation == meta.generation && old.coalesce_key.as_ref() == Some(key)
+                old.project == meta.project
+                    && old.generation == meta.generation
+                    && old.coalesce_key.as_ref() == Some(key)
             })
         } else {
             Vec::new()
@@ -205,8 +210,11 @@ impl QueryPool {
         self.remove_where(|meta| meta.id == id, "client cancellation");
     }
 
-    pub fn retain_generation(&self, generation: u64) {
-        self.remove_where(|meta| meta.generation != generation, "obsolete generation");
+    pub fn retain_generation(&self, project: &str, generation: u64) {
+        self.remove_where(
+            |meta| meta.project == project && meta.generation != generation,
+            "obsolete generation",
+        );
     }
 
     fn remove_where(&self, predicate: impl Fn(&QueryMeta) -> bool, reason: &'static str) {

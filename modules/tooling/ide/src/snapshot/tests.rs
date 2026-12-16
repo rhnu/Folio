@@ -7,19 +7,19 @@ use crate::tests::{file, project};
 fn new_project_with_reused_file_numbers_cannot_inherit_foreign_outline_or_positions() {
     let old = project(&[("First", "ScriptName First\n")]);
     let file = file(&old, "First");
-    assert_eq!(old.outline(file).unwrap().search(file, "first").len(), 1);
+    assert_eq!(old.outline(file).unwrap().search("first").count(), 1);
     old.positions(file).unwrap();
     let new = project(&[("Second", "ScriptName Second\nFunction Run() Native\n")]);
     let current = IdeSnapshot::with_previous(new.project, Some(&old));
     let outline = current.outline(file).unwrap();
     assert_eq!(
-        outline.search(file, "first"),
+        outline.search("first").collect::<Vec<_>>(),
         [] as [crate::WorkspaceSymbol; 0]
     );
-    let result = outline.search(file, "run");
-    let positions = current.positions(result[0].span.file).unwrap();
+    let result = outline.search("run").next().unwrap();
+    let positions = current.positions(file).unwrap();
     let range = positions
-        .range(result[0].span.range, crate::PositionEncoding::Utf16)
+        .range(result.range, crate::PositionEncoding::Utf16)
         .unwrap();
     assert_eq!(
         range.start,

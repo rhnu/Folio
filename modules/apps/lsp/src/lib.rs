@@ -7,7 +7,7 @@ use std::{
 
 use folio_project_resolve::io::FolioHome;
 use protocol::read_message;
-use server::Server;
+use server::Workspace;
 
 mod protocol;
 mod server;
@@ -57,7 +57,7 @@ pub fn serve_stdio(manifest_path: Option<&Path>) -> Result<(), LspError> {
             }
         })?;
     let home = FolioHome::from_env().map_err(|error| LspError::Project(error.to_string()))?;
-    let mut server = Server::new(cwd, manifest_path.map(Path::to_path_buf), output, home);
+    let mut server = Workspace::new(cwd, manifest_path.map(Path::to_path_buf), output, home);
     loop {
         server.poll_background()?;
         match incoming.recv_timeout(std::time::Duration::from_millis(10)) {

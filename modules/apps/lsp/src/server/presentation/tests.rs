@@ -22,11 +22,13 @@ fn command_arguments_round_trip_unicode_and_reserved_characters() {
 
 #[test]
 fn virtual_uris_are_names_not_paths() {
+    assert_ne!(virtual_uri("mod1", "Game"), virtual_uri("mod2", "Game"));
+    assert_eq!(virtual_project(&virtual_uri("mod2", "Game")), Some("mod2"));
     assert_eq!(
-        virtual_owner(&virtual_uri("MyScript")),
+        virtual_owner(&virtual_uri("mod1", "MyScript")),
         Some("MyScript".into())
     );
-    assert!(virtual_owner("folio-declaration:/..%2Fsecret.psc").is_none());
+    assert!(virtual_owner("folio-declaration:/mod1/..%2Fsecret.psc").is_none());
 }
 
 #[test]

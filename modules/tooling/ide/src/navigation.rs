@@ -265,11 +265,11 @@ pub fn implementation_symbols(view: &IdeSnapshot, target: &Symbol) -> Vec<Symbol
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WorkspaceSymbol {
-    pub name: String,
+pub struct WorkspaceSymbol<'a> {
+    pub name: &'a str,
     pub kind: u32,
-    pub span: SourceSpan,
-    pub container: Option<String>,
+    pub range: TextRange,
+    pub container: Option<&'a str>,
 }
 
 /// The outline is independent of the current project, provider set and file IDs.
@@ -313,20 +313,20 @@ impl Outline {
         Self { symbols, names }
     }
 
-    pub fn search(&self, file: FileId, lowercase_query: &str) -> Vec<WorkspaceSymbol> {
+    /// Borrow the indexed text so cancelled searches need not clone their matches.
+    pub fn search<'a>(
+        &'a self,
+        lowercase_query: &'a str,
+    ) -> impl Iterator<Item = WorkspaceSymbol<'a>> + 'a {
         self.names
             .iter()
-            .filter(|item| item.folded.contains(lowercase_query))
+            .filter(move |item| item.folded.contains(lowercase_query))
             .map(|item| WorkspaceSymbol {
-                name: item.name.clone(),
+                name: &item.name,
                 kind: item.kind,
-                span: SourceSpan {
-                    file,
-                    range: item.range,
-                },
-                container: item.parent.map(|id| self.names[id].name.clone()),
+                range: item.range,
+                container: item.parent.map(|id| self.names[id].name.as_str()),
             })
-            .collect()
     }
 }
 

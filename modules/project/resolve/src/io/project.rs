@@ -63,6 +63,13 @@ impl LoadedProject {
 
 impl ResolvedProject {
     #[must_use]
+    pub fn shares_disk_with(&self, other: &Self) -> bool { Arc::ptr_eq(&self.disk, &other.disk) }
+
+    /// Disk sources exclude unsaved files introduced solely by a live buffer.
+    #[must_use]
+    pub fn disk_sources(&self) -> &[LoadedSourceInput] { &self.disk.loaded.source_inputs }
+
+    #[must_use]
     pub fn loaded(&self) -> &LoadedProject { &self.current.loaded }
 
     #[must_use]

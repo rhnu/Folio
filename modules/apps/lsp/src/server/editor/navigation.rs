@@ -2,8 +2,8 @@
 use folio_hir::MemberNamespace;
 
 use super::{
-    QueryContext, QueryResult, Symbol, Value, json, parse_position, presentation,
-    range_json, requests,
+    QueryContext, QueryResult, Symbol, Value, json, parse_position, presentation, range_json,
+    requests,
 };
 
 impl QueryContext {
@@ -43,8 +43,8 @@ impl QueryContext {
                     &symbol,
                     params["context"]["includeDeclaration"]
                         .as_bool()
-                        .unwrap_or(false)
-                ))
+                        .unwrap_or(false),
+                )),
             ),
             "textDocument/implementation" => Value::Array(self.implementation_locations(&symbol)),
             _ => Value::Null,
@@ -82,12 +82,11 @@ impl QueryContext {
         }
         let owner = folio_ide::symbol_script(symbol)?;
         if let Some((path, text)) = self.project.declaration_source(owner)
-            && let Some(range) = view.psc_document(owner, text, self.project.resolved.context().dialect)
+            && let Some(range) = view
+                .psc_document(owner, text, self.project.resolved.context().dialect)
                 .declaration_range(symbol, self.encoding)
         {
-            return Some(
-                json!({"uri":self.opened.uri(&path)?,"range":range_json(range)}),
-            );
+            return Some(json!({"uri":self.opened.uri(&path)?,"range":range_json(range)}));
         }
         if !self.virtual_documents {
             return None;
@@ -110,7 +109,9 @@ impl QueryContext {
         let dialect = self.project.resolved.context().dialect;
         let (item, range) = if let Some((file, byte)) = self.at(params) {
             let item = folio_ide::hover(view, file, byte)?;
-            let range = view.positions(file)?.range(item.span?.range, self.encoding)?;
+            let range = view
+                .positions(file)?
+                .range(item.span?.range, self.encoding)?;
             (item, range)
         } else {
             let text = self.document_source(uri)?;
@@ -167,7 +168,8 @@ impl QueryContext {
                 ));
             }
         }
-        if self.commands && let Some(owner) = folio_ide::symbol_script(symbol)
+        if self.commands
+            && let Some(owner) = folio_ide::symbol_script(symbol)
             && !matches!(symbol, Symbol::Script(_))
             && let Some(location) = self.declaration_location(&Symbol::Script(owner.into()))
         {
@@ -180,10 +182,31 @@ impl QueryContext {
         if self.commands {
             // The command resolves the locations only after a click, against the
             // project and generation that produced this hover.
-            let args = json!([params["textDocument"]["uri"], params["position"], self.project_id, self.generation]);
-            links.push(presentation::command_link("Find project references", "folio.showReferences", &args));
-            if matches!(symbol, Symbol::Script(_) | Symbol::Member { namespace: MemberNamespace::Callable, .. } | Symbol::StateMember { .. }) {
-                links.push(presentation::command_link("Find implementations", "folio.showImplementations", &args));
+            let args = json!([
+                params["textDocument"]["uri"],
+                params["position"],
+                self.project_id,
+                self.generation
+            ]);
+            links.push(presentation::command_link(
+                "Find project references",
+                "folio.showReferences",
+                &args,
+            ));
+            if matches!(
+                symbol,
+                Symbol::Script(_)
+                    | Symbol::Member {
+                        namespace: MemberNamespace::Callable,
+                        ..
+                    }
+                    | Symbol::StateMember { .. }
+            ) {
+                links.push(presentation::command_link(
+                    "Find implementations",
+                    "folio.showImplementations",
+                    &args,
+                ));
             }
         }
         links

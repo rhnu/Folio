@@ -18,14 +18,14 @@ fn outline_search_preserves_containers_and_excludes_body_locals() {
     assert_eq!(members[2].children[0].name, "Get");
     view.seed_outline(file, std::sync::Arc::new(Outline::new(outline)));
     let outline = view.outline(file).unwrap();
-    let results = outline.search(file, "get");
+    let results = outline.search("get").collect::<Vec<_>>();
     assert_eq!(results.len(), 2);
-    assert_eq!(results[0].container.as_deref(), Some("Sample"));
-    assert_eq!(results[1].container.as_deref(), Some("Value"));
-    let selection = results[1].span.range;
+    assert_eq!(results[0].container, Some("Sample"));
+    assert_eq!(results[1].container, Some("Value"));
+    let selection = results[1].range;
     assert_eq!(&text[selection.start..selection.end], "Get");
     assert_eq!(
-        outline.search(file, "localvalue"),
+        outline.search("localvalue").collect::<Vec<_>>(),
         [] as [WorkspaceSymbol; 0]
     );
 }

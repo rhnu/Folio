@@ -1,6 +1,5 @@
 //! All semantic editor queries run against one cancellable immutable snapshot.
 use folio_hir::Symbol;
-use folio_ide::PositionIndex;
 use folio_source::{SourceSpan, TextRange};
 
 use super::{
@@ -17,6 +16,7 @@ pub(super) use completions::CompletionCache;
 
 #[derive(Clone)]
 pub(super) struct QueryContext {
+    project_id: String,
     project: EditorProject,
     opened: OpenUris,
     versions: BTreeMap<FileId, i32>,
@@ -41,7 +41,13 @@ pub(super) struct DeferredQuery {
 }
 
 /// Only interchangeable automatic requests may supersede each other while waiting.
-fn query_meta(id: &str, generation: u64, method: &str, params: &Value) -> scheduling::QueryMeta {
+fn query_meta(
+    project: &str,
+    id: &str,
+    generation: u64,
+    method: &str,
+    params: &Value,
+) -> scheduling::QueryMeta {
     let interactive = matches!(
         method,
         "textDocument/completion"
@@ -59,11 +65,22 @@ fn query_meta(id: &str, generation: u64, method: &str, params: &Value) -> schedu
     )
     .then(|| format!("{method}:{params}"));
     scheduling::QueryMeta {
+        project: project.to_owned(),
         id: id.into(),
         generation,
         interactive,
         coalesce_key,
     }
+}
+
+/// Move large result arrays directly into the envelope without copying every location.
+fn query_response(id: &Value, result: QueryResult) -> Value {
+    let mut response = json!({"jsonrpc":"2.0","id":id});
+    match result {
+        Ok(value) => response["result"] = value,
+        Err((code, message)) => response["error"] = json!({"code":code,"message":message}),
+    }
+    response
 }
 
 /// Retire bookkeeping before making a response visible: clients may then reuse its id.
@@ -90,7 +107,17 @@ impl Server {
         params: &Value,
         received: Instant,
     ) -> Result<(), LspError> {
-        if self.session.shutdown {
+        if let Some(revision) = params["folioGeneration"].as_u64()
+            && (params["folioProject"].as_str() != Some(self.project_id.as_str())
+                || revision != self.generation.load(Ordering::SeqCst))
+        {
+            return self.error(
+                &id,
+                -32801,
+                "navigation belongs to an obsolete project snapshot",
+            );
+        }
+        if self.shutdown {
             return self.error(&id, -32800, "server is shutting down");
         }
         if self.loading {
@@ -135,7 +162,7 @@ impl Server {
         loading_wait_us: u128,
     ) -> Result<(), LspError> {
         let context_started = Instant::now();
-        let Some(mut context) = self.query_context() else {
+        let Some(mut context) = self.query_context(method) else {
             return self.reply(&id, &empty_answer(method));
         };
         let method = method.to_owned();
@@ -152,7 +179,7 @@ impl Server {
             .insert(key.clone());
         let rejected_id = id.clone();
         let rejected_key = key.clone();
-        let meta = query_meta(&key, context.generation, &method, &params);
+        let meta = query_meta(&self.project_id, &key, context.generation, &method, &params);
         let cancelled_id = id.clone();
         let cancelled_key = key.clone();
         let cancelled_method = method.clone();
@@ -190,12 +217,7 @@ impl Server {
             let publication_wait_us = publication_started.elapsed().as_micros();
             let cancelled_response = result.as_ref().is_err_and(|error| error.0 == -32800);
             let response_started = Instant::now();
-            let response = match result {
-                Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
-                Err((code, message)) => {
-                    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
-                }
-            };
+            let response = query_response(&id,result);
             if let Err(error) = finish_request(&pending, &cancelled, &key, || send(&output, &response)) {
                 tracing::error!(%error, method, "failed to send editor query response");
             }
@@ -238,20 +260,24 @@ impl Server {
     }
 
     /// Capture all query inputs before a worker starts using the immutable generation.
-    fn query_context(&self) -> Option<QueryContext> {
+    fn query_context(&self, method: &str) -> Option<QueryContext> {
         let project = self.project.as_ref()?;
         Some(QueryContext {
+            project_id: self.project_id.clone(),
             project: project.clone(),
             opened: self.documents.opened.clone(),
-            versions: self
-                .documents
-                .opened
-                .paths()
-                .filter_map(|path| {
-                    let file = *project.documents.paths.get(path)?;
-                    Some((file, self.documents.files.version(path)?))
-                })
-                .collect(),
+            versions: if method == "textDocument/rename" {
+                self.documents
+                    .opened
+                    .paths()
+                    .filter_map(|path| {
+                        let file = *project.documents.paths.get(path)?;
+                        Some((file, self.documents.files.version(path)?))
+                    })
+                    .collect()
+            } else {
+                BTreeMap::new()
+            },
             encoding: self.encoding,
             generation: self.generation.load(Ordering::SeqCst),
             settings: self.editor_settings.clone(),
@@ -277,7 +303,7 @@ impl Server {
                 .lock()
                 .is_ok_and(|items| items.contains(&key));
             let stale = generation != self.generation.load(Ordering::SeqCst);
-            if self.loading && !cancelled && !stale && !self.session.shutdown {
+            if self.loading && !cancelled && !stale && !self.shutdown {
                 self.deferred.push_back(DeferredQuery {
                     id,
                     method,
@@ -293,7 +319,7 @@ impl Server {
             if let Ok(mut items) = self.cancelled.lock() {
                 items.remove(&key);
             }
-            if cancelled || stale || self.session.shutdown {
+            if cancelled || stale || self.shutdown {
                 self.error(&id, -32800, "loading query cancelled")?;
                 tracing::debug!(
                     method,
@@ -316,21 +342,14 @@ impl Server {
 }
 
 impl QueryContext {
-    /// Warm and answer only while the captured generation remains current.
+    /// Published snapshots already contain complete semantic results.
     fn answer_cancellable(
         &self,
         method: &str,
         params: &Value,
         obsolete: &dyn Fn() -> bool,
     ) -> QueryResult {
-        if obsolete()
-            || self
-                .project
-                .view
-                .analysis
-                .try_warm_semantics(obsolete)
-                .is_err()
-        {
+        if obsolete() {
             Err((-32800, "request cancelled".into()))
         } else {
             self.answer(method, params)
@@ -373,15 +392,22 @@ impl QueryContext {
 
     fn at(&self, params: &Value) -> Option<(FileId, usize)> {
         let file = self.file(params["textDocument"]["uri"].as_str()?)?;
-        let text = self.project.view.analysis.text(file)?;
-        let byte = folio_ide::offset(text, parse_position(&params["position"])?, self.encoding)?;
+        let byte = self
+            .project
+            .view
+            .positions(file)?
+            .offset(parse_position(&params["position"])?, self.encoding)?;
         Some((file, byte))
     }
 
     fn source_location(&self, span: SourceSpan) -> Option<Value> {
         let source = self.project.view.sources.get(&span.file)?;
         let uri = self.opened.uri(&source.canonical_path)?;
-        let range = folio_ide::range(&source.text, span.range, self.encoding)?;
+        let range = self
+            .project
+            .view
+            .positions(span.file)?
+            .range(span.range, self.encoding)?;
         Some(json!({"uri":uri,"range":range_json(range)}))
     }
 
@@ -436,7 +462,7 @@ impl QueryContext {
 }
 
 /// Unsupported documents and an unavailable project still receive valid result shapes.
-fn empty_answer(method: &str) -> Value {
+pub(super) fn empty_answer(method: &str) -> Value {
     match method {
         "textDocument/semanticTokens/full" => json!({"data":[]}),
         "textDocument/documentSymbol"

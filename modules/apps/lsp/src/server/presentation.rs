@@ -204,15 +204,26 @@ fn append_reference(text: &mut String, url: &str, markdown: bool) {
     write!(text, "{prefix}{url}{suffix}").expect("formatting into String cannot fail");
 }
 
-pub(super) fn virtual_uri(owner: &str) -> String {
-    format!("folio-declaration:/{}.psc", encode(owner))
+pub(super) fn virtual_uri(project: &str, owner: &str) -> String {
+    format!("folio-declaration:/{project}/{}.psc", encode(owner))
 }
 
-/// Virtual names are resolved against the selected API, never as filesystem paths.
+/// The project component is an opaque identifier, never a filesystem path.
+pub(super) fn virtual_project(uri: &str) -> Option<&str> {
+    let (project, _) = uri.strip_prefix("folio-declaration:/")?.split_once('/')?;
+    (!project.is_empty()
+        && project
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+    .then_some(project)
+}
+
 pub(super) fn virtual_owner(uri: &str) -> Option<String> {
-    let encoded = uri
+    virtual_project(uri)?;
+    let (_, encoded) = uri
         .strip_prefix("folio-declaration:/")?
-        .strip_suffix(".psc")?;
+        .strip_suffix(".psc")?
+        .split_once('/')?;
     let owner = percent_decode(encoded)?;
     (!owner.is_empty() && !owner.contains(['/', '\\', '?', '#'])).then_some(owner)
 }

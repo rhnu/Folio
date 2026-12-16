@@ -1,4 +1,4 @@
-//! One session state and message dispatch for the language server.
+//! Project-local analysis and request state within a workspace connection.
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
@@ -9,7 +9,6 @@ use std::{
     time::Instant,
 };
 
-use folio_build::ProjectAnalysisView;
 use folio_ide::PositionEncoding;
 use folio_papyrus::PapyrusDialect;
 use folio_project_model::Metadata;
@@ -32,9 +31,27 @@ mod project;
 mod requests;
 mod scheduling;
 mod settings;
+mod symbols;
+mod workspace;
+pub(super) use workspace::Workspace;
+
+/// Changes for the workspace to drain together after polling all projects.
+#[derive(Default)]
+struct ProjectUpdates {
+    routes: bool,
+    watches: bool,
+    refresh: bool,
+}
 
 /// Session inputs and publication state shared by handlers and navigation workers.
 pub(super) struct Server {
+    project_id: String,
+    shared: folio_project_resolve::io::SharedDeclarations,
+    outlines: symbols::Cache,
+    disk_epoch: u64,
+    changed_paths: BTreeSet<PathBuf>,
+    watchers_plan: Option<folio_project_resolve::io::WatchPlan>,
+    updates: ProjectUpdates,
     cwd: PathBuf,
     home: FolioHome,
     manifest_path: Option<PathBuf>,
@@ -45,11 +62,11 @@ pub(super) struct Server {
     loader: Option<loading::Loader>,
     loading: bool,
     reload: scheduling::ReloadSchedule,
-    queries: scheduling::QueryPool,
+    queries: Arc<scheduling::QueryPool>,
     completions: editor::CompletionCache,
     deferred: VecDeque<editor::DeferredQuery>,
-    diagnostics: BTreeMap<String, Vec<Value>>,
-    watchers: Option<Value>,
+    diagnostics: BTreeMap<String, (Option<i32>, Vec<Value>)>,
+    diagnostics_generation: u64,
     project_message: Option<String>,
     last_error: Option<String>,
     encoding: PositionEncoding,
@@ -58,178 +75,48 @@ pub(super) struct Server {
     cancelled: Arc<Mutex<BTreeSet<String>>>,
     pending: Arc<Mutex<BTreeSet<String>>>,
     client: capabilities::Client,
-    session: capabilities::Session,
+    shutdown: bool,
     editor_settings: settings::EditorSettings,
 }
 
 impl Server {
-    pub(super) fn new(
-        cwd: PathBuf,
-        manifest_path: Option<PathBuf>,
-        output: Output,
-        home: FolioHome,
-    ) -> Self {
+    fn new(workspace: &Workspace, manifest: PathBuf, project_id: &str) -> Self {
         Self {
-            cwd,
-            home,
-            manifest_path,
-            output,
+            project_id: project_id.to_owned(),
+            shared: workspace.shared.clone(),
+            outlines: workspace.index.cache.clone(),
+            disk_epoch: 0,
+            changed_paths: BTreeSet::new(),
+            watchers_plan: None,
+            updates: ProjectUpdates::default(),
+            cwd: workspace.cwd.clone(),
+            home: workspace.home.clone(),
+            manifest_path: Some(manifest),
+            output: Arc::clone(&workspace.output),
             documents: documents::SessionDocuments::default(),
             project: None,
             format_dialect: None,
             loader: None,
             loading: false,
             reload: scheduling::ReloadSchedule::default(),
-            queries: scheduling::QueryPool::new(),
+            queries: Arc::clone(&workspace.queries),
             completions: editor::CompletionCache::default(),
             deferred: VecDeque::new(),
             diagnostics: BTreeMap::new(),
-            watchers: None,
+            diagnostics_generation: 0,
             project_message: None,
             last_error: None,
-            encoding: PositionEncoding::Utf16,
-            generation: Arc::new(AtomicU64::new(0)),
+            encoding: workspace.encoding,
+            generation: Arc::new(AtomicU64::new(
+                workspace.retired.get(project_id).copied().unwrap_or(0),
+            )),
             publication: Arc::new(Mutex::new(())),
             cancelled: Arc::new(Mutex::new(BTreeSet::new())),
             pending: Arc::new(Mutex::new(BTreeSet::new())),
-            client: capabilities::Client::default(),
-            session: capabilities::Session::default(),
-            editor_settings: settings::EditorSettings::default(),
+            client: workspace.client.clone(),
+            shutdown: false,
+            editor_settings: workspace.editor_settings.clone(),
         }
-    }
-
-    pub(super) fn handle(&mut self, message: &Value) -> Result<bool, LspError> {
-        let started = Instant::now();
-        if message.get("method").is_none() {
-            if let Some(error) = message.get("error") {
-                tracing::warn!(id = ?message.get("id"), %error, "LSP client request failed");
-            }
-            return Ok(false);
-        }
-        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
-        let id = message.get("id").cloned();
-        let params = &message["params"];
-        tracing::debug!(method, "received LSP message");
-        match method {
-            "initialize" => self.initialize(params, id.as_ref())?,
-            "initialized" => {
-                self.session.ready = true;
-                self.reload_report(true)?;
-            },
-            "shutdown" => {
-                self.session.shutdown = true;
-                self.advance_generation()?;
-                if let Some(id) = id {
-                    self.reply(&id, &Value::Null)?;
-                }
-            },
-            "exit" => return Ok(true),
-            "$/cancelRequest" => self.cancel_request(params)?,
-            "textDocument/didOpen" => self.open_document(params)?,
-            "textDocument/didChange" => self.change_document(params)?,
-            "textDocument/didClose" => self.close_notification(params)?,
-            "textDocument/didSave" => {
-                if self.file_event_relevant(&params["textDocument"]["uri"]) {
-                    self.reload_report(true)?;
-                }
-            },
-            "workspace/didChangeWatchedFiles" => {
-                if params["changes"].as_array().is_some_and(|changes| {
-                    changes
-                        .iter()
-                        .any(|change| self.file_event_relevant(&change["uri"]))
-                }) {
-                    self.reload_report(true)?;
-                }
-            },
-            "workspace/didChangeConfiguration" => {
-                self.editor_settings = settings::EditorSettings::read(&params["settings"]);
-                if self.loading {
-                    self.reload_report(false)?;
-                } else {
-                    self.advance_generation()?;
-                }
-                self.refresh_editor()?;
-                tracing::debug!(?self.editor_settings, "updated editor presentation settings");
-            },
-            "textDocument/hover"
-            | "textDocument/definition"
-            | "textDocument/declaration"
-            | "textDocument/implementation"
-            | "textDocument/references"
-            | "textDocument/documentHighlight"
-            | "workspace/symbol"
-            | "textDocument/completion"
-            | "completionItem/resolve"
-            | "textDocument/codeLens"
-            | "codeLens/resolve"
-            | "textDocument/inlayHint"
-            | "textDocument/prepareRename"
-            | "textDocument/rename"
-            | "folio/declarationContent"
-            | "textDocument/signatureHelp"
-            | "textDocument/documentSymbol"
-            | "textDocument/semanticTokens/full" => {
-                if let Some(id) = id {
-                    self.editor_request(id, method, params, started)?;
-                }
-            },
-            "textDocument/formatting" => {
-                if let Some(id) = id {
-                    self.format_document(&id, params)?;
-                }
-            },
-            _ => {
-                if let Some(id) = id {
-                    self.error(&id, -32601, "method not found")?;
-                }
-            },
-        }
-        tracing::debug!(
-            method,
-            elapsed_us = started.elapsed().as_micros(),
-            "handled LSP message"
-        );
-        Ok(false)
-    }
-
-    /// Restore the disk-backed view when the client closes a buffer.
-    fn close_notification(&mut self, params: &Value) -> Result<(), LspError> {
-        if let Some(uri) = params["textDocument"]["uri"].as_str() {
-            match self.documents.close(uri) {
-                // Refresh disk even if the original file and its parent have vanished.
-                Ok(()) => self.reload_report(true)?,
-                Err(error) => tracing::warn!(?error, uri, "ignored document close"),
-            }
-        }
-        Ok(())
-    }
-
-    /// Handle the initialize protocol message.
-    fn initialize(&mut self, params: &Value, id: Option<&Value>) -> Result<(), LspError> {
-        self.encoding = negotiate_encoding(params);
-        self.editor_settings = settings::EditorSettings::read(&params["initializationOptions"]);
-        self.client = capabilities::Client::read(params);
-        if self.manifest_path.is_none() {
-            if let Some(uri) = params["rootUri"].as_str() {
-                self.cwd = uri_to_path(uri).unwrap_or_else(|| self.cwd.clone());
-            } else if let Some(path) = params["rootPath"].as_str() {
-                self.cwd = PathBuf::from(path);
-            }
-        }
-        self.session.initialized = true;
-        let name = match self.encoding {
-            PositionEncoding::Utf8 => "utf-8",
-            PositionEncoding::Utf16 => "utf-16",
-        };
-        if let Some(id) = id {
-            send(
-                &self.output,
-                &json!({"jsonrpc":"2.0","id":id,"result":{"capabilities":{"positionEncoding":name,"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":false}},"hoverProvider":true,"definitionProvider":true,"declarationProvider":true,"implementationProvider":true,"referencesProvider":true,"documentHighlightProvider":true,"workspaceSymbolProvider":true,"completionProvider":{"triggerCharacters":[".","("],"resolveProvider":true},"renameProvider":{"prepareProvider":true},"codeLensProvider":{"resolveProvider":true},"inlayHintProvider":true,"documentSymbolProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","],"retriggerCharacters":[","]},"semanticTokensProvider":{"legend":{"tokenTypes":["class","type","namespace","function","method","event","property","variable","parameter"],"tokenModifiers":["declaration","readonly"]},"full":true},"documentFormattingProvider":true},"serverInfo":{"name":"Folio","version":env!("CARGO_PKG_VERSION")}}}),
-            )?;
-        }
-        tracing::info!(encoding = name, "LSP initialized");
-        Ok(())
     }
 
     /// Handle the $/cancelRequest protocol message.
@@ -254,57 +141,6 @@ impl Server {
             }
         }
         drop(publication);
-        if let Some(id) = params.get("id") {
-            self.queries.cancel(&id.to_string());
-        }
-        Ok(())
-    }
-
-    /// Handle the textDocument/didOpen protocol message.
-    fn open_document(&mut self, params: &Value) -> Result<(), LspError> {
-        if let (Some(uri), Some(version), Some(text)) = (
-            params["textDocument"]["uri"].as_str(),
-            params["textDocument"]["version"].as_i64(),
-            params["textDocument"]["text"].as_str(),
-        ) && let Ok(version) = i32::try_from(version)
-            && let Some(path) =
-                self.documents
-                    .open(uri, version, Arc::from(text), canonical_or_parent)
-        {
-            self.update_document(&path)?;
-        }
-        Ok(())
-    }
-
-    /// Handle the textDocument/didChange protocol message.
-    fn change_document(&mut self, params: &Value) -> Result<(), LspError> {
-        if let (Some(uri), Some(version), Some(changes)) = (
-            params["textDocument"]["uri"].as_str(),
-            params["textDocument"]["version"].as_i64(),
-            params["contentChanges"].as_array(),
-        ) && let Ok(version) = i32::try_from(version)
-        {
-            let parsed = changes
-                .iter()
-                .filter_map(|change| {
-                    let text = change["text"].as_str()?.to_owned();
-                    let range = if change.get("range").is_some() {
-                        Some(parse_range(&change["range"])?)
-                    } else {
-                        None
-                    };
-                    Some((range, text))
-                })
-                .collect::<Vec<_>>();
-            if parsed.len() == changes.len() {
-                match self.documents.change(uri, version, &parsed, self.encoding) {
-                    Ok(path) => self.update_document(&path)?,
-                    Err(error) => {
-                        tracing::warn!(?error, uri, "ignored document change");
-                    },
-                }
-            }
-        }
         Ok(())
     }
 
@@ -323,7 +159,7 @@ impl Server {
             .map_err(|_poisoned| LspError::Protocol("publication lock poisoned".into()))?;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         drop(publication);
-        self.queries.retain_generation(generation);
+        self.queries.retain_generation(&self.project_id, generation);
         Ok(generation)
     }
 

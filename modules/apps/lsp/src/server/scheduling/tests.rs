@@ -32,6 +32,7 @@ fn cancelled_disk_refresh_survives_a_newer_buffer_only_request() {
 
 fn request(id: &str, generation: u64, interactive: bool, key: Option<&str>) -> QueryMeta {
     QueryMeta {
+        project: "mod".into(),
         id: id.into(),
         generation,
         interactive,

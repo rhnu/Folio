@@ -1,10 +1,8 @@
 //! Publish diagnostics from one coherent project generation.
 use folio_diagnostics::Severity;
-use folio_ide::PositionIndex;
+use folio_ide::IdeSnapshot;
 
-use super::{
-    BTreeMap, Instant, LspError, Ordering, ProjectAnalysisView, Server, Value, json, send,
-};
+use super::{BTreeMap, Instant, LspError, Ordering, PathBuf, Server, Value, json, send};
 use crate::protocol::range_json;
 
 impl Server {
@@ -21,6 +19,34 @@ impl Server {
         )
     }
 
+    /// URI spelling and open-document versions belong to presentation, not analysis.
+    pub(super) fn rebind_diagnostics(
+        &mut self,
+        path: &PathBuf,
+        prior: &str,
+    ) -> Result<(), LspError> {
+        if self.diagnostics_generation != self.generation.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let Some(uri) = self
+            .documents
+            .opened
+            .uri(path)
+            .map(std::borrow::Cow::into_owned)
+        else {
+            return Ok(());
+        };
+        let version = self.documents.files.version(path);
+        if let Some((_, values)) = self.diagnostics.remove(prior) {
+            if uri != prior {
+                self.send_diagnostics(prior, None, &[])?;
+            }
+            self.send_diagnostics(&uri, version, &values)?;
+            self.diagnostics.insert(uri, (version, values));
+        }
+        Ok(())
+    }
+
     pub(super) fn clear_view(&mut self) -> Result<(), LspError> {
         self.project = None;
         self.project_message = None;
@@ -28,13 +54,13 @@ impl Server {
             self.send_diagnostics(uri, None, &[])?;
         }
         self.diagnostics.clear();
-        self.refresh_editor()?;
+        self.refresh_editor(true)?;
         Ok(())
     }
 
     pub(super) fn publish(
         &mut self,
-        view: &ProjectAnalysisView,
+        view: &IdeSnapshot,
         generation: u64,
         diagnostics: Vec<folio_diagnostics::Diagnostic>,
     ) -> Result<(), LspError> {
@@ -42,8 +68,8 @@ impl Server {
         let mut project_messages = Vec::new();
         let mut grouped = view
             .sources
-            .iter()
-            .map(|(&file, source)| (file, (PositionIndex::new(&source.text), Vec::new())))
+            .keys()
+            .map(|&file| (file, Vec::new()))
             .collect::<BTreeMap<_, _>>();
         tracing::debug!(
             generation,
@@ -57,10 +83,13 @@ impl Server {
                 project_messages.push(format!("{}: {}", diagnostic.code, diagnostic.message));
                 continue;
             };
-            let Some((positions, values)) = grouped.get_mut(&span.file) else {
+            let Some(values) = grouped.get_mut(&span.file) else {
                 continue;
             };
-            let Some(range) = positions.range(span.range, self.encoding) else {
+            let Some(range) = view
+                .positions(span.file)
+                .and_then(|positions| positions.range(span.range, self.encoding))
+            else {
                 continue;
             };
             let severity = match diagnostic.severity {
@@ -72,7 +101,7 @@ impl Server {
         }
         let current = grouped
             .into_iter()
-            .filter_map(|(file, (_, values))| {
+            .filter_map(|(file, values)| {
                 let path = &view.sources[&file].canonical_path;
                 let uri = self.documents.opened.uri(path)?.into_owned();
                 Some((uri, (self.documents.files.version(path), values)))
@@ -91,10 +120,17 @@ impl Server {
             if self.generation.load(Ordering::SeqCst) != generation {
                 return Ok(());
             }
-            self.send_diagnostics(&uri, version, &values)?;
-            published.insert(uri, values);
+            if self
+                .diagnostics
+                .get(&uri)
+                .is_none_or(|(old, items)| *old != version || *items != values)
+            {
+                self.send_diagnostics(&uri, version, &values)?;
+            }
+            published.insert(uri, (version, values));
         }
         self.diagnostics = published;
+        self.diagnostics_generation = generation;
         let project_message = (!project_messages.is_empty()).then(|| project_messages.join("\n"));
         if project_message != self.project_message {
             if let Some(message) = &project_message {

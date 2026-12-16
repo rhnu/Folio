@@ -432,6 +432,7 @@ dependencies = [
  "folio-papyrus",
  "folio-profiles",
  "folio-source",
+ "serde",
  "tracing",
 ]
 
@@ -461,6 +462,7 @@ dependencies = [
 name = "folio-lsp"
 version = "0.3.0"
 dependencies = [
+ "blake3",
  "folio-build",
  "folio-declaration-tools",
  "folio-diagnostics",
@@ -515,6 +517,7 @@ dependencies = [
 name = "folio-project-resolve"
 version = "0.3.0"
 dependencies = [
+ "blake3",
  "encoding_rs",
  "folio-declaration-tools",
  "folio-format-declarations",

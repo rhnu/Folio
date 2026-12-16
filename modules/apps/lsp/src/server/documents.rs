@@ -27,6 +27,10 @@ impl OpenUris {
         Some(&self.0.get(&file_uri_path(uri)?)?.path)
     }
 
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &PathBuf)> {
+        self.0.values().map(|open| (open.uri.as_str(), &open.path))
+    }
+
     pub fn paths(&self) -> impl Iterator<Item = &PathBuf> { self.0.values().map(|open| &open.path) }
 
     pub fn resolve(&self, uri: &str) -> Option<PathBuf> {

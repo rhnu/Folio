@@ -4,10 +4,10 @@ use folio_ide::IdeSnapshot;
 use folio_project_resolve::ResolvedProject;
 
 use super::{
-    Arc, BTreeMap, BTreeSet, FileId, Instant, LspError, Ordering, Path, PathBuf, Server, Value,
-    json, loading, send, uri_to_path,
+    Arc, BTreeMap, BTreeSet, FileId, Instant, LspError, Ordering, Path, PathBuf, Server, json,
+    loading, send,
 };
-use crate::protocol::path_to_uri;
+use crate::protocol::{path_to_uri, uri_to_path};
 
 /// Published atomically. Every editor request uses the selected providers, paths,
 /// buffers and semantic queries of this one snapshot.
@@ -27,9 +27,24 @@ pub(super) struct DocumentIndex {
 }
 
 impl EditorProject {
-    pub fn new(snapshot: &ProjectSnapshot) -> Self {
+    pub fn new(snapshot: &ProjectSnapshot, previous: Option<&Self>) -> Self {
         let resolved = snapshot.project().clone();
-        let view = IdeSnapshot::new(Arc::clone(snapshot.view()));
+        let view =
+            IdeSnapshot::with_previous(Arc::clone(snapshot.view()), previous.map(|p| &p.view));
+        if let Some(old) = previous
+            && std::ptr::eq(resolved.metadata(), old.resolved.metadata())
+            && old.documents.paths.len() == view.sources.len()
+            && view
+                .sources
+                .iter()
+                .all(|(file, source)| old.documents.paths.get(&source.canonical_path) == Some(file))
+        {
+            return Self {
+                resolved,
+                view,
+                documents: Arc::clone(&old.documents),
+            };
+        }
         let mut documents = DocumentIndex::default();
         for (&file, source) in &view.sources {
             documents.paths.insert(source.canonical_path.clone(), file);
@@ -66,45 +81,61 @@ impl EditorProject {
 }
 
 impl Server {
-    /// Publish a completed worker result only for the current live session.
+    /// Interactive queries can start while target checking and lint are still running.
+    fn ready(&mut self, generation: u64, prepared: loading::Prepared) -> Result<(), LspError> {
+        let next = prepared.project;
+        if prepared.disk_changed {
+            let disk_sources = next.resolved.disk_sources();
+            let mut disk_paths = BTreeSet::new();
+            for source in disk_sources {
+                disk_paths.insert(source.canonical_path.clone());
+                self.documents
+                    .files
+                    .disk_update(source.canonical_path.clone(), Arc::clone(&source.text));
+            }
+            self.documents.files.retain_disk_paths(&disk_paths);
+        }
+        let previous = self.project.as_ref();
+        self.updates.routes = previous.is_none_or(|old| {
+            !Arc::ptr_eq(&old.documents, &next.documents)
+                && old.documents.external_paths != next.documents.external_paths
+        });
+        let refresh_declarations = previous
+            .is_none_or(|old| !std::ptr::eq(old.resolved.metadata(), next.resolved.metadata()));
+        self.format_dialect = Some(next.resolved.context().dialect);
+        self.project = Some(next);
+        self.loading = false;
+        self.last_error = None;
+        tracing::info!(project=%self.project_id,generation,"LSP project ready");
+        self.status("ready", "ready", "Ready", None)?;
+        self.refresh_editor(refresh_declarations)?;
+        self.poll_deferred()
+    }
+
     fn finish_loading(
         &mut self,
         generation: u64,
-        result: Result<Option<loading::Prepared>, String>,
+        result: Result<Option<Vec<folio_diagnostics::Diagnostic>>, String>,
     ) -> Result<(), LspError> {
         self.reload.finish(false);
-        if generation != self.generation.load(Ordering::SeqCst) || self.session.shutdown {
+        if generation != self.generation.load(Ordering::SeqCst) || self.shutdown {
             return Ok(());
         }
         match result {
-            Ok(Some(prepared)) => {
-                let disk_paths = prepared
-                    .disk_sources
-                    .iter()
-                    .map(|source| source.canonical_path.clone())
-                    .collect();
-                for source in prepared.disk_sources {
-                    self.documents
-                        .files
-                        .disk_update(source.canonical_path, source.text);
-                }
-                self.documents.files.retain_disk_paths(&disk_paths);
-                let files = prepared.project.documents.paths.len();
-                self.publish(&prepared.project.view, generation, prepared.diagnostics)?;
-                self.format_dialect = Some(prepared.project.resolved.context().dialect);
-                self.project = Some(prepared.project);
-                self.loading = false;
+            Ok(Some(diagnostics)) => {
+                let project = self
+                    .project
+                    .as_ref()
+                    .expect("published before diagnostics")
+                    .clone();
+                self.publish(&project.view, generation, diagnostics)?;
                 self.reload.finish(true);
-                self.last_error = None;
-                tracing::info!(generation, files, "LSP project ready");
-                self.status("ready", "ready", "Ready", None)?;
-                self.refresh_editor()?;
             },
             Ok(None) => {},
             Err(message) => {
                 self.loading = false;
                 self.clear_view()?;
-                tracing::error!(generation, %message, "LSP project analysis unavailable");
+                tracing::error!(project=%self.project_id,generation,%message,"LSP project analysis unavailable");
                 self.status("error", "failed", &message, None)?;
                 if self.last_error.as_ref() != Some(&message) {
                     send(
@@ -118,32 +149,15 @@ impl Server {
         Ok(())
     }
 
-    /// Broad client watchers may report unrelated project JSON and generated output.
-    pub(super) fn file_event_relevant(&self, uri: &Value) -> bool {
-        let Some(uri) = uri.as_str().filter(|uri| uri.starts_with("file://")) else {
-            return false;
-        };
-        let Some(project) = &self.project else {
-            return true;
-        };
-        let plan = &project.resolved.loaded().watch_plan;
-        // A save through a redirected link may affect either path. A vanished
-        // directory may also make the current disk path impossible to resolve.
-        self.documents
-            .opened
-            .path(uri)
-            .is_some_and(|path| relevant_path(path, plan))
-            || uri_to_path(uri).is_none_or(|path| relevant_path(&path, plan))
-    }
-
-    /// Coalesce bursts while invalidating obsolete workers immediately.
     pub(super) fn reload_report(&mut self, refresh_disk: bool) -> Result<(), LspError> {
-        if !self.session.initialized || self.session.shutdown {
+        if self.shutdown {
             return Ok(());
         }
         self.advance_generation()?;
         self.reload.request(refresh_disk, Instant::now());
         if refresh_disk {
+            self.disk_epoch += 1;
+            self.changed_paths.clear();
             self.format_dialect = None;
         }
         self.loading = true;
@@ -152,25 +166,111 @@ impl Server {
     }
 
     pub(super) fn update_document(&mut self, path: &PathBuf) -> Result<(), LspError> {
-        let unchanged = !self.loading
-            && self.project.as_ref().is_some_and(|project| {
-                project
-                    .documents
-                    .paths
-                    .get(path)
-                    .and_then(|file| project.view.analysis.text(*file))
-                    .is_some_and(|text| Some(text) == self.documents.files.text(path))
-            });
-        // An unchanged buffer opened under a different URI still requires a
-        // publication to retire diagnostics for its previous spelling.
-        if unchanged
-            && let Some(uri) = self.documents.opened.uri(path)
-            && uri == path_to_uri(path)
-            && let Some(diagnostics) = self.diagnostics.get(uri.as_ref())
+        if !self.loading
+            && let Some(project) = self.project.as_ref()
         {
-            return self.send_diagnostics(&uri, self.documents.files.version(path), diagnostics);
+            if let Some(file) = project.documents.paths.get(path)
+                && project.view.analysis.text(*file) == self.documents.files.text(path)
+            {
+                return self.rebind_diagnostics(path, &path_to_uri(path));
+            }
+            if let Some(owner) = project.documents.external_paths.get(path)
+                && let Some((_, text)) = project.declaration_source(owner)
+                && self.documents.files.text(path) == Some(text.as_ref())
+            {
+                return Ok(());
+            }
+        }
+        // A queued job takes the current buffer map when it starts.
+        if self.loading && self.reload.queued() {
+            return Ok(());
         }
         self.reload_report(false)
+    }
+
+    pub(super) fn detach(&mut self, uri: &str, path: &PathBuf) -> Result<(), LspError> {
+        self.documents
+            .close(uri)
+            .expect("detaching a routed open document");
+        self.rebind_diagnostics(path, uri)?;
+        if uri_to_path(uri).as_ref() != Some(path) {
+            return self.reload_report(true);
+        }
+        self.source_notification(path)
+    }
+
+    /// Verify just the affected root, including an unwatched disk edit on close.
+    /// With an open overlay the disk revision is not observable until close.
+    fn source_notification(&mut self, path: &PathBuf) -> Result<(), LspError> {
+        let Some(project) = self.project.as_ref() else {
+            return self.reload_report(true);
+        };
+        let Some(file) = project.documents.paths.get(path) else {
+            if let Some(owner) = project.documents.external_paths.get(path)
+                && let Some((_, current)) = project.declaration_source(owner)
+                && disk_matches(path, &current)
+                && !self.loading
+            {
+                return Ok(());
+            }
+            return self.reload_report(true);
+        };
+        if !path.is_file() {
+            return self.reload_report(true);
+        }
+        if self.documents.files.is_open(path) {
+            // A subsequent discarded edit must restore the newly saved bytes.
+            self.changed_paths.insert(path.clone());
+            return Ok(());
+        }
+        if !self.loading
+            && let Some(text) = project.view.analysis.text(*file)
+            && disk_matches(path, text)
+        {
+            if self.documents.files.text(path) != Some(text) {
+                self.changed_paths.insert(path.clone());
+            }
+            return Ok(());
+        }
+        self.changed_paths.insert(path.clone());
+        self.reload_report(false)
+    }
+
+    pub(super) fn inputs_changed(&mut self, paths: &BTreeSet<PathBuf>) -> Result<(), LspError> {
+        for path in paths {
+            if self
+                .watchers_plan
+                .as_ref()
+                .is_some_and(|plan| !relevant_path(path, plan))
+            {
+                continue;
+            }
+            if self.project.as_ref().is_some_and(|p| {
+                p.documents.paths.contains_key(path)
+                    || p.documents.external_paths.contains_key(path)
+            }) {
+                self.source_notification(path)?;
+            } else {
+                return self.reload_report(true);
+            }
+        }
+        Ok(())
+    }
+
+    fn manifest_uri(&self) -> String { self.manifest_path.as_deref().map_or_default(path_to_uri) }
+
+    pub(super) fn stop(&mut self, removed: bool) -> Result<(), LspError> {
+        self.shutdown = true;
+        self.advance_generation()?;
+        self.poll_deferred()?;
+        if removed {
+            self.clear_view()?;
+            send(
+                &self.output,
+                &json!({"jsonrpc":"2.0","method":"folio/projectRemoved","params":{"project":self.project_id}}),
+            )?;
+        }
+        Ok(())
     }
 
     fn status(
@@ -181,7 +281,7 @@ impl Server {
         progress: Option<(usize, usize)>,
     ) -> Result<(), LspError> {
         if self.client.status {
-            let mut params = json!({"state":state,"phase":phase,"message":message,"generation":self.generation.load(Ordering::SeqCst)});
+            let mut params = json!({"project":self.project_id,"manifest":self.manifest_uri(),"state":state,"phase":phase,"message":message,"generation":self.generation.load(Ordering::SeqCst)});
             if let Some((completed, total)) = progress {
                 params["completed"] = json!(completed);
                 params["total"] = json!(total);
@@ -202,18 +302,22 @@ impl Server {
             .and_then(|loader| loader.events.try_recv().ok())
         {
             match event {
-                loading::Event::Watches(generation, plan, dialect)
-                    if generation == self.generation.load(Ordering::SeqCst)
-                        && !self.session.shutdown =>
+                loading::Event::Watches(epoch, plan, dialect)
+                    if epoch == self.disk_epoch && !self.shutdown =>
                 {
                     self.format_dialect = dialect;
-                    self.register_file_watches(generation, &plan)?;
+                    self.updates.watches = true;
+                    self.watchers_plan = Some(plan);
                 },
                 loading::Event::Progress(generation, phase, message, done, total)
-                    if generation == self.generation.load(Ordering::SeqCst)
-                        && !self.session.shutdown =>
+                    if generation == self.generation.load(Ordering::SeqCst) && !self.shutdown =>
                 {
                     self.status("loading", phase, &message, Some((done, total)))?;
+                },
+                loading::Event::Ready(generation, prepared)
+                    if generation == self.generation.load(Ordering::SeqCst) && !self.shutdown =>
+                {
+                    self.ready(generation, *prepared)?;
                 },
                 loading::Event::Finished(generation, result) => {
                     self.finish_loading(generation, result)?;
@@ -221,20 +325,22 @@ impl Server {
                 _ => {},
             }
         }
-        if !self.session.shutdown
-            && let Some(refresh_disk) = self.reload.take_due(Instant::now())
-        {
+        if !self.shutdown && self.reload.take_due(Instant::now()).is_some() {
             if self.loader.is_none() {
                 self.loader = Some(loading::Loader::new(
                     self.cwd.clone(),
                     self.manifest_path.clone(),
                     self.home.clone(),
                     Arc::clone(&self.generation),
+                    self.shared.clone(),
                 ));
             }
             let job = loading::Job {
                 generation: self.generation.load(Ordering::SeqCst),
-                refresh_disk,
+                disk_epoch: self.disk_epoch,
+                paths: std::mem::take(&mut self.changed_paths),
+                previous: self.project.clone(),
+                outlines: self.outlines.clone(),
                 overlays: self
                     .documents
                     .files
@@ -252,81 +358,25 @@ impl Server {
     }
 
     /// Refresh optional client UI only after its backing snapshot has been published.
-    pub(super) fn refresh_editor(&self) -> Result<(), LspError> {
-        if !self.session.ready {
+    pub(super) fn refresh_editor(&mut self, declarations: bool) -> Result<(), LspError> {
+        if self.shutdown {
             return Ok(());
         }
         let generation = self.generation.load(Ordering::SeqCst);
-        if self.client.presentation.declaration_documents {
+        if declarations && self.client.presentation.declaration_documents {
             send(
                 &self.output,
-                &json!({"jsonrpc":"2.0","method":"folio/projectChanged","params":{"generation":generation}}),
+                &json!({"jsonrpc":"2.0","method":"folio/projectChanged","params":{"project":self.project_id,"manifest":self.manifest_uri(),"generation":generation}}),
             )?;
         }
-        for (supported, feature) in [
-            (self.client.refresh.semantic_tokens, "semanticTokens"),
-            (self.client.refresh.code_lens, "codeLens"),
-            (self.client.refresh.inlay_hint, "inlayHint"),
-        ] {
-            if supported {
-                send(
-                    &self.output,
-                    &json!({"jsonrpc":"2.0","id":format!("folio/refresh/{feature}/{generation}"),"method":format!("workspace/{feature}/refresh")}),
-                )?;
-            }
-        }
+        self.updates.refresh = true;
         Ok(())
     }
+}
 
-    /// The resolver owns dependency paths, including carriers outside the editor folder.
-    fn register_file_watches(
-        &mut self,
-        generation: u64,
-        plan: &folio_project_resolve::io::WatchPlan,
-    ) -> Result<(), LspError> {
-        // Capability registration is allowed only after the initialized notification.
-        if !self.client.dynamic_watches || !self.session.ready {
-            return Ok(());
-        }
-        let mut patterns = BTreeSet::new();
-        for directory in &plan.directories {
-            patterns.insert((path_to_uri(directory), String::from("**/*")));
-        }
-        for file in &plan.files {
-            if let (Some(parent), Some(name)) = (file.parent(), file.file_name())
-                && parent.is_dir()
-            {
-                patterns.insert((path_to_uri(parent), name.to_string_lossy().into_owned()));
-            }
-        }
-        let watchers = json!(
-            patterns
-                .into_iter()
-                .map(|(base, pattern)| {
-                    json!({"globPattern":{"baseUri":base,"pattern":pattern},"kind":7})
-                })
-                .collect::<Vec<_>>()
-        );
-        if self.watchers.as_ref() == Some(&watchers) {
-            return Ok(());
-        }
-        if self.watchers.is_some() {
-            send(
-                &self.output,
-                &json!({"jsonrpc":"2.0","id":format!("folio/watch/unregister/{generation}"),"method":"client/unregisterCapability","params":{"unregisterations":[{"id":"folio-project-files","method":"workspace/didChangeWatchedFiles"}]}}),
-            )?;
-        }
-        tracing::debug!(
-            count = watchers.as_array().map_or(0, Vec::len),
-            "registered LSP project file watches"
-        );
-        send(
-            &self.output,
-            &json!({"jsonrpc":"2.0","id":format!("folio/watch/register/{generation}"),"method":"client/registerCapability","params":{"registrations":[{"id":"folio-project-files","method":"workspace/didChangeWatchedFiles","registerOptions":{"watchers":watchers}}]}}),
-        )?;
-        self.watchers = Some(watchers);
-        Ok(())
-    }
+fn disk_matches(path: &Path, text: &str) -> bool {
+    std::fs::read_to_string(path)
+        .is_ok_and(|bytes| bytes.strip_prefix('\u{feff}').unwrap_or(&bytes) == text)
 }
 
 fn relevant_path(path: &Path, plan: &folio_project_resolve::io::WatchPlan) -> bool {

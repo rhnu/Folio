@@ -58,6 +58,7 @@ pub struct LoadedSourceInput {
 }
 
 pub struct RootSources {
+    pub package_name: String,
     pub dialect: PapyrusDialect,
     pub inputs: Vec<LoadedSourceInput>,
 }
@@ -120,6 +121,7 @@ pub fn load_root_sources(start: &Path, explicit: Option<&Path>) -> Result<RootSo
         "loaded root sources for syntax tool"
     );
     Ok(RootSources {
+        package_name: manifest.name,
         dialect: manifest.compilation.dialect,
         inputs,
     })

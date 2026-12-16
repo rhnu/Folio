@@ -1,26 +1,26 @@
 //! Client preferences affect presentation without changing compiler inputs.
 use serde_json::Value;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct HoverSettings {
     pub documentation: bool,
     pub details: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct LensKinds {
     pub references: bool,
     pub implementations: bool,
     pub source: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct LensSettings {
     pub enabled: bool,
     pub kinds: LensKinds,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct EditorSettings {
     pub hover: HoverSettings,
     pub lenses: LensSettings,

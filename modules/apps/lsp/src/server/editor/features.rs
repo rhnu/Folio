@@ -2,8 +2,8 @@
 use folio_ide::PositionIndex;
 
 use super::{
-    Arc, BTreeMap, FileId, Instant, QueryContext, QueryResult, Symbol, TextRange,
-    Value, empty_answer, json, presentation, range_json, requests,
+    Arc, BTreeMap, FileId, Instant, QueryContext, QueryResult, Symbol, TextRange, Value,
+    empty_answer, json, presentation, range_json, requests,
 };
 
 impl QueryContext {
@@ -81,7 +81,12 @@ impl QueryContext {
     }
 
     /// Translate the completion query using the captured project view.
-    fn completion(&self, params: &Value, file: FileId, positions: &PositionIndex<'_>) -> QueryResult {
+    fn completion(
+        &self,
+        params: &Value,
+        file: FileId,
+        positions: &PositionIndex<'_>,
+    ) -> QueryResult {
         let view = &self.project.view;
         let Some((_, byte)) = self.at(params) else {
             return Ok(json!([]));
@@ -136,7 +141,12 @@ impl QueryContext {
     }
 
     /// Translate the inlay hints query using the captured project view.
-    fn inlay_hints(&self, params: &Value, file: FileId, positions: &PositionIndex<'_>) -> QueryResult {
+    fn inlay_hints(
+        &self,
+        params: &Value,
+        file: FileId,
+        positions: &PositionIndex<'_>,
+    ) -> QueryResult {
         let view = &self.project.view;
         if !self.settings.parameter_names {
             return Ok(json!([]));
@@ -216,7 +226,9 @@ impl QueryContext {
 
     fn resolve_completion(&self, params: &Value) -> QueryResult {
         let data = &params["data"];
-        if data["project"].as_str() != Some(&self.project_id) || data["generation"].as_u64() != Some(self.generation) {
+        if data["project"].as_str() != Some(&self.project_id)
+            || data["generation"].as_u64() != Some(self.generation)
+        {
             return Err((-32801, "completion snapshot changed".into()));
         }
         let item = data["completion"]
@@ -258,9 +270,25 @@ impl QueryContext {
         // Member facts already carry their name spans and dispatch kind.
         // Resolving each span back into a symbol would index every expression.
         let root = script.name.iter().map(|name| (name.span, true, true));
-        let members = script.members.iter()
-            .filter(|member| matches!(member.symbol, Symbol::Member { .. } | Symbol::StateMember { .. }))
-            .map(|member| (member.span, false, matches!(member.kind, folio_hir::MemberKind::Function { global: false, .. })));
+        let members = script
+            .members
+            .iter()
+            .filter(|member| {
+                matches!(
+                    member.symbol,
+                    Symbol::Member { .. } | Symbol::StateMember { .. }
+                )
+            })
+            .map(|member| {
+                (
+                    member.span,
+                    false,
+                    matches!(
+                        member.kind,
+                        folio_hir::MemberKind::Function { global: false, .. }
+                    ),
+                )
+            });
         let mut lenses = Vec::new();
         for (span, is_script, hierarchy_target) in root.chain(members) {
             if view.is_cancelled() {
@@ -276,7 +304,12 @@ impl QueryContext {
                     "implementations",
                 ),
                 (self.settings.lenses.kinds.source && is_script, "source"),
-                (self.settings.lenses.kinds.implementations && is_script && script.parent.is_some(), "parent"),
+                (
+                    self.settings.lenses.kinds.implementations
+                        && is_script
+                        && script.parent.is_some(),
+                    "parent",
+                ),
             ] {
                 if enabled {
                     lenses.push(json!({"range":range_json(range),"data":{"uri":uri,
@@ -290,7 +323,9 @@ impl QueryContext {
 
     fn resolve_lens(&self, params: &Value) -> QueryResult {
         let data = &params["data"];
-        if data["project"].as_str() != Some(&self.project_id) || data["generation"].as_u64() != Some(self.generation) {
+        if data["project"].as_str() != Some(&self.project_id)
+            || data["generation"].as_u64() != Some(self.generation)
+        {
             return Err((-32801, "CodeLens snapshot changed".into()));
         }
         let query = json!({"textDocument":{"uri":data["uri"]},"position":data["position"]});

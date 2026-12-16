@@ -1,13 +1,13 @@
 //! A single cancellable project worker owns disk caches and the mutable analysis host.
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use folio_build::{ProjectAnalysis, check::check_target, execute::BuildError};
+use folio_build::{ProjectAnalysis, execute::BuildError};
 use folio_diagnostics::Diagnostic;
 use folio_lint::{LintConfig, lint_script};
 use folio_papyrus::PapyrusDialect;
 use folio_project_resolve::{
     ResolvedProject,
-    io::{LoadCache, LoadProgress, LoadedSourceInput, WatchPlan},
+    io::{LoadCache, LoadProgress, WatchPlan},
 };
 
 use super::{
@@ -17,20 +17,23 @@ use super::{
 
 pub(super) struct Job {
     pub generation: u64,
-    pub refresh_disk: bool,
+    pub disk_epoch: u64,
+    pub paths: std::collections::BTreeSet<PathBuf>,
+    pub previous: Option<EditorProject>,
+    pub outlines: super::symbols::Cache,
     pub overlays: BTreeMap<PathBuf, Arc<str>>,
 }
 
 pub(super) struct Prepared {
     pub project: EditorProject,
-    pub disk_sources: Vec<LoadedSourceInput>,
-    pub diagnostics: Vec<Diagnostic>,
+    pub disk_changed: bool,
 }
 
 pub(super) enum Event {
     Watches(u64, WatchPlan, Option<PapyrusDialect>),
     Progress(u64, &'static str, String, usize, usize),
-    Finished(u64, Result<Option<Prepared>, String>),
+    Ready(u64, Box<Prepared>),
+    Finished(u64, Result<Option<Vec<Diagnostic>>, String>),
 }
 
 pub(super) struct Loader {
@@ -44,6 +47,7 @@ impl Loader {
         manifest: Option<PathBuf>,
         home: FolioHome,
         generation: Arc<AtomicU64>,
+        shared: folio_project_resolve::io::SharedDeclarations,
     ) -> Self {
         let (jobs, incoming) = mpsc::channel::<Job>();
         let (events, results) = mpsc::channel();
@@ -56,7 +60,10 @@ impl Loader {
                     home,
                     generation,
                     events,
-                    cache: LoadCache::default(),
+                    cache: LoadCache::for_editor(shared),
+                    disk_epoch: 0,
+                    checks: folio_build::check::TargetCheckCache::default(),
+                    lint: LintCache::default(),
                     disk: None,
                     project: ProjectAnalysis::new(),
                 };
@@ -94,12 +101,30 @@ struct Worker {
     events: Sender<Event>,
     cache: LoadCache,
     disk: Option<ResolvedProject>,
+    disk_epoch: u64,
+    checks: folio_build::check::TargetCheckCache,
+    lint: LintCache,
     project: ProjectAnalysis,
 }
 
 impl Worker {
     /// Refresh disk inputs atomically with respect to the current generation.
-    fn refresh_disk(&mut self, job: &Job, obsolete: &impl Fn() -> bool) -> Result<bool, String> {
+    fn refresh_disk(&mut self, job: &Job) -> Result<(), String> {
+        if self.disk_epoch == job.disk_epoch
+            && let Some(disk) = self.disk.take()
+        {
+            if job.paths.is_empty() {
+                self.disk = Some(disk);
+                return Ok(());
+            }
+            if let Some(updated) = disk
+                .refresh_sources(&job.paths)
+                .map_err(|error| error.to_string())?
+            {
+                self.disk = Some(updated);
+                return Ok(());
+            }
+        }
         // A failed or cancelled refresh must never make later buffer edits use old disk inputs.
         self.disk = None;
         let events = &self.events;
@@ -111,7 +136,7 @@ impl Worker {
             &mut |progress| {
                 let event = match progress {
                     LoadProgress::Watches { plan, dialect } => {
-                        Event::Watches(job.generation, plan.clone(), dialect)
+                        Event::Watches(job.disk_epoch, plan.clone(), dialect)
                     },
                     LoadProgress::Dependency {
                         completed,
@@ -130,37 +155,34 @@ impl Worker {
                     ),
                 };
                 report_progress(events, event);
-                !obsolete()
+                true
             },
         );
-        if obsolete() {
-            return Ok(false);
-        }
         self.disk = Some(
             loaded
                 .and_then(folio_project_resolve::LoadedProject::resolve)
                 .map_err(|error| error.to_string())?,
         );
-        Ok(true)
+        self.disk_epoch = job.disk_epoch;
+        Ok(())
     }
 
-    fn prepare(&mut self, job: Job) -> Result<Option<Prepared>, String> {
+    fn prepare(&mut self, job: Job) -> Result<Option<Vec<Diagnostic>>, String> {
         let started = Instant::now();
         let current = Arc::clone(&self.generation);
         let obsolete = || current.load(Ordering::SeqCst) != job.generation;
-        if obsolete() {
-            return Ok(None);
-        }
-        if (job.refresh_disk || self.disk.is_none()) && !self.refresh_disk(&job, &obsolete)? {
-            return Ok(None);
-        }
+        // Edits can supersede the analysis without invalidating an SDK decode in progress.
+        self.refresh_disk(&job)?;
         if obsolete() {
             return Ok(None);
         }
         let load_us = started.elapsed().as_micros();
         let projection_started = Instant::now();
         let disk = self.disk.as_ref().expect("loaded project");
-        let disk_sources = disk.loaded().source_inputs.clone();
+        let disk_changed = job
+            .previous
+            .as_ref()
+            .is_none_or(|prior| !prior.resolved.shares_disk_with(disk));
         let resolved = disk
             .with_overlays(job.overlays)
             .map_err(|error| error.to_string())?;
@@ -184,37 +206,57 @@ impl Worker {
             .map_err(|error| error.to_string())?;
         let projection_us = projection_started.elapsed().as_micros();
         let analysis_started = Instant::now();
-        let mut diagnostics = match check_target(&snapshot, &obsolete) {
+        if snapshot
+            .view()
+            .analysis
+            .try_warm_semantics(obsolete)
+            .is_err()
+            || obsolete()
+        {
+            return Ok(None);
+        }
+        let project = EditorProject::new(&snapshot, job.previous.as_ref());
+        if obsolete() {
+            return Ok(None);
+        }
+        report_progress(
+            &self.events,
+            Event::Ready(
+                job.generation,
+                Box::new(Prepared {
+                    project,
+                    disk_changed,
+                }),
+            ),
+        );
+        let analysis_us = analysis_started.elapsed().as_micros();
+        if disk_changed {
+            job.outlines.confirm(&self.home, disk);
+        }
+        let diagnostics_started = Instant::now();
+        let mut diagnostics = match self.checks.check(&snapshot, &obsolete) {
             Ok(diagnostics) => diagnostics,
             Err(BuildError::Cancelled) => return Ok(None),
             Err(error) => return Err(error.to_string()),
         };
-        let analysis_us = analysis_started.elapsed().as_micros();
-        let diagnostics_started = Instant::now();
-        let lint = LintConfig::from_rules(&resolved.loaded().root.manifest.lint_rules)
-            .map_err(|error| error.to_string())?;
+        let rules = &resolved.loaded().root.manifest.lint_rules;
+        if &self.lint.rules != rules {
+            self.lint.rules.clone_from(rules);
+            self.lint.files.clear();
+        }
+        let lint = LintConfig::from_rules(rules).map_err(|error| error.to_string())?;
         let view = snapshot.view();
-        for (&file, source) in &view.sources {
+        self.lint
+            .files
+            .retain(|file, _| view.sources.contains_key(file));
+        for &file in view.sources.keys() {
             if obsolete() {
                 return Ok(None);
             }
-            if source.package_key == resolved.loaded().root_key
-                && let Some(script) = view.analysis.hir(file)
-            {
-                diagnostics.extend(lint_script(&script, &lint));
+            if let Some(script) = view.analysis.hir(file) {
+                diagnostics.extend(self.lint.issues(file, script, &lint).iter().cloned());
             }
         }
-        let project = EditorProject::new(&snapshot);
-        report_progress(
-            &self.events,
-            Event::Progress(
-                job.generation,
-                "analysis",
-                "Project analysis complete".into(),
-                files,
-                files,
-            ),
-        );
         tracing::debug!(
             generation = job.generation,
             files,
@@ -225,11 +267,7 @@ impl Worker {
             elapsed_us = started.elapsed().as_micros(),
             "prepared LSP project snapshot"
         );
-        Ok(Some(Prepared {
-            project,
-            disk_sources,
-            diagnostics,
-        }))
+        Ok(Some(diagnostics))
     }
 }
 
@@ -237,5 +275,31 @@ impl Worker {
 fn report_progress(sender: &Sender<Event>, event: Event) {
     if let Err(error) = sender.send(event) {
         tracing::debug!(%error, "discarded project progress after session closed");
+    }
+}
+
+/// Completed HIR objects are shared only for sources whose bindings are still valid.
+#[derive(Default)]
+struct LintCache {
+    rules: BTreeMap<String, String>,
+    files: BTreeMap<folio_source::FileId, (Arc<folio_hir::Script>, Vec<Diagnostic>)>,
+}
+
+impl LintCache {
+    fn issues(
+        &mut self,
+        file: folio_source::FileId,
+        script: Arc<folio_hir::Script>,
+        config: &LintConfig,
+    ) -> &[Diagnostic] {
+        if self
+            .files
+            .get(&file)
+            .is_none_or(|(prior, _)| !Arc::ptr_eq(prior, &script))
+        {
+            let issues = lint_script(&script, config);
+            self.files.insert(file, (script, issues));
+        }
+        &self.files[&file].1
     }
 }

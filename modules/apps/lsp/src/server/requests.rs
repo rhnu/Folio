@@ -130,7 +130,10 @@ pub(super) fn document_symbol_json(
 pub(super) fn symbol_origin(metadata: &Metadata, script: &str) -> Option<String> {
     // Provider selection is sorted by the resolver's ASCII-folded script key.
     let key = script.to_ascii_lowercase();
-    let position = metadata.scripts.binary_search_by(|entry| entry.script.cmp(&key)).ok()?;
+    let position = metadata
+        .scripts
+        .binary_search_by(|entry| entry.script.cmp(&key))
+        .ok()?;
     let selected = &metadata.scripts[position].selected;
     let kind = match &selected.package.source {
         SourceId::Project => "project",

@@ -1,21 +1,21 @@
 //! Optional protocol support negotiated during initialization.
 use serde_json::Value;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Presentation {
     pub markdown: bool,
     pub commands: bool,
     pub declaration_documents: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Refresh {
     pub semantic_tokens: bool,
     pub code_lens: bool,
     pub inlay_hint: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Client {
     pub status: bool,
     pub dynamic_watches: bool,
@@ -54,13 +54,28 @@ impl Client {
     }
 }
 
-/// Lifecycle flags remain independent because shutdown may precede readiness.
-#[derive(Default)]
-pub(super) struct Session {
-    pub initialized: bool,
-    pub ready: bool,
-    pub shutdown: bool,
-}
-
 #[cfg(test)]
 mod tests;
+
+pub(super) fn initialize(
+    output: &crate::protocol::Output,
+    encoding: folio_ide::PositionEncoding,
+    id: &Value,
+) -> Result<(), crate::LspError> {
+    use folio_ide::PositionEncoding;
+    use serde_json::json;
+
+    use crate::protocol::send;
+    let name = match encoding {
+        PositionEncoding::Utf8 => "utf-8",
+        PositionEncoding::Utf16 => "utf-16",
+    };
+    {
+        send(
+            output,
+            &json!({"jsonrpc":"2.0","id":id,"result":{"capabilities":{"positionEncoding":name,"textDocumentSync":{"openClose":true,"change":2,"save":{"includeText":false}},"hoverProvider":true,"definitionProvider":true,"declarationProvider":true,"implementationProvider":true,"referencesProvider":true,"documentHighlightProvider":true,"workspaceSymbolProvider":true,"completionProvider":{"triggerCharacters":[".","("],"resolveProvider":true},"renameProvider":{"prepareProvider":true},"codeLensProvider":{"resolveProvider":true},"inlayHintProvider":true,"documentSymbolProvider":true,"signatureHelpProvider":{"triggerCharacters":["(",","],"retriggerCharacters":[","]},"semanticTokensProvider":{"legend":{"tokenTypes":["class","type","namespace","function","method","event","property","variable","parameter"],"tokenModifiers":["declaration","readonly"]},"full":true},"documentFormattingProvider":true},"serverInfo":{"name":"Folio","version":env!("CARGO_PKG_VERSION")}}}),
+        )?;
+    }
+    tracing::info!(encoding = name, "LSP initialized");
+    Ok(())
+}
