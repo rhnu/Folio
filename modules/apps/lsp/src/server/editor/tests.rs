@@ -291,7 +291,14 @@ fn virtual_unknown_callable_navigation_uses_exact_generated_member_position() {
         }]}]
     })).unwrap();
     let context = context_project(SOURCE, Some(bundle), None);
+    let other = Symbol::Member {
+        namespace: folio_hir::MemberNamespace::Property,
+        script: "External".into(),
+        name: "Run".into(),
+    };
+    assert!(context.declaration_location(&other).is_none());
     let symbol = Symbol::Member {
+        namespace: folio_hir::MemberNamespace::Callable,
         script: "External".into(),
         name: "Run".into(),
     };

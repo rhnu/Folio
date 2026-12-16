@@ -2,7 +2,7 @@
 use super::{
     AnalysisCancelled, AnalysisView, AnalyzedFile, BTreeMap, BTreeSet, Declaration, FileId,
     HirMemberKind, MemberFact, MemberInfo, ScriptInfo, Symbol, SyntaxKind, SyntaxNode, Type, World,
-    enclosing_name, key, lookup_member, lookup_state_member, span,
+    enclosing_name, key, lookup_callable_member, lookup_member, lookup_state_member, span,
 };
 
 pub(crate) fn completion_candidates(
@@ -63,7 +63,7 @@ pub(crate) fn completion_candidates(
         for candidate in crate::intrinsics::intrinsic_candidates(receiver, prefix) {
             collector
                 .names
-                .insert(key(symbol_name(&candidate.symbol)), Some(candidate));
+                .insert(key(symbol_name(&candidate.symbol)), vec![candidate]);
         }
         checkpoint(cancelled)?;
         return Ok(collector.names.into_values().flatten().collect());
@@ -99,7 +99,7 @@ pub(crate) fn completion_candidates(
             collector
                 .names
                 .entry(key(symbol_name(&candidate.symbol)))
-                .or_insert(Some(candidate));
+                .or_insert_with(|| vec![candidate]);
         }
     }
     checkpoint(cancelled)?;
@@ -111,7 +111,7 @@ struct CandidateCollector<'a> {
     world: &'a World,
     prefix: &'a str,
     indexed_prefix: String,
-    names: BTreeMap<String, Option<crate::CompletionCandidate>>,
+    names: BTreeMap<String, Vec<crate::CompletionCandidate>>,
     cancellation: Cancellation<'a>,
 }
 
@@ -183,13 +183,14 @@ impl<'a> CandidateCollector<'a> {
             }
             self.names.insert(
                 name_key,
-                matches_prefix(symbol_name(&declaration.symbol), self.prefix).then(|| {
-                    crate::CompletionCandidate {
+                matches_prefix(symbol_name(&declaration.symbol), self.prefix)
+                    .then(|| crate::CompletionCandidate {
                         symbol: declaration.symbol.clone(),
                         ty: declaration.ty.clone(),
                         definition: Some(declaration.span),
-                    }
-                }),
+                    })
+                    .into_iter()
+                    .collect(),
             );
         }
         Ok(())
@@ -216,9 +217,9 @@ impl<'a> CandidateCollector<'a> {
                 break;
             };
             for members in [
-                &script.members,
-                &script.variables,
-                &script.callable_overloads,
+                &script.members.properties,
+                &script.members.fields,
+                &script.members.callables,
             ] {
                 for (name, _) in prefix_entries(members, &self.indexed_prefix) {
                     self.cancellation.check()?;
@@ -238,38 +239,41 @@ impl<'a> CandidateCollector<'a> {
         }
         for member_name in possible {
             self.cancellation.check()?;
-            let selected = state
-                .as_ref()
-                .filter(|_| receiver.is_none())
-                .and_then(|state| {
-                    lookup_state_member(self.world, receiver_name, state, member_name)
+            if self.names.contains_key(member_name) {
+                continue;
+            }
+            let selected = state.filter(|_| receiver.is_none()).and_then(|state| {
+                lookup_state_member(self.world, receiver_name, state, member_name)
+            });
+            let globals_only = global || (receiver.is_none() && context_global);
+            let callable =
+                selected.or_else(|| lookup_callable_member(self.world, receiver_name, member_name));
+            let ordinary =
+                lookup_member(self.world, receiver_name, member_name).filter(|(_, m)| {
+                    !globals_only
+                        && (m.kind == super::MemberKind::Property
+                            || (m.kind == super::MemberKind::Variable && receiver.is_none()))
                 });
-            let is_state = selected.is_some();
-            let Some((script, member)) =
-                selected.or_else(|| lookup_member(self.world, receiver_name, member_name))
-            else {
-                continue;
-            };
-            if (global || (receiver.is_none() && context_global)) && !member.global {
-                continue;
-            }
-            if receiver.is_some() && !global && member.global {
-                continue;
-            }
-            self.names.entry(member_name.to_owned()).or_insert_with(|| {
-                // Excluded spellings still shadow lower-priority names sharing the
-                // same Unicode-normalized checker identity.
-                matches_prefix(&member.name, self.prefix).then(|| {
-                    let symbol = if is_state {
+            for (script, member) in ordinary.into_iter().chain(callable.filter(|(_, m)| {
+                if globals_only {
+                    m.global
+                } else {
+                    receiver.is_none() || !m.global
+                }
+            })) {
+                let candidate = matches_prefix(&member.name, self.prefix).then(|| {
+                    let symbol = if let Some(state) = state.filter(|_| {
+                        selected.is_some()
+                            && member.kind.namespace() == folio_hir::MemberNamespace::Callable
+                    }) {
                         Symbol::StateMember {
                             script: script.name.clone(),
-                            state: state
-                                .expect("state member selection requires an enclosing state")
-                                .to_owned(),
+                            state: state.to_owned(),
                             name: member.name.clone(),
                         }
                     } else {
                         Symbol::Member {
+                            namespace: member.kind.namespace(),
                             script: script.name.clone(),
                             name: member.name.clone(),
                         }
@@ -279,8 +283,12 @@ impl<'a> CandidateCollector<'a> {
                         ty: member.ty.clone(),
                         definition: member.definition,
                     }
-                })
-            });
+                });
+                self.names
+                    .entry(member_name.to_owned())
+                    .or_default()
+                    .extend(candidate);
+            }
         }
         Ok(())
     }
@@ -290,11 +298,14 @@ impl<'a> CandidateCollector<'a> {
         for (script_key, script) in prefix_entries(&self.world.scripts, &self.indexed_prefix) {
             self.cancellation.check()?;
             self.names.entry(script_key.clone()).or_insert_with(|| {
-                matches_prefix(&script.name, self.prefix).then(|| crate::CompletionCandidate {
-                    symbol: Symbol::Script(script.name.clone()),
-                    ty: Type::Script(script.name.clone()),
-                    definition: script.definition,
-                })
+                matches_prefix(&script.name, self.prefix)
+                    .then(|| crate::CompletionCandidate {
+                        symbol: Symbol::Script(script.name.clone()),
+                        ty: Type::Script(script.name.clone()),
+                        definition: script.definition,
+                    })
+                    .into_iter()
+                    .collect()
             });
         }
         let mut imported: BTreeMap<String, Vec<(&ScriptInfo, &MemberInfo)>> = BTreeMap::new();
@@ -314,7 +325,7 @@ impl<'a> CandidateCollector<'a> {
                 let Some(script) = self.world.scripts.get(&script_key) else {
                     break;
                 };
-                for (name, _) in prefix_entries(&script.members, &self.indexed_prefix) {
+                for (name, _) in prefix_entries(&script.members.callables, &self.indexed_prefix) {
                     self.cancellation.check()?;
                     member_names.insert(name.as_str());
                 }
@@ -322,7 +333,8 @@ impl<'a> CandidateCollector<'a> {
             }
             for member_name in member_names {
                 self.cancellation.check()?;
-                if let Some((owner, member)) = lookup_member(self.world, import, member_name)
+                if let Some((owner, member)) =
+                    lookup_callable_member(self.world, import, member_name)
                     && member.global
                 {
                     imported
@@ -336,14 +348,18 @@ impl<'a> CandidateCollector<'a> {
             self.cancellation.check()?;
             if let [(owner, member)] = items.as_slice() {
                 self.names.entry(name_key).or_insert_with(|| {
-                    matches_prefix(&member.name, self.prefix).then(|| crate::CompletionCandidate {
-                        symbol: Symbol::Member {
-                            script: owner.name.clone(),
-                            name: member.name.clone(),
-                        },
-                        ty: member.ty.clone(),
-                        definition: member.definition,
-                    })
+                    matches_prefix(&member.name, self.prefix)
+                        .then(|| crate::CompletionCandidate {
+                            symbol: Symbol::Member {
+                                namespace: member.kind.namespace(),
+                                script: owner.name.clone(),
+                                name: member.name.clone(),
+                            },
+                            ty: member.ty.clone(),
+                            definition: member.definition,
+                        })
+                        .into_iter()
+                        .collect()
                 });
             }
         }

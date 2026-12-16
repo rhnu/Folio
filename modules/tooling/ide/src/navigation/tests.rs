@@ -151,6 +151,7 @@ fn selected_external_descendants_and_state_implementations_are_included() {
         implementation_symbols(
             &view,
             &Symbol::Member {
+                namespace: folio_hir::MemberNamespace::Callable,
                 script: "Base".into(),
                 name: "Work".into()
             }
@@ -163,6 +164,11 @@ fn selected_external_descendants_and_state_implementations_are_included() {
             implementation_symbols(
                 &view,
                 &Symbol::Member {
+                    namespace: if name == "Count" {
+                        folio_hir::MemberNamespace::Property
+                    } else {
+                        folio_hir::MemberNamespace::Callable
+                    },
                     script: "Base".into(),
                     name: name.into()
                 }
@@ -170,4 +176,23 @@ fn selected_external_descendants_and_state_implementations_are_included() {
             [] as [folio_hir::Symbol; 0]
         );
     }
+}
+
+#[test]
+fn only_bound_named_arguments_navigate_to_parameter_declarations() {
+    let text = "ScriptName Example\nFunction Work(Int amount)\nEndFunction\nFunction Use()\n Work(AMOUNT=1, amount=2)\nEndFunction\n";
+    let view = project(&[("Example", text)]);
+    let file = file(&view, "Example");
+    let definition = text.find("amount").unwrap();
+    let first = text.find("AMOUNT").unwrap();
+    let duplicate = text.rfind("amount").unwrap();
+    assert_eq!(
+        crate::source_declaration(&view, file, first)
+            .unwrap()
+            .range
+            .start,
+        definition
+    );
+    assert!(crate::source_declaration(&view, file, duplicate).is_none());
+    assert_eq!(references(&view, file, definition, false).len(), 1);
 }

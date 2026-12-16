@@ -18,6 +18,7 @@ fn inverse_declaration_navigation_preserves_state_and_type_owner() {
     assert_eq!(
         external_declaration_symbol(text, text.find("Owner").unwrap(), PapyrusDialect::Skyrim),
         Some(Symbol::Member {
+            namespace: folio_hir::MemberNamespace::Property,
             script: "Child".into(),
             name: "Owner".into()
         })
@@ -39,6 +40,7 @@ fn locates_inherited_member_in_its_state_and_ignores_body_locals() {
         external_declaration_range(
             text,
             &Symbol::Member {
+                namespace: folio_hir::MemberNamespace::Variable,
                 script: "Base".into(),
                 name: "value".into()
             },
@@ -54,10 +56,12 @@ fn locates_script_property_and_variable_name_spans() {
     for symbol in [
         Symbol::Script("base".into()),
         Symbol::Member {
+            namespace: folio_hir::MemberNamespace::Variable,
             script: "Base".into(),
             name: "value".into(),
         },
         Symbol::Member {
+            namespace: folio_hir::MemberNamespace::Property,
             script: "Base".into(),
             name: "count".into(),
         },
@@ -73,8 +77,29 @@ fn locates_script_property_and_variable_name_spans() {
 }
 
 #[test]
-fn refuses_wrong_script_and_ambiguous_member() {
+fn exported_property_and_callable_with_same_spelling_round_trip_independently() {
     let text = "ScriptName Base\nInt Property Value Auto\nInt Function Value() Native\n";
+    for (namespace, at) in [
+        (MemberNamespace::Property, text.find("Value").unwrap()),
+        (MemberNamespace::Callable, text.rfind("Value").unwrap()),
+    ] {
+        let symbol = Symbol::Member {
+            namespace,
+            script: "Base".into(),
+            name: "Value".into(),
+        };
+        let range = external_declaration_range(text, &symbol, PapyrusDialect::Skyrim).unwrap();
+        assert_eq!(range.start, at);
+        assert_eq!(
+            external_declaration_symbol(text, at, PapyrusDialect::Skyrim),
+            Some(symbol)
+        );
+    }
+}
+
+#[test]
+fn refuses_wrong_script_and_ambiguous_member() {
+    let text = "ScriptName Base\nFunction Value() Native\nInt Function Value() Native\n";
     assert!(
         external_declaration_range(
             text,
@@ -87,6 +112,7 @@ fn refuses_wrong_script_and_ambiguous_member() {
         external_declaration_range(
             text,
             &Symbol::Member {
+                namespace: folio_hir::MemberNamespace::Callable,
                 script: "Base".into(),
                 name: "Value".into()
             },

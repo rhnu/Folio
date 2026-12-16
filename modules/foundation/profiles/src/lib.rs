@@ -6,6 +6,14 @@ mod papyrus;
 pub use flags::{FlagScope, StandardFlag, UserFlag, UserFlagError};
 pub use papyrus::PapyrusDialect;
 
+/// Members in different namespaces may share the same case-insensitive name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MemberNamespace {
+    Callable,
+    Property,
+    Variable,
+}
+
 /// A VM and ABI contract independent of installed SDK declarations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct TargetProfile {

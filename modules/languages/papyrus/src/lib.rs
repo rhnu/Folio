@@ -10,7 +10,7 @@ mod validation;
 
 pub use ast::{FunctionAst, ScriptAst, declaration_initializer, is_expression, type_text};
 pub use documentation::{declaration_documentation, declaration_header};
-pub use folio_profiles::PapyrusDialect;
+pub use folio_profiles::{MemberNamespace, PapyrusDialect};
 use folio_source::TextRange;
 pub use lexer::{LexToken, lex};
 pub use literals::{

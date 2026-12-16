@@ -1,7 +1,7 @@
 //! Name and member lookup with the existing binding precedence.
 use super::{
-    Access, Binding, ExpressionFact, MemberKind, NameRef, Scope, Symbol, Type, key,
-    lookup_callable_member, lookup_member, lookup_state_member, state_runtime_intrinsic_type,
+    Access, Binding, MemberKind, NameRef, Scope, Symbol, Type, key, lookup_callable_member,
+    lookup_member, lookup_state_member, state_runtime_intrinsic_type,
 };
 
 impl Scope<'_> {
@@ -26,7 +26,7 @@ impl Scope<'_> {
         // These methods are emitted by the compiler and have fixed signatures;
         // External declarations cannot redefine their meaning.
         if let Some(ty) = state_runtime_intrinsic_type(&name.text) {
-            if self.member.global {
+            if self.global {
                 self.issue(
                     "semantic.instance-member",
                     "state runtime methods require an instance",
@@ -65,7 +65,7 @@ impl Scope<'_> {
         if let Some((owner, member)) =
             self.resolve_script_member(&self.script.name, &name.text, access)
         {
-            if self.member.global && !member.global {
+            if self.global && !member.global {
                 self.issue(
                     "semantic.instance-member",
                     "instance member requires an explicit receiver in a global function",
@@ -78,6 +78,7 @@ impl Scope<'_> {
                 Some(Binding {
                     name: name.clone(),
                     symbol: Symbol::Member {
+                        namespace: member.kind.namespace(),
                         script: owner.name.clone(),
                         name: member.name.clone(),
                     },
@@ -100,7 +101,7 @@ impl Scope<'_> {
 
     fn resolve_receiver(&mut self, name: &NameRef) -> Option<(Type, Option<Binding>)> {
         if name.text.eq_ignore_ascii_case("self") {
-            if self.member.global {
+            if self.global {
                 self.issue(
                     "semantic.instance-member",
                     "Self is not available in a global function",
@@ -143,7 +144,7 @@ impl Scope<'_> {
         script: &str,
         name: &str,
         access: Access,
-    ) -> Option<(&'a super::super::ScriptInfo, &'a super::MemberInfo)> {
+    ) -> Option<(&'a super::super::ScriptInfo, &'a super::super::MemberInfo)> {
         if access == Access::Callee
             && let Some(callable) = lookup_callable_member(self.world, script, name)
         {
@@ -166,6 +167,7 @@ impl Scope<'_> {
                 Some(Binding {
                     name: name.clone(),
                     symbol: Symbol::Member {
+                        namespace: member.kind.namespace(),
                         script: owner.name.clone(),
                         name: member.name.clone(),
                     },
@@ -191,19 +193,26 @@ impl Scope<'_> {
 
     pub(super) fn resolve_member(
         &mut self,
-        owner: &ExpressionFact,
+        receiver: folio_hir::ExprId,
         name: &NameRef,
         access: Access,
     ) -> (Type, Option<Binding>) {
-        if let Type::Array(_) = &owner.ty
-            && let Some(signature) = crate::intrinsic_signature(&name.text, Some(&owner.ty))
-        {
+        let owner = &self.nodes[receiver];
+        if let Some(signature) = crate::intrinsic_signature(&name.text, Some(&owner.ty)) {
+            if owner.is_script_qualifier() {
+                self.issue(
+                    "semantic.instance-member",
+                    "state runtime methods require an instance",
+                    name.span,
+                );
+                return (Type::Error, None);
+            }
             return (
                 signature.result,
                 signature.callable.then(|| Binding {
                     name: name.clone(),
                     symbol: Symbol::Intrinsic {
-                        name: name.text.clone(),
+                        name: signature.name,
                     },
                     definition: None,
                 }),
@@ -219,9 +228,6 @@ impl Scope<'_> {
             }
             return (Type::Error, None);
         };
-        if let Some(resolved) = self.resolve_state_intrinsic(owner, name) {
-            return resolved;
-        }
         let Some((script, member)) = self.resolve_script_member(script_name, &name.text, access)
         else {
             if self.world.scripts.contains_key(&key(script_name)) {
@@ -281,38 +287,12 @@ impl Scope<'_> {
             Some(Binding {
                 name: name.clone(),
                 symbol: Symbol::Member {
+                    namespace: member.kind.namespace(),
                     script: script.name.clone(),
                     name: member.name.clone(),
                 },
                 definition: member.definition,
             }),
         )
-    }
-
-    /// Compiler-defined state methods require an instance receiver.
-    fn resolve_state_intrinsic(
-        &mut self,
-        owner: &ExpressionFact,
-        name: &NameRef,
-    ) -> Option<(Type, Option<Binding>)> {
-        let ty = state_runtime_intrinsic_type(&name.text)?;
-        if owner.is_script_qualifier() {
-            self.issue(
-                "semantic.instance-member",
-                "state runtime methods require an instance",
-                name.span,
-            );
-            return Some((Type::Error, None));
-        }
-        Some((
-            ty,
-            Some(Binding {
-                name: name.clone(),
-                symbol: Symbol::Intrinsic {
-                    name: name.text.clone(),
-                },
-                definition: None,
-            }),
-        ))
     }
 }

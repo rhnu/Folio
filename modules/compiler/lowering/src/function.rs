@@ -1,14 +1,50 @@
 //! Shared function lowering state, lifecycle, and MIR allocation.
+use folio_hir::{BinaryOperator, ExprId};
+
 use super::{
     BTreeSet, BinaryOp, Decision, Diagnostic, ExpressionFact, ExpressionKind, FlagScope, Function,
     HashMap, Instruction, Local, MemberFact, MemberKind, Op, Outcome, SourceSpan, Statement,
-    Symbol, TargetProfile, Type, UnaryOp, UserFlag, Value, find_member, flag_bits, literal,
-    member_name, reject, type_name,
+    Symbol, TargetProfile, Type, UnaryOp, UserFlag, Value, flag_bits, literal, member_name, reject,
+    type_name,
 };
+
+/// Shared declaration layout. Allocate storage reservations once per script.
+pub(super) struct Layout<'a> {
+    fields: BTreeSet<String>,
+    constants: HashMap<&'a Symbol, &'a MemberFact>,
+}
+
+impl<'a> Layout<'a> {
+    pub(super) fn new(script: &'a folio_hir::Script) -> Self {
+        let fields = script
+            .members
+            .iter()
+            .chain(&script.external_members)
+            .filter(|member| matches!(member.kind, MemberKind::Variable))
+            .filter_map(|member| member_name(&member.symbol))
+            .map(str::to_lowercase)
+            .collect();
+        let constants = script
+            .members
+            .iter()
+            .filter(|member| {
+                matches!(
+                    member.kind,
+                    MemberKind::Property {
+                        auto: true,
+                        read_only: true
+                    }
+                )
+            })
+            .map(|member| (&member.symbol, member))
+            .collect();
+        Self { fields, constants }
+    }
+}
 
 /// Owns one function's MIR, diagnostics, and allocation counters across lowering phases.
 pub(super) struct FunctionLowerer<'a> {
-    source: &'a folio_hir::Script,
+    layout: &'a Layout<'a>,
     member: &'a MemberFact,
     body: &'a folio_hir::Body,
     target: TargetProfile,
@@ -29,7 +65,7 @@ mod statement;
 
 impl<'a> FunctionLowerer<'a> {
     pub(super) fn new(
-        source: &'a folio_hir::Script,
+        layout: &'a Layout<'a>,
         member: &'a MemberFact,
         body: &'a folio_hir::Body,
         target: TargetProfile,
@@ -43,7 +79,7 @@ impl<'a> FunctionLowerer<'a> {
             } => (*event, *global, *native),
             _ => (false, false, false),
         };
-        let name = member_name(&body.symbol)
+        let name = member_name(&member.symbol)
             .ok_or_else(|| {
                 reject(
                     "lowering.missing-member",
@@ -52,14 +88,14 @@ impl<'a> FunctionLowerer<'a> {
                 )
             })?
             .to_owned();
-        let state = match &body.symbol {
+        let state = match &member.symbol {
             Symbol::StateMember { state, .. } => state.clone(),
             _ => String::new(),
         };
         let mut function = Function {
             name,
             state,
-            return_type: required_type(&body.return_type, member.span)?,
+            return_type: required_type(&member.ty, member.span)?,
             parameters: Vec::new(),
             locals: Vec::new(),
             instructions: Vec::new(),
@@ -72,17 +108,12 @@ impl<'a> FunctionLowerer<'a> {
         let mut slots = HashMap::new();
         // PEX addresses parameters, locals and fields with the same identifier.
         // Preserve field names used by saved objects even when a parameter hides one.
-        let mut used_names: BTreeSet<_> = source
-            .members
-            .iter()
-            .chain(&source.external_members)
-            .filter(|member| matches!(member.kind, MemberKind::Variable))
-            .filter_map(|member| member_name(&member.symbol))
-            .map(str::to_lowercase)
-            .collect();
-        for (index, parameter) in body.parameters.iter().enumerate() {
+        let mut used_names = BTreeSet::new();
+        for (index, parameter) in member.parameters.iter().enumerate() {
             let parameter_name = parameter.name.clone();
-            let slot = if used_names.insert(parameter_name.to_lowercase()) {
+            let slot = if !layout.fields.contains(&parameter_name.to_lowercase())
+                && used_names.insert(parameter_name.to_lowercase())
+            {
                 parameter_name.clone()
             } else {
                 format!("::folio_arg{index}")
@@ -93,14 +124,14 @@ impl<'a> FunctionLowerer<'a> {
             });
             slots.insert(
                 Symbol::Parameter {
-                    owner: Box::new(body.symbol.clone()),
+                    owner: Box::new(member.symbol.clone()),
                     name: parameter_name,
                 },
                 slot,
             );
         }
         Ok(Self {
-            source,
+            layout,
             member,
             body,
             target,
@@ -167,7 +198,7 @@ impl<'a> FunctionLowerer<'a> {
             self.member.span,
             &mut self.errors,
         );
-        if self.function.is_native && !self.body.statements.is_empty() {
+        if self.function.is_native && !self.body.entry.is_empty() {
             self.issue(
                 "target.native-body",
                 "native function cannot contain a body",
@@ -175,22 +206,11 @@ impl<'a> FunctionLowerer<'a> {
             );
             return;
         }
-        if !self.function.is_native
-            && self.body.return_type != Type::Void
-            && !returns_on_all_paths(&self.body.statements)
-        {
-            self.issue(
-                "target.missing-return",
-                "non-void function may complete without a return value",
-                self.member.span,
-            );
-            return;
-        }
-        for statement in &self.body.statements {
+        for statement in self.body.statements() {
             self.statement(statement);
         }
         if !self.function.is_native && folio_mir::reaches_end(&self.function.instructions) {
-            if self.body.return_type == Type::Void {
+            if self.member.ty == Type::Void {
                 self.emit(Op::Return(Value::None), self.member.span);
             } else {
                 self.issue(
@@ -213,7 +233,9 @@ impl<'a> FunctionLowerer<'a> {
         }
         if let Symbol::Local { name, .. } = symbol {
             let mut slot = name.clone();
-            if !self.used_names.insert(slot.to_lowercase()) {
+            if self.layout.fields.contains(&slot.to_lowercase())
+                || !self.used_names.insert(slot.to_lowercase())
+            {
                 slot = format!("::folio_local{}", self.next_temp);
                 self.next_temp += 1;
                 self.used_names.insert(slot.to_lowercase());
@@ -246,44 +268,27 @@ fn required_type(ty: &Type, span: SourceSpan) -> Result<String, Diagnostic> {
     })
 }
 
-fn returns_on_all_paths(statements: &[Statement]) -> bool {
-    statements.iter().any(|statement| match statement {
-        Statement::Return { .. } => true,
-        Statement::If {
-            then_branch,
-            else_if,
-            else_branch,
-            ..
-        } => {
-            !else_branch.is_empty()
-                && returns_on_all_paths(then_branch)
-                && else_if
-                    .iter()
-                    .all(|(_, branch)| returns_on_all_paths(branch))
-                && returns_on_all_paths(else_branch)
-        },
-        _ => false,
-    })
-}
-
-fn binary_op(operator: &str, ty: &Type) -> Option<BinaryOp> {
-    let float = ty == &Type::Float;
-    Some(match operator {
-        "+" if ty == &Type::String => BinaryOp::AddString,
-        "+" if float => BinaryOp::AddFloat,
-        "+" => BinaryOp::AddInt,
-        "-" if float => BinaryOp::SubFloat,
-        "-" => BinaryOp::SubInt,
-        "*" if float => BinaryOp::MulFloat,
-        "*" => BinaryOp::MulInt,
-        "/" if float => BinaryOp::DivFloat,
-        "/" => BinaryOp::DivInt,
-        "%" if !float => BinaryOp::ModInt,
-        "==" | "!=" => BinaryOp::Eq,
-        "<" => BinaryOp::Lt,
-        "<=" => BinaryOp::Lte,
-        ">" => BinaryOp::Gt,
-        ">=" => BinaryOp::Gte,
+fn binary_op(operator: BinaryOperator, ty: &Type) -> Option<BinaryOp> {
+    use BinaryOperator::{
+        Add, Divide, Equal, Greater, GreaterEqual, Less, LessEqual, Multiply, NotEqual, Remainder,
+        Subtract,
+    };
+    Some(match (operator, ty) {
+        (Add, Type::String) => BinaryOp::AddString,
+        (Add, Type::Float) => BinaryOp::AddFloat,
+        (Add, Type::Int) => BinaryOp::AddInt,
+        (Subtract, Type::Float) => BinaryOp::SubFloat,
+        (Subtract, Type::Int) => BinaryOp::SubInt,
+        (Multiply, Type::Float) => BinaryOp::MulFloat,
+        (Multiply, Type::Int) => BinaryOp::MulInt,
+        (Divide, Type::Float) => BinaryOp::DivFloat,
+        (Divide, Type::Int) => BinaryOp::DivInt,
+        (Remainder, Type::Int) => BinaryOp::ModInt,
+        (Equal | NotEqual, _) => BinaryOp::Eq,
+        (Less, _) => BinaryOp::Lt,
+        (LessEqual, _) => BinaryOp::Lte,
+        (Greater, _) => BinaryOp::Gt,
+        (GreaterEqual, _) => BinaryOp::Gte,
         _ => return None,
     })
 }

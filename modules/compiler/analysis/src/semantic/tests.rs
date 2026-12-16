@@ -35,7 +35,7 @@ fn contextual_string_conversions_and_explicit_scalar_casts_are_typed() {
         "ScriptName Conversions\nFunction Take(String text) Native\nString Function Run()\n String text = 1\n text = True\n Take(Self)\n Int integer = True As Int\n Float real = \"1.5\" As Float\n String[] values\n text = values\n Return integer\nEndFunction\n",
     ]);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    assert!(scripts[0].bodies.iter().flat_map(|body| &body.statements).any(|statement| matches!(statement, Statement::Variable { value: Some(value), .. } if value.ty == Type::Int && value.conversion == Some(Type::String))));
+    assert!(scripts[0].bodies.iter().any(|body| body.statements().any(|statement|matches!(statement, Statement::Variable { value: Some(id), .. } if body[*id].ty == Type::Int && body[*id].conversion == Some(Type::String)))));
     let (diagnostics, _) = analyze_sources(&[
         "ScriptName Invalid\nBool Function Run()\n Return 1 == None\nEndFunction\n",
     ]);
@@ -201,13 +201,14 @@ fn type_spelling_alone_does_not_require_an_array_cast() {
         "ScriptName Example\nExample[] Function Copy(example[] values)\n Return values\nEndFunction\n",
     ]);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let body = &scripts[0].bodies[0];
     let Statement::Return {
         value: Some(value), ..
-    } = &scripts[0].bodies[0].statements[0]
+    } = &body[body.entry[0]]
     else {
         panic!("expected a return value")
     };
-    assert_eq!(value.conversion, None);
+    assert_eq!(body[*value].conversion, None);
 }
 
 #[test]
@@ -381,8 +382,8 @@ fn completion_filters_locals_outside_their_lexical_block() {
 fn external_declarations_preserve_states_variables_and_property_access() {
     let bundle = decode(br#"{"format":"folio-declarations","schema":2,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Base","members":[{"name":"count","kind":"variable","ty":"Int"},{"name":"Value","kind":"property","ty":"Int","access":{"kind":"manual","readable":true,"writable":false}}],"states":[{"name":"Busy","auto":true,"members":[{"name":"Pulse","kind":"function","return_type":"Int"}]}]}]}"#).unwrap();
     let world = script_from_external(&bundle.scripts[0], PapyrusDialect::Skyrim);
-    assert_eq!(world.variables["count"].kind, MemberKind::Variable);
-    assert!(world.members["value"].property.read_only);
+    assert_eq!(world.members.fields["count"].kind, MemberKind::Variable);
+    assert!(world.members.properties["value"].property.read_only());
     assert_eq!(world.states["busy"]["pulse"].ty, Type::Int);
 }
 
@@ -390,9 +391,12 @@ fn external_declarations_preserve_states_variables_and_property_access() {
 fn external_model_keeps_property_and_callable_namespaces() {
     let bundle = decode(br#"{"format":"folio-declarations","schema":2,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Base","members":[{"name":"Check","kind":"property","ty":"Bool","access":{"kind":"auto"}},{"name":"Check","kind":"function","return_type":"Bool"}]}]}"#).unwrap();
     let external = script_from_external(&bundle.scripts[0], PapyrusDialect::Skyrim);
-    assert_eq!(external.members["check"].kind, MemberKind::Property);
     assert_eq!(
-        external.callable_overloads["check"].kind,
+        external.members.properties["check"].kind,
+        MemberKind::Property
+    );
+    assert_eq!(
+        external.members.callables["check"].kind,
         MemberKind::Function
     );
 }

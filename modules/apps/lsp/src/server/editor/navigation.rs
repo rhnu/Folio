@@ -1,4 +1,6 @@
 //! Rich hover, definition locations, and project-wide navigation.
+use folio_hir::SymbolKey;
+
 use super::{
     QueryContext, QueryResult, Symbol, TextRange, Value, json, parse_position, path_to_uri,
     presentation, range_json, requests,
@@ -91,10 +93,11 @@ impl QueryContext {
         let document = folio_ide::declaration_document(view, owner)?;
         let text = self.declaration_text(owner)?;
         let prefix = text.len().checked_sub(document.text.len())?;
+        let key = SymbolKey::new(symbol);
         let range = document
             .declarations
             .iter()
-            .find(|(candidate, _)| same_symbol(candidate, symbol))
+            .find(|(candidate, _)| SymbolKey::new(candidate) == key)
             .map(|(_, range)| TextRange {
                 start: range.start + prefix,
                 end: range.end + prefix,
@@ -203,43 +206,5 @@ impl QueryContext {
             }
         }
         links
-    }
-}
-
-fn same_symbol(left: &Symbol, right: &Symbol) -> bool {
-    match (left, right) {
-        (Symbol::Script(left_script), Symbol::Script(right_script)) => {
-            left_script.eq_ignore_ascii_case(right_script)
-        },
-        (
-            Symbol::Member {
-                script: left_script,
-                name: left_scope,
-            },
-            Symbol::Member {
-                script: right_script,
-                name: right_scope,
-            },
-        ) => {
-            left_script.eq_ignore_ascii_case(right_script)
-                && left_scope.eq_ignore_ascii_case(right_scope)
-        },
-        (
-            Symbol::StateMember {
-                script: left_script,
-                state: left_scope,
-                name: left_name,
-            },
-            Symbol::StateMember {
-                script: right_script,
-                state: right_scope,
-                name: right_name,
-            },
-        ) => {
-            left_script.eq_ignore_ascii_case(right_script)
-                && left_scope.eq_ignore_ascii_case(right_scope)
-                && left_name.eq_ignore_ascii_case(right_name)
-        },
-        _ => left == right,
     }
 }

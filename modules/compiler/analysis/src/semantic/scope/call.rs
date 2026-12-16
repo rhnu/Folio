@@ -1,157 +1,124 @@
 //! Callable argument binding, defaults, and intrinsic signatures.
+use folio_hir::{Argument, CallTarget, Dispatch};
+
 use super::{
-    BTreeSet, CheckedCall, Diagnostic, ExpressionFact, ExpressionKind, MemberInfo, MemberKind,
-    ParameterDefault, PropertyForm, Scope, Severity, SourceSpan, Symbol, Type,
-    lookup_callable_member, lookup_state_member, missing_argument_literal,
+    BTreeSet, Diagnostic, ExprId, ExpressionKind, MemberNamespace, ParameterDefault, Scope,
+    Severity, SourceSpan, Symbol, Type, key, missing_argument_literal,
 };
+
+pub(super) struct CheckedCall {
+    pub target: CallTarget,
+    pub defaults: Vec<Option<(Type, String)>>,
+}
 
 impl Scope<'_> {
     pub(super) fn check_call(
         &mut self,
-        callee: &ExpressionFact,
-        args: &mut [ExpressionFact],
-        names: &[Option<String>],
+        callee: ExprId,
+        args: &mut [Argument],
         location: SourceSpan,
-    ) -> CheckedCall {
-        if !matches!(
-            callee.kind,
-            ExpressionKind::Reference(_) | ExpressionKind::Member { .. }
-        ) {
-            self.issue(
-                "semantic.not-callable",
-                "a call must name a function or event directly",
-                callee.span,
-            );
-            return CheckedCall::error();
-        }
-        let Some(binding) = &callee.binding else {
-            if callee.ty != Type::Error {
+    ) -> Option<CheckedCall> {
+        let fact = &self.nodes[callee];
+        let receiver = match &fact.kind {
+            ExpressionKind::Reference(_) => None,
+            ExpressionKind::Member { owner, .. } => Some(*owner),
+            _ => {
+                self.issue(
+                    "semantic.not-callable",
+                    "a call must name a function or event directly",
+                    fact.span,
+                );
+                return None;
+            },
+        };
+        let Some(binding) = &fact.binding else {
+            if fact.ty != Type::Error {
                 self.issue(
                     "semantic.not-callable",
                     "expression is not callable",
-                    callee.span,
+                    fact.span,
                 );
             }
-            return CheckedCall::error();
+            return None;
+        };
+        let mut dispatch = if receiver.is_some_and(|id| {
+            matches!(
+                self.nodes[id].binding.as_ref().map(|b| &b.symbol),
+                Some(Symbol::ParentReceiver { .. })
+            )
+        }) {
+            Dispatch::Parent
+        } else {
+            Dispatch::Method { receiver }
         };
         let member = match &binding.symbol {
-            Symbol::Member { script, name } => {
-                lookup_callable_member(self.world, script, name).map(|(_, member)| member)
-            },
+            Symbol::Member {
+                script,
+                name,
+                namespace: MemberNamespace::Callable,
+            } => self
+                .world
+                .scripts
+                .get(&key(script))
+                .and_then(|owner| owner.members.callables.get(&key(name)))
+                .map(|member| (script, member)),
             Symbol::StateMember {
                 script,
                 state,
                 name,
-            } => lookup_state_member(self.world, script, state, name).map(|(_, member)| member),
+            } => self
+                .world
+                .scripts
+                .get(&key(script))
+                .and_then(|owner| owner.states.get(&key(state)))
+                .and_then(|members| members.get(&key(name)))
+                .map(|member| (script, member)),
             Symbol::Intrinsic { name } => {
-                return self.resolve_intrinsic_call(
-                    callee,
-                    name,
-                    args,
-                    names,
-                    location,
-                    binding.symbol.clone(),
-                );
+                let signature =
+                    crate::intrinsic_signature(name, receiver.map(|owner| &self.nodes[owner].ty))?;
+                return Some(self.bind_intrinsic(signature, receiver, dispatch, args, location));
             },
             _ => None,
         };
-        let Some(member) = member else {
+        let Some((owner, member)) = member else {
             self.issue(
                 "semantic.not-callable",
                 "expression is not callable",
                 location,
             );
-            return CheckedCall::error();
+            return None;
         };
-        if !matches!(
-            member.kind,
-            MemberKind::Function | MemberKind::Event | MemberKind::UnknownCallable
-        ) {
-            self.issue("semantic.not-callable", "member is not callable", location);
-            return CheckedCall::error();
+        if member.global {
+            dispatch = Dispatch::Global {
+                script: owner.clone(),
+            };
         }
-        self.bind_arguments(member, args, names, location, binding.symbol.clone())
+        Some(self.bind_arguments(
+            member.name.clone(),
+            dispatch,
+            &member.parameters,
+            args,
+            location,
+        ))
     }
 
-    fn bind_arguments(
+    fn bind_intrinsic(
         &mut self,
-        member: &MemberInfo,
-        args: &mut [ExpressionFact],
-        names: &[Option<String>],
+        signature: crate::IntrinsicSignature,
+        receiver: Option<ExprId>,
+        mut dispatch: Dispatch,
+        args: &mut [Argument],
         location: SourceSpan,
-        symbol: Symbol,
     ) -> CheckedCall {
-        let mut bound = Vec::new();
-        let mut used = BTreeSet::new();
-        let mut saw_named = false;
-        for (index, (arg, name)) in args.iter_mut().zip(names).enumerate() {
-            let ordinal = if let Some(name) = name {
-                saw_named = true;
-                member
-                    .parameters
-                    .iter()
-                    .position(|(parameter, ..)| parameter.eq_ignore_ascii_case(name))
-            } else {
-                if saw_named {
-                    self.issue(
-                        "semantic.positional-after-named",
-                        "positional argument follows named argument",
-                        arg.span,
-                    );
-                }
-                Some(index)
+        if let Some(array) = receiver
+            && matches!(self.nodes[array].ty, Type::Array(_))
+        {
+            dispatch = Dispatch::ArrayFind {
+                array,
+                reverse: signature.name.eq_ignore_ascii_case("rfind"),
             };
-            let Some(ordinal) = ordinal.filter(|ordinal| *ordinal < member.parameters.len()) else {
-                self.issue(
-                    "semantic.unknown-argument",
-                    format!(
-                        "unknown or extra argument {}",
-                        name.as_deref().unwrap_or("")
-                    ),
-                    arg.span,
-                );
-                continue;
-            };
-            if !used.insert(ordinal) {
-                self.issue(
-                    "semantic.duplicate-argument",
-                    "parameter supplied more than once",
-                    arg.span,
-                );
-                continue;
-            }
-            let expected = &member.parameters[ordinal].1;
-            self.expect(arg, expected, "semantic.argument-type");
-            bound.push(ordinal);
         }
-        let defaults = self.call_defaults(&member.parameters, &used, location);
-        CheckedCall {
-            result: member.ty.clone(),
-            target: Some(symbol),
-            ordinals: bound,
-            defaults,
-        }
-    }
-
-    /// Materialize the intrinsic signature before binding call arguments.
-    fn resolve_intrinsic_call(
-        &mut self,
-        callee: &ExpressionFact,
-        name: &str,
-        args: &mut [ExpressionFact],
-        names: &[Option<String>],
-        location: SourceSpan,
-        symbol: Symbol,
-    ) -> CheckedCall {
-        let receiver = match &callee.kind {
-            ExpressionKind::Member { owner, .. } => Some(&owner.ty),
-            _ => None,
-        };
-        let Some(signature) = crate::intrinsic_signature(name, receiver) else {
-            return CheckedCall::error();
-        };
-        let result = signature.result;
-        let params = signature
+        let parameters = signature
             .parameters
             .into_iter()
             .map(|(name, ty, default)| {
@@ -161,22 +128,68 @@ impl Scope<'_> {
                     default.map_or(ParameterDefault::Required, ParameterDefault::Literal),
                 )
             })
-            .collect();
-        let intrinsic = MemberInfo {
-            name: name.to_owned(),
-            ty: result,
-            kind: MemberKind::Function,
-            parameters: params,
-            global: false,
-            property: PropertyForm {
-                auto: false,
-                read_only: false,
+            .collect::<Vec<_>>();
+        self.bind_arguments(signature.name, dispatch, &parameters, args, location)
+    }
+
+    fn bind_arguments(
+        &mut self,
+        name: String,
+        dispatch: Dispatch,
+        parameters: &[(String, Type, ParameterDefault)],
+        args: &mut [Argument],
+        location: SourceSpan,
+    ) -> CheckedCall {
+        let mut used = BTreeSet::new();
+        let mut saw_named = false;
+        for (index, arg) in args.iter_mut().enumerate() {
+            let name = arg.label.as_ref().map(|label| label.text.as_str());
+            let at = arg
+                .label
+                .as_ref()
+                .map_or(self.nodes[arg.value].span, |label| label.span);
+            let ordinal = if let Some(name) = name {
+                saw_named = true;
+                parameters
+                    .iter()
+                    .position(|(parameter, ..)| parameter.eq_ignore_ascii_case(name))
+            } else {
+                if saw_named {
+                    self.issue(
+                        "semantic.positional-after-named",
+                        "positional argument follows named argument",
+                        at,
+                    );
+                }
+                Some(index)
+            };
+            let Some(ordinal) = ordinal.filter(|ordinal| *ordinal < parameters.len()) else {
+                self.issue(
+                    "semantic.unknown-argument",
+                    format!("unknown or extra argument {}", name.unwrap_or("")),
+                    at,
+                );
+                continue;
+            };
+            if !used.insert(ordinal) {
+                self.issue(
+                    "semantic.duplicate-argument",
+                    "parameter supplied more than once",
+                    at,
+                );
+                continue;
+            }
+            self.expect(arg.value, &parameters[ordinal].1, "semantic.argument-type");
+            arg.parameter = Some(ordinal);
+        }
+        CheckedCall {
+            target: CallTarget {
+                name,
+                dispatch,
+                parameters: parameters.iter().map(|(_, ty, _)| ty.clone()).collect(),
             },
-            readable: true,
-            writable: true,
-            definition: None,
-        };
-        self.bind_arguments(&intrinsic, args, names, location, symbol)
+            defaults: self.call_defaults(parameters, &used, location),
+        }
     }
 
     /// Returns declaration-order values for omitted parameters and reports each required gap.
@@ -208,7 +221,7 @@ impl Scope<'_> {
                     && let Some(value) = missing_argument_literal(ty)
                 {
                     tracing::debug!(parameter = %name, ?ty, "filled required call argument");
-                    self.result.diagnostics.push(
+                    self.diagnostics.push(
                         Diagnostic::new(
                             "semantic.argument-defaulted",
                             Severity::Warning,

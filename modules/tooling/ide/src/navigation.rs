@@ -1,7 +1,5 @@
 //! Semantic occurrences and hierarchy facts for every editor navigation request.
-use std::collections::HashMap;
-
-use folio_hir::{ExpressionKind, Symbol};
+use folio_hir::{ExpressionKind, Symbol, SymbolKey};
 use folio_papyrus::SyntaxKind;
 use folio_source::{FileId, SourceSpan};
 
@@ -27,88 +25,8 @@ pub(crate) fn name(symbol: &Symbol) -> &str {
     }
 }
 
-/// Papyrus semantic identity ignores identifier casing; locals also need their definition span.
 pub(crate) fn same(left: &Symbol, right: &Symbol) -> bool {
-    match (left, right) {
-        (Symbol::Script(left_owner), Symbol::Script(right_owner))
-        | (
-            Symbol::ParentReceiver { script: left_owner },
-            Symbol::ParentReceiver {
-                script: right_owner,
-            },
-        )
-        | (Symbol::Intrinsic { name: left_owner }, Symbol::Intrinsic { name: right_owner }) => {
-            left_owner.eq_ignore_ascii_case(right_owner)
-        },
-        (
-            Symbol::Member {
-                script: left_owner,
-                name: left_name,
-            },
-            Symbol::Member {
-                script: right_owner,
-                name: right_name,
-            },
-        ) => {
-            left_owner.eq_ignore_ascii_case(right_owner)
-                && left_name.eq_ignore_ascii_case(right_name)
-        },
-        (
-            Symbol::StateMember {
-                script: left_owner,
-                state: left_scope,
-                name: left_name,
-            },
-            Symbol::StateMember {
-                script: right_owner,
-                state: right_scope,
-                name: right_name,
-            },
-        )
-        | (
-            Symbol::PropertyAccessor {
-                script: left_owner,
-                property: left_scope,
-                name: left_name,
-            },
-            Symbol::PropertyAccessor {
-                script: right_owner,
-                property: right_scope,
-                name: right_name,
-            },
-        ) => {
-            left_owner.eq_ignore_ascii_case(right_owner)
-                && left_scope.eq_ignore_ascii_case(right_scope)
-                && left_name.eq_ignore_ascii_case(right_name)
-        },
-        (
-            Symbol::Parameter {
-                owner: left_owner,
-                name: left_name,
-            },
-            Symbol::Parameter {
-                owner: right_owner,
-                name: right_name,
-            },
-        ) => same(left_owner, right_owner) && left_name.eq_ignore_ascii_case(right_name),
-        (
-            Symbol::Local {
-                owner: left_owner,
-                name: left_name,
-                identity: left_identity,
-            },
-            Symbol::Local {
-                owner: right_owner,
-                name: right_name,
-                identity: right_identity,
-            },
-        ) => {
-            same(left_owner, right_owner)
-                && left_name.eq_ignore_ascii_case(right_name)
-                && left_identity == right_identity
-        },
-        _ => false,
-    }
+    SymbolKey::new(left) == SymbolKey::new(right)
 }
 
 pub(crate) fn collect_occurrences(
@@ -136,7 +54,8 @@ pub(crate) fn collect_occurrences(
             definition: Some(item.span),
         });
     }
-    for fact in &script.expressions {
+    let mut members = None;
+    for (body, fact) in script.expressions() {
         if view.is_cancelled() {
             return None;
         }
@@ -145,6 +64,33 @@ pub(crate) fn collect_occurrences(
                 symbol: binding.symbol.clone(),
                 span: binding.name.span,
                 definition: binding.definition,
+            });
+        }
+        let ExpressionKind::Call { arguments, .. } = &fact.kind else {
+            continue;
+        };
+        if !arguments.iter().any(|argument| argument.label.is_some()) {
+            continue;
+        }
+        let index = members.get_or_insert_with(|| crate::symbols::MemberIndex::new(&script));
+        let Some((member, arguments)) = index.call(body, fact) else {
+            continue;
+        };
+        for argument in arguments {
+            let (Some(label), Some(slot)) = (&argument.label, argument.parameter) else {
+                continue;
+            };
+            let Some(parameter) = member.parameters.get(slot) else {
+                continue;
+            };
+            let symbol = Symbol::Parameter {
+                owner: Box::new(member.symbol.clone()),
+                name: parameter.name.clone(),
+            };
+            result.push(SymbolOccurrence {
+                definition: definition_of(view, &symbol),
+                symbol,
+                span: label.span,
             });
         }
     }
@@ -161,7 +107,7 @@ pub(crate) fn collect_occurrences(
     Some(result)
 }
 
-/// Add named argument and script-reference tokens to semantic occurrences.
+/// Type, parent and import names are declaration syntax outside typed expressions.
 fn collect_syntax_occurrences(
     view: &IdeSnapshot,
     file: FileId,
@@ -169,71 +115,6 @@ fn collect_syntax_occurrences(
     parse: &folio_papyrus::Parse,
     result: &mut Vec<SymbolOccurrence>,
 ) -> Option<()> {
-    let mut parameter_definitions = HashMap::new();
-    for node in parse
-        .syntax()
-        .descendants()
-        .filter(|node| node.kind() == SyntaxKind::NamedArgument)
-    {
-        if view.is_cancelled() {
-            return None;
-        }
-        let Some(token) = node
-            .descendants_with_tokens()
-            .filter_map(folio_papyrus::SyntaxElement::into_token)
-            .find(|token| token.kind() == SyntaxKind::Ident)
-        else {
-            continue;
-        };
-        let start = usize::from(node.text_range().start());
-        let end = usize::from(node.text_range().end());
-        let call = script
-            .expressions
-            .iter()
-            .filter(|fact| {
-                matches!(fact.kind, ExpressionKind::Call { .. })
-                    && fact.span.range.start <= start
-                    && end <= fact.span.range.end
-            })
-            .min_by_key(|fact| fact.span.range.end - fact.span.range.start);
-        let Some(call) = call else {
-            continue;
-        };
-        let ExpressionKind::Call { callee, .. } = &call.kind else {
-            continue;
-        };
-        let Some(binding) = &callee.binding else {
-            continue;
-        };
-        let Some(member) = super::symbols::find_member(script, &binding.symbol) else {
-            continue;
-        };
-        let Some(parameter) = member
-            .parameters
-            .iter()
-            .find(|parameter| parameter.name.eq_ignore_ascii_case(token.text()))
-        else {
-            continue;
-        };
-        let symbol = Symbol::Parameter {
-            owner: Box::new(member.symbol.clone()),
-            name: parameter.name.clone(),
-        };
-        let definition = *parameter_definitions
-            .entry(crate::snapshot::SymbolKey::new(&symbol))
-            .or_insert_with(|| {
-                view.definitions(&symbol)
-                    .and_then(|spans| spans.first().copied())
-            });
-        result.push(SymbolOccurrence {
-            symbol,
-            span: SourceSpan {
-                file,
-                range: super::symbols::token_range(&token),
-            },
-            definition,
-        });
-    }
     for token in parse
         .syntax()
         .descendants_with_tokens()
@@ -319,8 +200,7 @@ fn reference_spans(
         .unwrap_or(&[])
         .iter()
         .filter(|item| {
-            same(&item.symbol, symbol)
-                && (!local || item.definition == definition)
+            (!local || item.definition == definition)
                 && (include_declaration || Some(item.span) != item.definition)
         })
         .map(|item| item.span)
@@ -400,11 +280,7 @@ pub fn workspace_symbols(view: &IdeSnapshot, query: &str) -> Vec<WorkspaceSymbol
         result: &mut Vec<WorkspaceSymbol>,
     ) {
         for item in items {
-            if item
-                .name
-                .to_ascii_lowercase()
-                .contains(&query.to_ascii_lowercase())
-            {
+            if item.name.to_lowercase().contains(query) {
                 result.push(WorkspaceSymbol {
                     name: item.name.clone(),
                     kind: item.kind,
@@ -419,12 +295,13 @@ pub fn workspace_symbols(view: &IdeSnapshot, query: &str) -> Vec<WorkspaceSymbol
         }
     }
     let mut result = Vec::new();
+    let query = query.to_lowercase();
     for file in view.analysis.file_ids() {
         flatten(
             file,
             super::document_symbols(view, file),
             None,
-            query,
+            &query,
             &mut result,
         );
     }

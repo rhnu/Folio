@@ -6,7 +6,7 @@ use std::{
 };
 
 use folio_build::ProjectAnalysisView;
-use folio_hir::Symbol;
+use folio_hir::{Symbol, SymbolKey};
 use folio_source::{FileId, SourceSpan};
 
 use crate::navigation::SymbolOccurrence;
@@ -14,56 +14,7 @@ use crate::navigation::SymbolOccurrence;
 mod hierarchy;
 pub(crate) use hierarchy::HierarchyIndex;
 
-/// A case-insensitive semantic key. Local declaration offsets remain part of identity.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct SymbolKey(Symbol);
-
-impl SymbolKey {
-    pub(crate) fn new(symbol: &Symbol) -> Self {
-        fn normalize(symbol: &mut Symbol) {
-            match symbol {
-                Symbol::Script(name)
-                | Symbol::ParentReceiver { script: name }
-                | Symbol::Intrinsic { name } => name.make_ascii_lowercase(),
-                Symbol::Member { script, name } => {
-                    script.make_ascii_lowercase();
-                    name.make_ascii_lowercase();
-                },
-                Symbol::StateMember {
-                    script,
-                    state,
-                    name,
-                } => {
-                    script.make_ascii_lowercase();
-                    state.make_ascii_lowercase();
-                    name.make_ascii_lowercase();
-                },
-                Symbol::PropertyAccessor {
-                    script,
-                    property,
-                    name,
-                } => {
-                    script.make_ascii_lowercase();
-                    property.make_ascii_lowercase();
-                    name.make_ascii_lowercase();
-                },
-                Symbol::Parameter { owner, name } | Symbol::Local { owner, name, .. } => {
-                    normalize(owner);
-                    name.make_ascii_lowercase();
-                },
-            }
-        }
-        let mut symbol = symbol.clone();
-        normalize(&mut symbol);
-        Self(symbol)
-    }
-}
-
-#[derive(Default)]
-struct DeclarationIndex {
-    symbols: HashMap<SymbolKey, Vec<SourceSpan>>,
-    scripts: HashMap<String, SourceSpan>,
-}
+type DeclarationIndex = HashMap<SymbolKey, Vec<SourceSpan>>;
 
 struct QueryCache {
     occurrences: BTreeMap<FileId, OnceLock<Vec<SymbolOccurrence>>>,
@@ -123,31 +74,22 @@ impl IdeSnapshot {
                 };
                 if let Some(name) = &script.name {
                     index
-                        .scripts
-                        .entry(name.text.to_ascii_lowercase())
-                        .or_insert(name.span);
-                    index
-                        .symbols
                         .entry(SymbolKey::new(&Symbol::Script(name.text.clone())))
                         .or_default()
                         .push(name.span);
                 }
                 for item in &script.declarations {
                     index
-                        .symbols
                         .entry(SymbolKey::new(&item.symbol))
                         .or_default()
                         .push(item.span);
                 }
             }
-            for spans in index.symbols.values_mut() {
+            for spans in index.values_mut() {
                 spans.sort_by_key(|span| (span.file, span.range.start));
                 spans.dedup();
             }
-            tracing::debug!(
-                symbols = index.symbols.len(),
-                "editor declaration index ready"
-            );
+            tracing::debug!(symbols = index.len(), "editor declaration index ready");
             Some(index)
         })
     }
@@ -156,16 +98,14 @@ impl IdeSnapshot {
         let index = self.declarations()?;
         Some(
             index
-                .symbols
                 .get(&SymbolKey::new(symbol))
                 .map_or(&[], Vec::as_slice),
         )
     }
 
     pub(crate) fn script_definition(&self, name: &str) -> Option<SourceSpan> {
-        self.declarations()?
-            .scripts
-            .get(&name.to_ascii_lowercase())
+        self.definitions(&Symbol::Script(name.into()))?
+            .first()
             .copied()
     }
 

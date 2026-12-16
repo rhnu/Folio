@@ -1,4 +1,6 @@
 //! Immutable provider selections and source buffers for one project revision.
+use std::borrow::Cow;
+
 use folio_declaration_tools::{GenerationOptions, SourceInput, generate};
 use folio_format_declarations::semantic_digest;
 use folio_project_model::{CompilationContext, Metadata, ScriptProvider};
@@ -13,9 +15,22 @@ use super::{
 /// A text-only root edit shares the disk load and the entire provider graph.
 #[derive(Clone)]
 pub struct ResolvedProject {
-    loaded: Arc<LoadedProject>,
-    metadata: Arc<Metadata>,
+    disk: Arc<Selection>,
+    current: Arc<Selection>,
     overlays: Arc<BTreeMap<PathBuf, Arc<str>>>,
+}
+
+struct Selection {
+    loaded: LoadedProject,
+    metadata: Metadata,
+}
+
+impl Selection {
+    fn new(loaded: LoadedProject) -> Result<Self, LoadError> {
+        let metadata = graph::resolve(&loaded.root, &loaded.dependencies)
+            .map_err(|cause| LoadError::Resolve(Box::new(cause)))?;
+        Ok(Self { loaded, metadata })
+    }
 }
 
 impl LoadedProject {
@@ -24,11 +39,10 @@ impl LoadedProject {
     /// # Errors
     /// Reports inconsistent inputs, script conflicts and incompatible declarations.
     pub fn resolve(self) -> Result<ResolvedProject, LoadError> {
-        let metadata = graph::resolve(&self.root, &self.dependencies)
-            .map_err(|cause| LoadError::Resolve(Box::new(cause)))?;
+        let disk = Arc::new(Selection::new(self)?);
         Ok(ResolvedProject {
-            loaded: Arc::new(self),
-            metadata: Arc::new(metadata),
+            current: Arc::clone(&disk),
+            disk,
             overlays: Arc::default(),
         })
     }
@@ -36,13 +50,13 @@ impl LoadedProject {
 
 impl ResolvedProject {
     #[must_use]
-    pub fn loaded(&self) -> &LoadedProject { &self.loaded }
+    pub fn loaded(&self) -> &LoadedProject { &self.current.loaded }
 
     #[must_use]
-    pub fn metadata(&self) -> &Metadata { &self.metadata }
+    pub fn metadata(&self) -> &Metadata { &self.current.metadata }
 
     #[must_use]
-    pub fn context(&self) -> &CompilationContext { &self.loaded.root.manifest.compilation }
+    pub fn context(&self) -> &CompilationContext { &self.loaded().root.manifest.compilation }
 
     /// Editor buffers have priority over disk text for this generation only.
     #[must_use]
@@ -52,28 +66,24 @@ impl ResolvedProject {
             .unwrap_or(&source.text)
     }
 
-    /// Bind a complete editor revision to a fresh disk selection. No filesystem reads.
+    /// Replace all open buffers without reading disk. Always start at the original
+    /// selection so closing a buffer also removes its unsaved declarations or root.
     ///
     /// # Errors
     /// Reports invalid new roots, missing input snapshots and invalid unsaved dependency APIs.
     pub fn with_overlays(&self, buffers: BTreeMap<PathBuf, Arc<str>>) -> Result<Self, LoadError> {
-        if buffers.is_empty() {
-            return Ok(self.clone());
+        let mut loaded = Cow::Borrowed(&self.disk.loaded);
+        if !buffers.is_empty() {
+            add_unsaved_sources(&mut loaded, &buffers)?;
+            apply_dependency_overlays(&mut loaded, &buffers)?;
         }
-        let mut loaded = Arc::clone(&self.loaded);
-        add_unsaved_sources(&mut loaded, &buffers)?;
-        apply_dependency_overlays(&mut loaded, &buffers)?;
-        let metadata = if Arc::ptr_eq(&loaded, &self.loaded) {
-            Arc::clone(&self.metadata)
-        } else {
-            Arc::new(
-                graph::resolve(&loaded.root, &loaded.dependencies)
-                    .map_err(|cause| LoadError::Resolve(Box::new(cause)))?,
-            )
+        let current = match loaded {
+            Cow::Borrowed(_) => Arc::clone(&self.disk),
+            Cow::Owned(loaded) => Arc::new(Selection::new(loaded)?),
         };
         Ok(Self {
-            loaded,
-            metadata,
+            disk: Arc::clone(&self.disk),
+            current,
             overlays: Arc::new(buffers),
         })
     }
@@ -90,7 +100,7 @@ impl ResolvedProject {
         else {
             return None;
         };
-        let dependency = self.loaded.dependencies.get(index)?;
+        let dependency = self.loaded().dependencies.get(index)?;
         let path = provider.declaration.as_ref()?.source_path.as_ref()?;
         Some(dependency.canonical_path.join(path))
     }
@@ -103,7 +113,7 @@ impl ResolvedProject {
         &self,
         owner: &str,
     ) -> Result<Option<(PathBuf, Arc<str>)>, LoadError> {
-        let scripts = &self.metadata.scripts;
+        let scripts = &self.metadata().scripts;
         let name = owner.to_ascii_lowercase();
         let Ok(position) = scripts.binary_search_by(|entry| entry.script.cmp(&name)) else {
             return Ok(None);
@@ -115,13 +125,13 @@ impl ResolvedProject {
         let SourceId::Dependency { index, .. } = provider.package.source else {
             return Ok(None);
         };
-        let text = dependency_text(&self.loaded, index, &path, &self.overlays)?;
+        let text = dependency_text(self.loaded(), index, &path, &self.overlays)?;
         Ok(Some((path, text)))
     }
 }
 
 fn add_unsaved_sources(
-    loaded: &mut Arc<LoadedProject>,
+    loaded: &mut Cow<'_, LoadedProject>,
     buffers: &BTreeMap<PathBuf, Arc<str>>,
 ) -> Result<(), LoadError> {
     let Some(base) = Path::new(&loaded.root_key).parent() else {
@@ -172,7 +182,7 @@ fn add_unsaved_sources(
                 reason: "invalid script name",
             })?;
         tracing::debug!(path = %path.display(), "added unsaved project source");
-        let loaded = Arc::make_mut(loaded);
+        let loaded = loaded.to_mut();
         loaded.root.source_files.push(SourceFile {
             path: display.clone(),
             display_path: display.clone(),
@@ -221,7 +231,7 @@ fn dependency_text(
 
 /// Regenerate only changed PSC providers. A documentation-only edit still updates navigation.
 fn apply_dependency_overlays(
-    loaded: &mut Arc<LoadedProject>,
+    loaded: &mut Cow<'_, LoadedProject>,
     buffers: &BTreeMap<PathBuf, Arc<str>>,
 ) -> Result<(), LoadError> {
     for index in 0..loaded.dependencies.len() {
@@ -272,7 +282,7 @@ fn apply_dependency_overlays(
         if &bundle == original.as_ref() {
             continue;
         }
-        let loaded = Arc::make_mut(loaded);
+        let loaded = loaded.to_mut();
         let dependency = &mut loaded.dependencies[index];
         if let SourceId::Dependency { digest, .. } = &mut dependency.source_id {
             *digest = semantic_digest(&bundle);

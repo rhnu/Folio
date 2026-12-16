@@ -2,23 +2,14 @@ use super::*;
 
 #[test]
 fn defaulted_arguments_count_toward_the_packed_call_limit() {
-    let mut callee = expression(Type::Void, ExpressionKind::Reference(name("Work")));
-    callee.binding = Some(Binding {
-        name: name("Work"),
-        symbol: symbol("Work"),
-        definition: None,
-    });
-    let call = expression(
+    let mut body = TestBody::default();
+    let call = body.method(
+        "Work",
         Type::Void,
-        ExpressionKind::Call {
-            callee: Box::new(callee),
-            arguments: vec![],
-            argument_ordinals: vec![],
-            parameter_defaults: vec![Some((Type::Int, "1".into())); 512],
-            is_global: false,
-        },
+        vec![],
+        &vec![(Type::Int, Some("1")); 512],
     );
-    let input = function_program(vec![Statement::Expression(call)]);
+    let input = body.program(vec![Statement::Expression(call)], Type::Void);
     let errors = lower_script(&input, TargetProfile::skyrim_se(), &[]).unwrap_err();
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert_eq!(errors[0].code, "target.argument-capacity");
@@ -31,7 +22,7 @@ fn mutable_auto_storage_uses_a_variable_slot_but_constant_getters_do_not() {
         ..TargetProfile::skyrim_se()
     };
     let mut field = property(false);
-    field.symbol = symbol("other");
+    field.symbol = symbol(MemberNamespace::Variable, "other");
     field.kind = MemberKind::Variable;
     field.flags.clear();
     let constant = script(vec![field.clone(), property(true)]);

@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 
 use folio_diagnostics::{Diagnostic, Severity};
-use folio_hir::{ExpressionFact, ExpressionKind, Script, Statement, Type};
+use folio_hir::{
+    BinaryOperator, Body, ExprId, ExpressionFact, ExpressionKind, Script, Statement, Type,
+};
 
 /// Stable rule identity shared by CLI and editor diagnostics.
 pub const PREFER_TRUTHY_NONE_CHECK: &str = "papyrus.prefer-truthy-none-check";
@@ -74,8 +76,22 @@ impl LintConfig {
 pub fn lint_script(script: &Script, config: &LintConfig) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     for body in &script.bodies {
-        for statement in &body.statements {
-            visit_statement(statement, config, &mut diagnostics);
+        // The arena contains every statement once, including nested blocks.
+        for statement in body.nodes.statements() {
+            match statement {
+                Statement::If {
+                    condition, else_if, ..
+                } => {
+                    visit_condition(body, *condition, config, &mut diagnostics);
+                    for (condition, _) in else_if {
+                        visit_condition(body, *condition, config, &mut diagnostics);
+                    }
+                },
+                Statement::While { condition, .. } => {
+                    visit_condition(body, *condition, config, &mut diagnostics);
+                },
+                _ => {},
+            }
         }
     }
     diagnostics.sort_by_key(|diagnostic| {
@@ -87,42 +103,8 @@ pub fn lint_script(script: &Script, config: &LintConfig) -> Vec<Diagnostic> {
     diagnostics
 }
 
-fn visit_statement(statement: &Statement, config: &LintConfig, output: &mut Vec<Diagnostic>) {
-    match statement {
-        Statement::If {
-            condition,
-            then_branch,
-            else_if,
-            else_branch,
-            ..
-        } => {
-            visit_condition(condition, config, output);
-            for statement in then_branch {
-                visit_statement(statement, config, output);
-            }
-            for (condition, branch) in else_if {
-                visit_condition(condition, config, output);
-                for statement in branch {
-                    visit_statement(statement, config, output);
-                }
-            }
-            for statement in else_branch {
-                visit_statement(statement, config, output);
-            }
-        },
-        Statement::While {
-            condition, body, ..
-        } => {
-            visit_condition(condition, config, output);
-            for statement in body {
-                visit_statement(statement, config, output);
-            }
-        },
-        _ => {},
-    }
-}
-
-fn visit_condition(expression: &ExpressionFact, config: &LintConfig, output: &mut Vec<Diagnostic>) {
+fn visit_condition(body: &Body, id: ExprId, config: &LintConfig, output: &mut Vec<Diagnostic>) {
+    let expression = &body[id];
     if expression.ty == Type::Error {
         return;
     }
@@ -132,9 +114,9 @@ fn visit_condition(expression: &ExpressionFact, config: &LintConfig, output: &mu
             left,
             right,
         } => {
-            if operator == "!="
-                && ((none_literal(left) && matches!(right.ty, Type::Script(_)))
-                    || (none_literal(right) && matches!(left.ty, Type::Script(_))))
+            if *operator == BinaryOperator::NotEqual
+                && ((none_literal(&body[*left]) && matches!(body[*right].ty, Type::Script(_)))
+                    || (none_literal(&body[*right]) && matches!(body[*left].ty, Type::Script(_))))
                 && let Some(severity) = config.prefer_truthy_none_check
             {
                 output.push(
@@ -146,13 +128,13 @@ fn visit_condition(expression: &ExpressionFact, config: &LintConfig, output: &mu
                     .at(expression.span),
                 );
             }
-            visit_condition(left, config, output);
-            visit_condition(right, config, output);
+            visit_condition(body, *left, config, output);
+            visit_condition(body, *right, config, output);
         },
         ExpressionKind::Unary { operand, .. }
         | ExpressionKind::Parenthesized(operand)
         | ExpressionKind::Cast { value: operand, .. } => {
-            visit_condition(operand, config, output);
+            visit_condition(body, *operand, config, output);
         },
         _ => {},
     }

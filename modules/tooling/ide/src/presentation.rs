@@ -69,13 +69,10 @@ pub(crate) fn intrinsic_hover(name: &str, receiver: Option<&folio_hir::Type>) ->
 
 pub(crate) fn intrinsic_call_member(
     callee: &folio_hir::ExpressionFact,
+    receiver: Option<&folio_hir::Type>,
 ) -> Option<folio_hir::MemberFact> {
     let Symbol::Intrinsic { name } = &callee.binding.as_ref()?.symbol else {
         return None;
-    };
-    let receiver = match &callee.kind {
-        folio_hir::ExpressionKind::Member { owner, .. } => Some(&owner.ty),
-        _ => None,
     };
     let signature = folio_analysis::intrinsic_signature(name, receiver)?;
     let span = callee.span;
@@ -95,7 +92,10 @@ pub(crate) fn intrinsic_call_member(
             .map(|(name, ty, default)| folio_hir::ParameterFact {
                 name,
                 ty,
-                default_literal: default,
+                default: default.map_or(
+                    folio_hir::ParameterDefault::Required,
+                    folio_hir::ParameterDefault::Literal,
+                ),
                 span,
             })
             .collect(),
@@ -118,32 +118,12 @@ pub(crate) fn hover_at_definition(
     if let Some(at) = at {
         return source_hover(view, symbol, at, owner);
     }
-    let owner_name = owner.as_deref()?;
-    let external = view.analysis.external_script(owner_name)?;
-    let (declaration, documentation) = match symbol {
-        Symbol::Script(_) => (script_header(external), external.documentation.clone()),
-        Symbol::Member { name, .. } => {
-            let member = external
-                .members
-                .iter()
-                .find(|member| member.name.eq_ignore_ascii_case(name))?;
-            (member_declaration(member), member.documentation.clone())
-        },
-        Symbol::StateMember { state, name, .. } => {
-            let state = external
-                .states
-                .iter()
-                .find(|item| item.name.eq_ignore_ascii_case(state))?;
-            let member = state
-                .members
-                .iter()
-                .find(|member| member.name.eq_ignore_ascii_case(name))?;
-            (member_declaration(member), member.documentation.clone())
-        },
-        _ => return None,
-    };
     let mut details = Vec::new();
-    if let Some(member) = external_member(view, symbol) {
+    let (declaration, documentation) = if let Symbol::Script(name) = symbol {
+        let external = view.analysis.external_script(name)?;
+        (script_header(external), external.documentation.clone())
+    } else {
+        let member = external_member(view, symbol)?;
         if matches!(member.data, MemberData::UnknownCallable { .. }) {
             details.push("Callable kind was not recoverable from PEX".into());
         }
@@ -164,7 +144,8 @@ pub(crate) fn hover_at_definition(
                 unknown.join(", ")
             ));
         }
-    }
+        (member_declaration(member), member.documentation.clone())
+    };
     Some(Hover {
         content: declaration.clone(),
         symbol: Some(symbol.clone()),
@@ -240,20 +221,28 @@ fn source_hover(
 pub(crate) fn external_member<'a>(view: &'a IdeSnapshot, symbol: &Symbol) -> Option<&'a Member> {
     let owner = symbols::owner_script(symbol)?;
     let script = view.analysis.external_script(&owner)?;
-    match symbol {
-        Symbol::Member { name, .. } => script
-            .members
-            .iter()
-            .find(|member| member.name.eq_ignore_ascii_case(name)),
-        Symbol::StateMember { state, name, .. } => script
-            .states
-            .iter()
-            .find(|item| item.name.eq_ignore_ascii_case(state))?
-            .members
-            .iter()
-            .find(|member| member.name.eq_ignore_ascii_case(name)),
-        _ => None,
-    }
+    let (members, namespace, name) = match symbol {
+        Symbol::Member {
+            namespace, name, ..
+        } => (&script.members, *namespace, name),
+        Symbol::StateMember { state, name, .. } => {
+            let state = state.to_lowercase();
+            let selected = script
+                .states
+                .iter()
+                .find(|item| item.name.to_lowercase() == state)?;
+            (
+                &selected.members,
+                folio_hir::MemberNamespace::Callable,
+                name,
+            )
+        },
+        _ => return None,
+    };
+    let key = name.to_lowercase();
+    members
+        .iter()
+        .find(|member| member.kind().namespace() == namespace && member.name.to_lowercase() == key)
 }
 
 /// Formatting into a String is infallible; keep that invariant at one boundary.
@@ -409,6 +398,7 @@ pub fn declaration_document(view: &IdeSnapshot, script_name: &str) -> Option<Dec
             &mut text,
             item,
             Symbol::Member {
+                namespace: item.kind().namespace(),
                 script: script.name.clone(),
                 name: item.name.clone(),
             },

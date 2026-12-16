@@ -183,3 +183,31 @@ fn warning_only_analysis_allows_independently_verified_local_rename() {
         2
     );
 }
+
+#[test]
+fn renaming_a_property_leaves_an_inherited_callable_untouched() {
+    let text = "ScriptName Example Extends Base\nInt Property Count Auto\nFunction Use()\n Count = Parent.Count()\nEndFunction\n";
+    let external = folio_format_declarations::decode(br#"{
+        "format":"folio-declarations","schema":2,"profile":"papyrus-skyrim","origin":{"source":"test"},
+        "scripts":[{"name":"Base","members":[{"name":"Count","kind":"function","return_type":"Int"}]}]
+    }"#).unwrap();
+    let (view, file) = crate::tests::with_declarations(text, vec![external]);
+    let edits = rename(&view, file, text.find("Count Auto").unwrap(), "Total").unwrap();
+    assert_eq!(edits.len(), 2);
+    assert!(
+        edits
+            .iter()
+            .all(|edit| edit.span.range.end < text.find("Parent").unwrap())
+    );
+}
+
+#[test]
+fn reanalysis_rejects_a_duplicate_name_in_the_same_script() {
+    let text = "ScriptName Example\nInt Property Count Auto\nInt Function Total()\n Return Count\nEndFunction\nFunction Use()\n Count = Total()\nEndFunction\n";
+    let view = project(&[("Example", text)]);
+    let file = file(&view, "Example");
+    assert_eq!(
+        rename(&view, file, text.find("Count").unwrap(), "Total"),
+        Err(RenameError::Collision)
+    );
+}

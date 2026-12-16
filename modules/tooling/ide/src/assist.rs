@@ -1,8 +1,8 @@
 //! Completion edits and argument hints derived from shared semantic facts.
-use std::{cmp::Ordering, collections::HashMap};
+use std::cmp::Ordering;
 
 use folio_build::ProjectAnalysisView;
-use folio_hir::{ExpressionKind, Symbol, Type};
+use folio_hir::{MemberNamespace, Symbol, Type};
 use folio_papyrus::{PapyrusDialect, SyntaxKind};
 use folio_source::{FileId, TextRange};
 
@@ -77,7 +77,7 @@ pub fn completion(
     if let Some(before_dot) = before.strip_suffix('.') {
         let dot = before_dot.len();
         let mut selected = None;
-        for fact in &script.expressions {
+        for (_, fact) in script.expressions() {
             cancellation.check()?;
             if fact.span.range.end <= dot
                 && text[fact.span.range.end..dot].trim().is_empty()
@@ -92,12 +92,7 @@ pub fn completion(
             && matches!(fact.ty, Type::Script(_) | Type::Array(_))
         {
             receiver = Some(&fact.ty);
-            global = matches!(
-                fact.binding.as_ref().map(|binding| &binding.symbol),
-                Some(Symbol::Script(_))
-            ) && !text[fact.span.range.start..fact.span.range.end]
-                .eq_ignore_ascii_case("self")
-                && !text[fact.span.range.start..fact.span.range.end].eq_ignore_ascii_case("parent");
+            global = fact.is_script_qualifier();
         }
         if receiver.is_none() {
             return Ok(Vec::new());
@@ -106,15 +101,7 @@ pub fn completion(
     let candidates = view
         .analysis
         .completion_candidates(file, byte, receiver, global, prefix, cancelled)?;
-    let mut result = present_candidates(
-        view,
-        &script,
-        candidates,
-        receiver,
-        prefix,
-        replacement,
-        &mut cancellation,
-    )?;
+    let mut result = present_candidates(candidates, receiver, replacement, &mut cancellation)?;
     // Checker maps already order ASCII identifiers; preserve legacy ordering for
     // declaration carriers with Unicode names using an allocation-free comparator.
     if result.iter().any(|item| !item.label.is_ascii()) {
@@ -129,7 +116,6 @@ pub fn completion(
             &mut cancellation,
         )?;
     }
-    result.dedup_by(|a, b| a.label.eq_ignore_ascii_case(&b.label));
     checkpoint(cancelled)?;
     tracing::debug!(
         ?file,
@@ -158,41 +144,36 @@ fn identifier_range(text: &str, byte: usize) -> TextRange {
     TextRange { start, end }
 }
 
-/// Render only filtered semantic candidates, reusing per-owner kind indices.
+/// The checker selects each candidate and its namespace, including inherited SDK members.
 fn present_candidates(
-    view: &ProjectAnalysisView,
-    script: &folio_hir::Script,
     candidates: Vec<folio_analysis::CompletionCandidate>,
     receiver: Option<&Type>,
-    prefix: &str,
     replacement: TextRange,
     cancellation: &mut Cancellation<'_>,
 ) -> Result<Vec<CompletionItem>, folio_analysis::AnalysisCancelled> {
-    let mut members = HashMap::new();
-    for member in script
-        .members
-        .iter()
-        .chain(&script.external_members)
-        .chain(&script.referenced_members)
-    {
-        cancellation.check()?;
-        if !name(&member.symbol)
-            .get(..prefix.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-        {
-            continue;
-        }
-        members.entry(&member.symbol).or_insert(member);
-    }
-    let mut external_kinds = HashMap::new();
     candidates
         .into_iter()
         .map(|candidate| {
             cancellation.check()?;
             let label = name(&candidate.symbol).to_owned();
             let kind = match &candidate.symbol {
-                Symbol::Script(_) => 7,
-                Symbol::Parameter { .. } | Symbol::Local { .. } => 6,
+                Symbol::Script(_) | Symbol::ParentReceiver { .. } => 7,
+                Symbol::Parameter { .. }
+                | Symbol::Local { .. }
+                | Symbol::Member {
+                    namespace: MemberNamespace::Variable,
+                    ..
+                } => 6,
+                Symbol::Member {
+                    namespace: MemberNamespace::Property,
+                    ..
+                } => 10,
+                Symbol::Member {
+                    namespace: MemberNamespace::Callable,
+                    ..
+                }
+                | Symbol::StateMember { .. }
+                | Symbol::PropertyAccessor { .. } => 3,
                 Symbol::Intrinsic { name } => {
                     if folio_analysis::intrinsic_signature(name, receiver)
                         .is_some_and(|signature| signature.callable)
@@ -200,20 +181,6 @@ fn present_candidates(
                         3
                     } else {
                         10
-                    }
-                },
-                _ => {
-                    let member = members.get(&candidate.symbol);
-                    match member.map(|item| &item.kind) {
-                        Some(folio_hir::MemberKind::Function { .. }) => 3,
-                        Some(folio_hir::MemberKind::Property { .. }) => 10,
-                        _ => external_completion_kind(
-                            view,
-                            &candidate.symbol,
-                            &mut external_kinds,
-                            prefix,
-                            cancellation,
-                        )?,
                     }
                 },
             };
@@ -335,68 +302,6 @@ impl<'a> Cancellation<'a> {
     }
 }
 
-type ExternalKinds = HashMap<String, HashMap<(Option<String>, String), u32>>;
-
-/// Index declaration kinds once per owner, without rendering candidate signatures or docs.
-fn external_completion_kind(
-    view: &ProjectAnalysisView,
-    symbol: &Symbol,
-    kinds: &mut ExternalKinds,
-    prefix: &str,
-    cancellation: &mut Cancellation<'_>,
-) -> Result<u32, folio_analysis::AnalysisCancelled> {
-    let (owner, state, name) = match symbol {
-        Symbol::Member { script, name } => (script, None, name),
-        Symbol::StateMember {
-            script,
-            state,
-            name,
-        } => (script, Some(state.to_ascii_lowercase()), name),
-        _ => return Ok(6),
-    };
-    let owner_key = owner.to_ascii_lowercase();
-    if !kinds.contains_key(&owner_key) {
-        let mut result = HashMap::new();
-        if let Some(script) = view.analysis.external_script(owner) {
-            for (state, member) in script.members.iter().map(|member| (None, member)).chain(
-                script.states.iter().flat_map(|state| {
-                    state
-                        .members
-                        .iter()
-                        .map(move |member| (Some(state.name.as_str()), member))
-                }),
-            ) {
-                cancellation.check()?;
-                if !member
-                    .name
-                    .get(..prefix.len())
-                    .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-                {
-                    continue;
-                }
-                let kind = match member.kind() {
-                    folio_format_declarations::MemberKind::Function
-                    | folio_format_declarations::MemberKind::Event
-                    | folio_format_declarations::MemberKind::UnknownCallable => 3,
-                    folio_format_declarations::MemberKind::Property => 10,
-                    folio_format_declarations::MemberKind::Variable => 6,
-                };
-                result
-                    .entry((
-                        state.map(str::to_ascii_lowercase),
-                        member.name.to_ascii_lowercase(),
-                    ))
-                    .or_insert(kind);
-            }
-        }
-        kinds.insert(owner_key.clone(), result);
-    }
-    Ok(kinds[&owner_key]
-        .get(&(state, name.to_ascii_lowercase()))
-        .copied()
-        .unwrap_or(6))
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InlayHint {
     pub byte: usize,
@@ -412,52 +317,20 @@ pub fn inlay_hints(view: &ProjectAnalysisView, file: FileId, range: TextRange) -
     let Some(text) = view.analysis.text(file) else {
         return Vec::new();
     };
-    let Some(parse) = view.analysis.parse(file) else {
-        return Vec::new();
-    };
-    let named = parse
-        .syntax()
-        .descendants()
-        .filter(|node| node.kind() == SyntaxKind::NamedArgument)
-        .map(|node| {
-            let at = node.text_range();
-            TextRange {
-                start: usize::from(at.start()),
-                end: usize::from(at.end()),
-            }
-        })
-        .collect::<Vec<_>>();
+    let index = symbols::MemberIndex::new(&script);
     let mut result = Vec::new();
-    for fact in &script.expressions {
-        let ExpressionKind::Call {
-            callee,
-            arguments,
-            argument_ordinals,
-            ..
-        } = &fact.kind
-        else {
+    for (body, expression) in script.expressions() {
+        let Some((member, arguments)) = index.call(body, expression) else {
             continue;
         };
-        let Some(binding) = &callee.binding else {
-            continue;
-        };
-        let intrinsic = crate::presentation::intrinsic_call_member(callee);
-        let Some(member) = symbols::find_member(&script, &binding.symbol).or(intrinsic.as_ref())
-        else {
-            continue;
-        };
-        for (source_index, argument) in arguments.iter().enumerate() {
-            let at = argument.span.range;
-            if !(range.start..=range.end).contains(&at.start)
-                || named
-                    .iter()
-                    .any(|range| range.start <= at.start && at.end <= range.end)
-            {
+        for argument in arguments {
+            let at = body[argument.value].span.range;
+            if argument.label.is_some() || !(range.start..=range.end).contains(&at.start) {
                 continue;
             }
-            let Some(parameter) = argument_ordinals
-                .get(source_index)
-                .and_then(|ordinal| member.parameters.get(*ordinal))
+            let Some(parameter) = argument
+                .parameter
+                .and_then(|slot| member.parameters.get(slot))
             else {
                 continue;
             };

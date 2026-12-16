@@ -8,7 +8,7 @@ use std::{
 use folio_diagnostics::{Diagnostic, RelatedLocation, Severity};
 use folio_format_declarations::{MemberKind, ParameterDefault, Script as ExternalScript};
 use folio_hir::{
-    Binding, Body, CallFact, DeclarationFact, ExpressionFact, ExpressionKind, MemberFact,
+    Binding, Body, BodyNodes, DeclarationFact, ExpressionFact, ExpressionKind, MemberFact,
     MemberKind as HirMemberKind, NameRef, ParameterFact, Script, StateFact, Statement, Symbol,
     Type,
 };
@@ -25,13 +25,16 @@ pub(super) struct FileAnalysis {
 }
 
 /// Finished files share their HIR directly with consumers without cloning bodies.
+#[derive(Clone)]
 pub(super) struct AnalyzedFile {
+    revision: folio_source::Revision,
     pub script: Arc<Script>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
 pub(super) struct Analysis {
     files: BTreeMap<FileId, AnalyzedFile>,
+    roots: BTreeMap<FileId, String>,
     pub project_diagnostics: Vec<Diagnostic>,
     world: World,
 }
@@ -45,36 +48,94 @@ impl Analysis {
     pub fn file(&self, file: FileId) -> Option<&AnalyzedFile> { self.files.get(&file) }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct MemberInfo {
     name: String,
     ty: Type,
     kind: MemberKind,
     parameters: Vec<(String, Type, ParameterDefault)>,
     global: bool,
+    native: bool,
     property: PropertyForm,
-    readable: bool,
-    writable: bool,
     definition: Option<SourceSpan>,
 }
 
 /// Property declaration shape is distinct from access permissions and callable flags.
-#[derive(Clone)]
-struct PropertyForm {
-    auto: bool,
-    read_only: bool,
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PropertyForm {
+    NotProperty,
+    Auto,
+    AutoReadOnly,
+    Manual { readable: bool, writable: bool },
 }
 
-#[derive(Clone)]
+impl PropertyForm {
+    fn auto(&self) -> bool { matches!(self, Self::Auto | Self::AutoReadOnly) }
+
+    fn readable(&self) -> bool {
+        !matches!(
+            self,
+            Self::Manual {
+                readable: false,
+                ..
+            }
+        )
+    }
+
+    fn read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::AutoReadOnly
+                | Self::Manual {
+                    writable: false,
+                    ..
+                }
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct ScriptInfo {
     dialect: PapyrusDialect,
     name: String,
     parent: Option<String>,
     definition: Option<SourceSpan>,
-    members: BTreeMap<String, MemberInfo>,
-    variables: BTreeMap<String, MemberInfo>,
-    callable_overloads: BTreeMap<String, MemberInfo>,
+    members: MemberTable,
     states: BTreeMap<String, BTreeMap<String, MemberInfo>>,
+}
+
+/// Preserve the lexical namespace even when a carrier defines several kinds under one name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct MemberTable {
+    fields: BTreeMap<String, MemberInfo>,
+    properties: BTreeMap<String, MemberInfo>,
+    callables: BTreeMap<String, MemberInfo>,
+}
+
+impl MemberTable {
+    fn insert(&mut self, name: String, member: MemberInfo) {
+        use folio_hir::MemberNamespace;
+        let table = match member.kind.namespace() {
+            MemberNamespace::Variable => &mut self.fields,
+            MemberNamespace::Property => &mut self.properties,
+            MemberNamespace::Callable => &mut self.callables,
+        };
+        table.insert(name, member);
+    }
+
+    fn get(&self, name: &str) -> Option<&MemberInfo> {
+        self.fields
+            .get(name)
+            .or_else(|| self.properties.get(name))
+            .or_else(|| self.callables.get(name))
+    }
+
+    fn values(&self) -> impl Iterator<Item = &MemberInfo> {
+        self.fields
+            .values()
+            .chain(self.properties.values())
+            .chain(self.callables.values())
+    }
 }
 
 struct World {
@@ -220,7 +281,12 @@ pub(super) fn analyze_with_cancel(
             .cloned(),
     );
     validate_world(&world, &mut analysis, &file_scripts);
+    let mut reusable =
+        reuse::reusable_files(view, &analysis, &mut world, &file_scripts, cancelled)?;
     for (&file, script_key) in &file_scripts {
+        if reusable.contains_key(&file) {
+            continue;
+        }
         if cancelled() {
             return Err(AnalysisCancelled);
         }
@@ -252,16 +318,18 @@ pub(super) fn analyze_with_cancel(
         "semantic analysis complete"
     );
     Ok(Analysis {
+        roots: file_scripts,
         files: analysis
             .files
             .into_iter()
             .map(|(file, result)| {
                 (
                     file,
-                    AnalyzedFile {
+                    reusable.remove(&file).unwrap_or_else(|| AnalyzedFile {
+                        revision: view.revision(file).expect("analyzed files have revisions"),
                         script: Arc::new(result.script),
                         diagnostics: result.diagnostics,
-                    },
+                    }),
                 )
             })
             .collect(),
@@ -271,6 +339,7 @@ pub(super) fn analyze_with_cancel(
 }
 
 mod pipeline;
+mod reuse;
 use pipeline::{
     collect_external_scripts, collect_source_members, collect_source_scripts,
     export_inherited_members, export_referenced_members,
@@ -283,36 +352,19 @@ struct Local {
     definition: SourceSpan,
 }
 
-/// Call binding keeps the source-order mapping and declaration-order omitted values together.
-struct CheckedCall {
-    result: Type,
-    target: Option<Symbol>,
-    ordinals: Vec<usize>,
-    defaults: Vec<Option<(Type, String)>>,
-}
-
-impl CheckedCall {
-    fn error() -> Self {
-        Self {
-            result: Type::Error,
-            target: None,
-            ordinals: Vec::new(),
-            defaults: Vec::new(),
-        }
-    }
-}
-
 struct Scope<'a> {
     world: &'a World,
     file: FileId,
     script: &'a ScriptInfo,
-    member: &'a MemberInfo,
-    callable: Symbol,
+    member: &'a MemberFact,
+    global: bool,
     state: Option<String>,
     imports: &'a [String],
     locals: BTreeMap<String, Local>,
-    parameters: Vec<ParameterFact>,
-    result: &'a mut FileAnalysis,
+    declared: Vec<String>,
+    nodes: BodyNodes,
+    diagnostics: &'a mut Vec<Diagnostic>,
+    declarations: &'a mut Vec<DeclarationFact>,
     fill_missing_arguments: bool,
     cancelled: &'a dyn Fn() -> bool,
     interrupted: bool,

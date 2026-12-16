@@ -1,11 +1,13 @@
 //! Statement control flow and single-evaluation assignment places.
+use folio_hir::Place as BoundPlace;
+
 use super::{
-    Decision, ExpressionFact, ExpressionKind, FunctionLowerer, MemberKind, Op, Outcome, SourceSpan,
-    Statement, Symbol, Type, Value, binary_op, find_member,
+    BinaryOperator, Decision, ExprId, ExpressionFact, ExpressionKind, FunctionLowerer, Op, Outcome,
+    SourceSpan, Statement, Type, Value, binary_op, literal,
 };
 
 /// A writable location whose receiver and index have already been evaluated.
-enum Place {
+pub(super) enum Place {
     Slot(Value),
     Property { name: String, receiver: Value },
     Array { array: Value, index: Value },
@@ -16,7 +18,7 @@ impl FunctionLowerer<'_> {
         match statement {
             Statement::Return { span, value } => {
                 let value = if let Some(value) = value {
-                    let Some(value) = self.expr(value) else {
+                    let Some(value) = self.expr(*value) else {
                         return;
                     };
                     value
@@ -28,7 +30,7 @@ impl FunctionLowerer<'_> {
             Statement::Variable { declaration, value } => {
                 if let Some(slot) =
                     self.slot(&declaration.symbol, &declaration.ty, declaration.span)
-                    && let Some(value) = value.as_ref().and_then(|value| self.expr(value))
+                    && let Some(value) = value.as_ref().and_then(|value| self.expr(*value))
                 {
                     self.emit(Op::Assign(Value::Identifier(slot), value), declaration.span);
                 }
@@ -37,10 +39,10 @@ impl FunctionLowerer<'_> {
                 span,
                 target,
                 value,
-                operator,
-            } => self.assignment(*span, target, value, operator),
+                compound,
+            } => self.assignment(*span, &self.body[*target], *value, *compound),
             Statement::Expression(value) => {
-                let _ = self.expr(value);
+                let _ = self.expr(*value);
             },
             Statement::If {
                 span,
@@ -55,24 +57,24 @@ impl FunctionLowerer<'_> {
                 branches.extend(else_if.iter().map(|(test, body)| (test, body)));
                 for (test, body) in branches {
                     let next = self.label();
-                    if let Some(value) = self.expr(test) {
+                    if let Some(value) = self.expr(*test) {
                         self.emit(
                             Op::JumpIf {
                                 when_true: false,
                                 condition: value,
                                 target: next,
                             },
-                            test.span,
+                            self.body[*test].span,
                         );
                     }
                     for stmt in body {
-                        self.statement(stmt);
+                        self.statement(&self.body[*stmt]);
                     }
                     self.emit(Op::Jump(end), *span);
                     self.emit(Op::Label(next), *span);
                 }
                 for stmt in else_branch {
-                    self.statement(stmt);
+                    self.statement(&self.body[*stmt]);
                 }
                 self.emit(Op::Label(end), *span);
             },
@@ -84,18 +86,18 @@ impl FunctionLowerer<'_> {
                 let start = self.label();
                 let end = self.label();
                 self.emit(Op::Label(start), *span);
-                if let Some(value) = self.expr(condition) {
+                if let Some(value) = self.expr(*condition) {
                     self.emit(
                         Op::JumpIf {
                             when_true: false,
                             condition: value,
                             target: end,
                         },
-                        condition.span,
+                        self.body[*condition].span,
                     );
                 }
                 for stmt in body {
-                    self.statement(stmt);
+                    self.statement(&self.body[*stmt]);
                 }
                 self.emit(Op::Jump(start), *span);
                 self.emit(Op::Label(end), *span);
@@ -112,10 +114,10 @@ impl FunctionLowerer<'_> {
         &mut self,
         span: SourceSpan,
         target: &ExpressionFact,
-        value: &ExpressionFact,
-        operator: &str,
+        value: ExprId,
+        compound: Option<BinaryOperator>,
     ) {
-        let place = self.assignment_place(target, span);
+        let place = self.evaluate_place(target, true);
         let Some(place) = place else {
             self.issue(
                 "lowering.invalid-target",
@@ -124,7 +126,7 @@ impl FunctionLowerer<'_> {
             );
             return;
         };
-        let prior = if operator == "=" {
+        let prior = if compound.is_none() {
             None
         } else {
             let Some(read) = self
@@ -138,15 +140,7 @@ impl FunctionLowerer<'_> {
         let Some(mut result) = self.expr(value) else {
             return;
         };
-        if let Some(prior) = prior {
-            let operator = operator.trim_end_matches('=');
-            if target.ty == Type::Float && value.ty == Type::Int {
-                let Some(converted) = self.temp(&Type::Float, value.span) else {
-                    return;
-                };
-                self.emit(Op::Cast(converted.clone(), result), value.span);
-                result = converted;
-            }
+        if let (Some(prior), Some(operator)) = (prior, compound) {
             let Some(dest) = self.temp(&target.ty, target.span) else {
                 return;
             };
@@ -171,7 +165,7 @@ impl FunctionLowerer<'_> {
             } else {
                 self.issue(
                     "target.compound-operator",
-                    format!("unsupported compound operator {operator}"),
+                    format!("unsupported compound operator {operator:?}"),
                     span,
                 );
                 return;
@@ -198,97 +192,63 @@ impl FunctionLowerer<'_> {
         }
     }
 
-    /// Evaluate a writable receiver and index once, before the assignment value.
-    fn assignment_place(&mut self, target: &ExpressionFact, span: SourceSpan) -> Option<Place> {
-        // Destination components are evaluated before the right side, once each.
-
-        match &target.kind {
-            ExpressionKind::Reference(_) => {
-                let Some(binding) = &target.binding else {
-                    self.issue(
-                        "lowering.unbound-target",
-                        "assignment target is unbound",
-                        span,
-                    );
-                    return None;
+    /// Evaluate each address component once, before later effects can change it.
+    pub(super) fn evaluate_place(
+        &mut self,
+        target: &ExpressionFact,
+        writing: bool,
+    ) -> Option<Place> {
+        let ExpressionKind::Place(place) = &target.kind else {
+            return None;
+        };
+        let span = target.span;
+        if let BoundPlace::Element { array, index } = place {
+            let array = self.captured_expr(*array)?;
+            let index = if writing {
+                self.captured_expr(*index)?
+            } else {
+                self.expr(*index)?
+            };
+            return Some(Place::Array { array, index });
+        }
+        let binding = target.binding.as_ref()?;
+        match place {
+            BoundPlace::Frame => self
+                .slot(&binding.symbol, &target.ty, span)
+                .map(|name| Place::Slot(Value::Identifier(name))),
+            BoundPlace::Field => Some(Place::Slot(Value::Identifier(
+                super::member_name(&binding.symbol)?.to_owned(),
+            ))),
+            BoundPlace::AutoProperty { read_only: false } => {
+                let name = super::member_name(&binding.symbol)?;
+                Some(Place::Slot(Value::Identifier(format!("::{name}_var"))))
+            },
+            BoundPlace::AutoProperty { read_only: true } if !writing => {
+                let member = self.layout.constants.get(&binding.symbol)?;
+                let value = literal(member.initial_literal.as_deref()?, &member.ty)?;
+                Some(Place::Slot(value))
+            },
+            BoundPlace::Property { receiver } => {
+                let receiver = match receiver {
+                    Some(id) if writing => self.captured_expr(*id)?,
+                    Some(id) => self.expr(*id)?,
+                    None => Value::Identifier("self".into()),
                 };
-                match &binding.symbol {
-                    Symbol::Local { .. } | Symbol::Parameter { .. } => self
-                        .slot(&binding.symbol, &target.ty, span)
-                        .map(|name| Place::Slot(Value::Identifier(name))),
-                    Symbol::Member { name, .. } => {
-                        match find_member(self.source, &binding.symbol).map(|member| &member.kind) {
-                            Some(MemberKind::Property {
-                                read_only: true, ..
-                            }) => {
-                                self.issue(
-                                    "lowering.read-only-property",
-                                    "read-only property cannot be assigned",
-                                    span,
-                                );
-                                None
-                            },
-                            Some(MemberKind::Property {
-                                auto: true,
-                                read_only: false,
-                            }) if self
-                                .source
-                                .members
-                                .iter()
-                                .any(|item| item.symbol == binding.symbol) =>
-                            {
-                                Some(Place::Slot(Value::Identifier(format!("::{name}_var"))))
-                            },
-                            Some(MemberKind::Property { .. }) => Some(Place::Property {
-                                name: name.clone(),
-                                receiver: Value::Identifier("self".into()),
-                            }),
-                            _ => Some(Place::Slot(Value::Identifier(name.clone()))),
-                        }
-                    },
-                    _ => None,
-                }
-            },
-            ExpressionKind::Member { owner, name } if !matches!(owner.ty, Type::Array(_)) => {
-                let own_receiver = matches!(&owner.kind, ExpressionKind::Reference(reference) if reference.text.eq_ignore_ascii_case("self") || reference.text.eq_ignore_ascii_case("parent"));
-                if let Some(member) = target
-                    .binding
-                    .as_ref()
-                    .and_then(|binding| find_member(self.source, &binding.symbol))
-                    && matches!(member.kind, MemberKind::Variable)
-                {
-                    if !own_receiver {
-                        self.issue(
-                            "target.foreign-variable",
-                            "script variable cannot be assigned through another instance",
-                            target.span,
-                        );
-                        return None;
-                    }
-                    Some(Place::Slot(Value::Identifier(name.text.clone())))
-                } else {
-                    let value = self.expr(owner)?;
-                    Some(Place::Property {
-                        name: name.text.clone(),
-                        receiver: self.capture(value, &owner.ty, owner.span)?,
-                    })
-                }
-            },
-            ExpressionKind::Index { owner, index } => {
-                let array = self.expr(owner)?;
-                let array = self.capture(array, &owner.ty, owner.span)?;
-                let index_value = self.expr(index)?;
-                let index_value = self.capture(index_value, &Type::Int, index.span)?;
-                Some(Place::Array {
-                    array,
-                    index: index_value,
+                Some(Place::Property {
+                    name: super::member_name(&binding.symbol)?.to_owned(),
+                    receiver,
                 })
             },
-            _ => None,
+            BoundPlace::Element { .. } | BoundPlace::AutoProperty { read_only: true } => None,
         }
     }
 
-    fn read_place(&mut self, place: &Place, ty: &Type, span: SourceSpan) -> Option<Value> {
+    pub(super) fn read_place(
+        &mut self,
+        place: &Place,
+        ty: &Type,
+        span: SourceSpan,
+    ) -> Option<Value> {
         Some(match place {
             Place::Slot(value) => value.clone(),
             Place::Property { name, receiver } => {

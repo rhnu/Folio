@@ -10,6 +10,7 @@ fn cancellation_during_cold_reference_build_does_not_publish_partial_counts() {
     let second = "Scriptname Second\nFirst Property Owner Auto\nFunction Use()\n Owner.Count = 2\nEndFunction\n";
     let view = project(&[("First", first), ("Second", second)]);
     let count = Symbol::Member {
+        namespace: folio_hir::MemberNamespace::Property,
         script: "first".into(),
         name: "COUNT".into(),
     };
@@ -33,6 +34,7 @@ fn each_new_snapshot_counts_only_its_own_inputs() {
     let before = project(&[("Example", old)]);
     let after = project(&[("Example", edited)]);
     let count = Symbol::Member {
+        namespace: folio_hir::MemberNamespace::Property,
         script: "Example".into(),
         name: "Count".into(),
     };
@@ -85,6 +87,7 @@ fn cancelled_hierarchy_build_can_retry_and_preserves_transitive_overrides() {
         2
     );
     let target = Symbol::Member {
+        namespace: folio_hir::MemberNamespace::Callable,
         script: "bAsE".into(),
         name: "wOrK".into(),
     };
@@ -169,11 +172,13 @@ fn hierarchy_uses_the_selected_whole_script_and_root_source_precedence() {
         crate::implementation_symbols(
             &view,
             &Symbol::Member {
+                namespace: folio_hir::MemberNamespace::Callable,
                 script: "Base".into(),
                 name: "Work".into()
             }
         ),
         vec![Symbol::Member {
+            namespace: folio_hir::MemberNamespace::Callable,
             script: "Child".into(),
             name: "work".into()
         }]

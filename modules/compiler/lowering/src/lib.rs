@@ -83,15 +83,6 @@ fn member_name(symbol: &Symbol) -> Option<&str> {
     }
 }
 
-fn find_member<'a>(source: &'a folio_hir::Script, symbol: &Symbol) -> Option<&'a MemberFact> {
-    source
-        .members
-        .iter()
-        .chain(&source.external_members)
-        .chain(&source.referenced_members)
-        .find(|member| &member.symbol == symbol)
-}
-
 /// Legalize one source script using the project's stable custom flag bit allocation.
 ///
 /// # Errors
@@ -185,7 +176,6 @@ pub fn lower_script(
     validate_function_shapes(source, &mut errors);
     lower_members(source, user_flags, &mut script, &mut errors);
     lower_bodies(source, target, user_flags, &mut script, &mut errors);
-    lower_native_members(source, user_flags, &mut script, &mut errors);
     if let Err(issues) = folio_mir::validate(&script) {
         errors.extend(issues.iter().map(mir_diagnostic));
     }
@@ -229,7 +219,7 @@ fn external_slots(source: &folio_hir::Script, errors: &mut Vec<Diagnostic>) -> V
         .iter()
         .filter(|member| matches!(member.kind, MemberKind::Variable))
         .filter_map(|member| {
-            if let Symbol::Member { script, name } = &member.symbol
+            if let Symbol::Member { script, name, .. } = &member.symbol
                 && let Some(ty) = type_name(&member.ty)
             {
                 Some(ExternalSlot {
@@ -250,22 +240,19 @@ fn external_slots(source: &folio_hir::Script, errors: &mut Vec<Diagnostic>) -> V
 }
 
 mod script;
-use script::{lower_bodies, lower_members, lower_native_members};
+use script::{lower_bodies, lower_members};
 
 fn validate_function_shapes(source: &folio_hir::Script, errors: &mut Vec<Diagnostic>) {
-    let functions = source
-        .members
-        .iter()
-        .chain(&source.external_members)
-        .filter_map(|member| match member.kind {
-            MemberKind::Function { global, .. }
-                if !matches!(member.symbol, Symbol::PropertyAccessor { .. }) =>
-            {
-                Some((member, global))
-            },
-            _ => None,
-        })
-        .collect::<Vec<_>>();
+    // An instance name has one signature across all states and its ancestor chain.
+    let mut functions = HashMap::new();
+    for member in source.external_members.iter().chain(&source.members) {
+        if matches!(member.kind, MemberKind::Function { global: false, .. })
+            && !matches!(member.symbol, Symbol::PropertyAccessor { .. })
+            && let Some(name) = member_name(&member.symbol)
+        {
+            functions.entry(name.to_lowercase()).or_insert(member);
+        }
+    }
     for member in &source.members {
         let MemberKind::Function { event, global, .. } = member.kind else {
             continue;
@@ -285,48 +272,23 @@ fn validate_function_shapes(source: &folio_hir::Script, errors: &mut Vec<Diagnos
                 member.span,
             ));
         }
-        for &(other, other_global) in &functions {
-            if member.symbol == other.symbol
-                || !member_name(&other.symbol)
-                    .is_some_and(|other_name| other_name.eq_ignore_ascii_case(name))
-            {
-                continue;
-            }
-            // Only instance functions participate in state dispatch.
-            if global || other_global {
-                continue;
-            }
-            let same_script = match (&member.symbol, &other.symbol) {
-                (
-                    Symbol::Member { script: left, .. } | Symbol::StateMember { script: left, .. },
-                    Symbol::Member { script: right, .. }
-                    | Symbol::StateMember { script: right, .. },
-                ) => left.eq_ignore_ascii_case(right),
-                _ => false,
-            };
-            if same_script
-                && matches!(
-                    (&member.symbol, &other.symbol),
-                    (Symbol::Member { .. }, Symbol::Member { .. })
-                )
-            {
-                continue;
-            }
-            if !member.ty.same_type(&other.ty)
+        if !global
+            && let Some(other) = functions.get(&name.to_lowercase())
+            && member.symbol != other.symbol
+            && (event != matches!(other.kind, MemberKind::Function { event: true, .. })
+                || !member.ty.same_type(&other.ty)
                 || member.parameters.len() != other.parameters.len()
                 || member
                     .parameters
                     .iter()
                     .zip(&other.parameters)
-                    .any(|(left, right)| !left.ty.same_type(&right.ty))
-            {
-                errors.push(reject(
-                    "target.override-signature",
-                    format!("{name} does not match another state or inherited signature"),
-                    member.span,
-                ));
-                break;
-            }
+                    .any(|(left, right)| !left.ty.same_type(&right.ty)))
+        {
+            errors.push(reject(
+                "target.override-signature",
+                format!("{name} does not match another state or inherited signature"),
+                member.span,
+            ));
         }
     }
 }

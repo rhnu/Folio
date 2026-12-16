@@ -6,7 +6,7 @@ use folio_format_declarations::decode;
 use folio_hir::{ExpressionKind, Statement, Symbol, Type};
 use folio_source::FileId;
 
-use super::source;
+use super::{calls, source};
 
 fn declarations() -> folio_format_declarations::DeclarationBundle {
     decode(br#"{"format":"folio-declarations","schema":2,"profile":"papyrus-skyrim","origin":{"source":"fixture"},"scripts":[{"name":"Quest","members":[{"name":"Start","kind":"function","return_type":"Bool"}]},{"name":"Actor","members":[{"name":"GetLevel","kind":"function","return_type":"Int"}]},{"name":"Debug","members":[{"name":"Notification","kind":"function","parameters":[{"name":"message","ty":"String"}],"global":true}]}]}"#).expect("synthetic test input is valid")
@@ -81,7 +81,7 @@ fn binds_inheritance_external_calls_and_local_definition() {
         level_definition
     );
     let script = view.hir(FileId(1)).expect("synthetic test input is valid");
-    assert_eq!(script.calls.len(), 3);
+    assert_eq!(calls(&script).count(), 3);
 }
 
 #[test]
@@ -159,18 +159,20 @@ fn persisted_parameter_defaults_are_checked_individually() {
         assert_eq!(unknown.len(), 1, "{unknown:?}");
         assert_eq!(unknown[0].code, "semantic.default-unavailable");
         let script = view.hir(FileId(90)).expect("synthetic test input is valid");
-        let Statement::Expression(call) = &script.bodies[0].statements[0] else {
+        let body = &script.bodies[0];
+        let Statement::Expression(call) = body[body.entry[0]] else {
             panic!("expected call");
         };
         let ExpressionKind::Call {
-            argument_ordinals,
+            arguments,
             parameter_defaults,
             ..
-        } = &call.kind
+        } = &body[call].kind
         else {
             panic!("expected call");
         };
-        assert_eq!(argument_ordinals, &[2]);
+        assert_eq!(arguments.len(), 1);
+        assert_eq!(arguments[0].parameter, Some(2));
         assert_eq!(
             parameter_defaults,
             &[
@@ -201,26 +203,16 @@ fn compiler_state_intrinsics_take_precedence_over_conflicting_declarations_signa
         view.diagnostics(FileId(12))
     );
     let script = view.hir(FileId(12)).expect("synthetic test input is valid");
-    assert_eq!(script.calls.len(), 5);
-    assert!(script.calls.iter().all(|call| {
-            matches!(&call.target, Some(Symbol::Intrinsic { name }) if name.eq_ignore_ascii_case("GetState") || name.eq_ignore_ascii_case("GotoState"))
-        }));
+    let calls = calls(&script).collect::<Vec<_>>();
+    assert_eq!(calls.len(), 5);
+    assert!(calls.iter().all(|(target, _)| {
+        matches!(target, Symbol::Intrinsic { name } if name.eq_ignore_ascii_case("GetState") || name.eq_ignore_ascii_case("GotoState"))
+    }));
     assert_eq!(
-        script
-            .calls
-            .iter()
-            .filter(|call| call.result == Type::String)
-            .count(),
+        calls.iter().filter(|(_, ty)| **ty == Type::String).count(),
         3
     );
-    assert_eq!(
-        script
-            .calls
-            .iter()
-            .filter(|call| call.result == Type::Void)
-            .count(),
-        2
-    );
+    assert_eq!(calls.iter().filter(|(_, ty)| **ty == Type::Void).count(), 2);
 }
 
 #[test]

@@ -128,6 +128,7 @@ pub struct AnalysisHost {
     user_flags: Arc<Vec<folio_profiles::UserFlag>>,
     fill_missing_arguments: bool,
     view: OnceLock<AnalysisView>,
+    previous: Option<Arc<cache::SingleFlight<semantic::Analysis>>>,
 }
 
 impl AnalysisHost {
@@ -145,6 +146,7 @@ impl AnalysisHost {
         self.external_declarations = Arc::new(semantic::ExternalDeclarations::new(bundles));
         self.generation += 1;
         self.view.take();
+        self.previous = None;
     }
 
     /// Replaces available project-defined flags; source references remain explicit.
@@ -156,6 +158,7 @@ impl AnalysisHost {
         self.user_flags = Arc::new(flags);
         self.generation += 1;
         self.view.take();
+        self.previous = None;
     }
 
     /// Updates the project call policy used by all later analysis views.
@@ -165,6 +168,7 @@ impl AnalysisHost {
             self.fill_missing_arguments = enabled;
             self.generation += 1;
             self.view.take();
+            self.previous = None;
         }
     }
 
@@ -262,7 +266,12 @@ impl AnalysisHost {
             self.last_revisions.insert(file, revision);
         }
         self.generation += 1;
-        self.view.take();
+        if let Some(old) = self.view.take()
+            && old.semantic.get().is_some()
+        {
+            // Keep at most one completed result. SingleFlight owns no source views.
+            self.previous = Some(old.semantic);
+        }
         tracing::info!(
             generation = self.generation,
             files = self.active.len(),
@@ -306,6 +315,7 @@ impl AnalysisHost {
             user_flags: Arc::clone(&self.user_flags),
             fill_missing_arguments: self.fill_missing_arguments,
             semantic: Arc::new(cache::SingleFlight::default()),
+            previous: self.previous.clone(),
         }
     }
 }
@@ -328,6 +338,7 @@ pub struct AnalysisView {
     user_flags: Arc<Vec<folio_profiles::UserFlag>>,
     fill_missing_arguments: bool,
     semantic: Arc<cache::SingleFlight<semantic::Analysis>>,
+    previous: Option<Arc<cache::SingleFlight<semantic::Analysis>>>,
 }
 
 impl AnalysisView {
@@ -445,7 +456,7 @@ impl AnalysisView {
             .file(file)?
             .script
             .expression_at(offset)
-            .map(|fact| fact.ty.clone())
+            .map(|(_, fact)| fact.ty.clone())
     }
 
     /// Finds a source definition for a bound name; external declarations have no local span.
@@ -453,9 +464,8 @@ impl AnalysisView {
         let analysis = self.semantic();
         let script = &analysis.file(file)?.script;
         script
-            .expressions
-            .iter()
-            .filter_map(|fact| fact.binding.as_ref())
+            .expressions()
+            .filter_map(|(_, fact)| fact.binding.as_ref())
             .find(|binding| {
                 binding.name.span.range.start <= offset && offset < binding.name.span.range.end
             })

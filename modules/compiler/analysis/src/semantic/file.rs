@@ -1,8 +1,9 @@
 //! Validation and typed body extraction for one source file.
+use folio_hir::{BodyNodes, MemberId, MemberKind};
+
 use super::{
-    AnalysisCancelled, AnalysisView, BTreeMap, Body, Declaration, FileAnalysis, FileId, MemberInfo,
-    MemberKind, ParameterDefault, PropertyForm, Scope, ScriptInfo, SourceSpan, Symbol, SyntaxKind,
-    SyntaxNode, Type, World, diagnostic, enclosing_name, key, lookup_member, span,
+    AnalysisCancelled, AnalysisView, BTreeMap, Body, Declaration, FileAnalysis, FileId, Scope,
+    SourceSpan, Symbol, SyntaxKind, SyntaxNode, World, diagnostic, key,
 };
 
 pub(super) fn analyze_file(
@@ -30,66 +31,57 @@ pub(super) fn analyze_file(
         }
     }
     let imports = collect_imports(view, world, file, result, cancelled)?;
-    for node in root.descendants().filter(|node| {
-        matches!(
-            node.kind(),
-            SyntaxKind::FunctionDecl | SyntaxKind::EventDecl
-        )
-    }) {
+    // The declaration pass owns the signature and parameter spans, including accessors.
+    for (index, member) in result.script.members.iter().enumerate() {
+        let MemberKind::Function { global, .. } = member.kind else {
+            continue;
+        };
         if cancelled() {
             return Err(AnalysisCancelled);
         }
-        let Some(name) = callable_name(&node) else {
+        let Some(node) = root
+            .token_at_offset(
+                rowan::TextSize::try_from(member.span.range.start)
+                    .expect("CST offsets fit TextSize"),
+            )
+            .right_biased()
+            .and_then(|token| {
+                token.parent_ancestors().find(|node| {
+                    matches!(
+                        node.kind(),
+                        SyntaxKind::FunctionDecl | SyntaxKind::EventDecl
+                    )
+                })
+            })
+        else {
+            result.diagnostics.push(diagnostic(
+                "semantic.missing-body",
+                "callable declaration has no syntax node",
+                member.span,
+            ));
             continue;
-        };
-        let state = enclosing_name(&node, SyntaxKind::StateDecl, "state");
-        let property = enclosing_name(&node, SyntaxKind::PropertyDecl, "property");
-        let member = if let Some(property) = &property {
-            Some(accessor_member(script, file, &node, &name, property))
-        } else if let Some(state) = &state {
-            script
-                .states
-                .get(&key(state))
-                .and_then(|members| members.get(&key(&name)))
-                .cloned()
-        } else {
-            lookup_member(world, &script.name, &name).map(|(_, member)| member.clone())
-        };
-        let Some(member) = member else { continue };
-        let symbol = if let Some(property) = property {
-            Symbol::PropertyAccessor {
-                script: script.name.clone(),
-                property,
-                name,
-            }
-        } else if let Some(state) = &state {
-            Symbol::StateMember {
-                script: script.name.clone(),
-                state: state.clone(),
-                name,
-            }
-        } else {
-            Symbol::Member {
-                script: script.name.clone(),
-                name,
-            }
         };
         let mut scope = Scope {
             world,
             file,
             script,
-            member: &member,
-            callable: symbol.clone(),
-            state,
+            member,
+            global,
+            state: match &member.symbol {
+                Symbol::StateMember { state, .. } => Some(state.clone()),
+                _ => None,
+            },
             imports: &imports,
             locals: BTreeMap::new(),
-            parameters: Vec::new(),
-            result,
+            declared: Vec::new(),
+            nodes: BodyNodes::default(),
+            declarations: &mut result.script.declarations,
+            diagnostics: &mut result.diagnostics,
             fill_missing_arguments: view.fill_missing_arguments,
             cancelled,
             interrupted: false,
         };
-        scope.collect_parameters(&node);
+        scope.collect_parameters();
         let statements = node
             .children()
             .find(|child| child.kind() == SyntaxKind::Block)
@@ -97,11 +89,10 @@ pub(super) fn analyze_file(
         if scope.interrupted || cancelled() {
             return Err(AnalysisCancelled);
         }
-        scope.result.script.bodies.push(Body {
-            symbol,
-            return_type: member.ty.clone(),
-            parameters: scope.parameters,
-            statements,
+        result.script.bodies.push(Body {
+            member: MemberId(index),
+            nodes: scope.nodes,
+            entry: statements,
         });
     }
     Ok(())
@@ -138,55 +129,6 @@ fn collect_imports(
         }
     }
     Ok(imports)
-}
-
-/// Property accessors use the property type and their explicit parameter declarations.
-fn accessor_member(
-    script: &ScriptInfo,
-    file: FileId,
-    node: &SyntaxNode,
-    name: &str,
-    property: &str,
-) -> MemberInfo {
-    let property_type = script
-        .members
-        .get(&key(property))
-        .map_or(Type::Error, |member| member.ty.clone());
-    let ty = if name.eq_ignore_ascii_case("get") {
-        property_type
-    } else {
-        Type::Void
-    };
-    let actual = folio_papyrus::FunctionAst::cast(node.clone());
-    let parameters: Vec<(String, Type, ParameterDefault)> = actual.map_or_default(|ast| {
-        ast.parameters()
-            .into_iter()
-            .map(|parameter| {
-                (
-                    parameter.name,
-                    Type::from_spelling(&parameter.ty, script.dialect),
-                    parameter
-                        .default
-                        .clone()
-                        .map_or(ParameterDefault::Required, ParameterDefault::Literal),
-                )
-            })
-            .collect()
-    });
-    MemberInfo {
-        name: name.to_owned(),
-        ty,
-        kind: MemberKind::Function,
-        parameters,
-        global: false,
-        property: PropertyForm {
-            auto: false,
-            read_only: false,
-        },
-        readable: true,
-        writable: true,
-        definition: Some(span(file, node)),
-    }
 }
 
 pub(super) fn callable_name(node: &SyntaxNode) -> Option<String> {

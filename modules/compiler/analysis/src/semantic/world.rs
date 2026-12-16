@@ -16,46 +16,10 @@ pub(super) fn script_from_external(
             .map(|member| (key(&member.name), member_from_external(member, dialect)))
             .collect::<BTreeMap<_, _>>()
     };
-    let mut members = BTreeMap::new();
-    let mut callable_overloads = BTreeMap::new();
+    let mut members = super::MemberTable::default();
     for item in &external.members {
-        if item.kind() == MemberKind::Variable {
-            continue;
-        }
-        let name = key(&item.name);
-        let info = member_from_external(item, dialect);
-        match (
-            members.get(&name).map(|prior: &MemberInfo| prior.kind),
-            item.kind(),
-        ) {
-            (
-                Some(MemberKind::Property),
-                MemberKind::Function | MemberKind::Event | MemberKind::UnknownCallable,
-            ) => {
-                callable_overloads.insert(name, info);
-            },
-            (
-                Some(MemberKind::Function | MemberKind::Event | MemberKind::UnknownCallable),
-                MemberKind::Property,
-            ) => {
-                callable_overloads.insert(
-                    name.clone(),
-                    members
-                        .insert(name, info)
-                        .expect("matched existing callable is replaced by the property"),
-                );
-            },
-            _ => {
-                members.insert(name, info);
-            },
-        }
+        members.insert(key(&item.name), member_from_external(item, dialect));
     }
-    let variables = external
-        .members
-        .iter()
-        .filter(|item| item.kind() == MemberKind::Variable)
-        .map(|item| (key(&item.name), member_from_external(item, dialect)))
-        .collect();
     let states = external
         .states
         .iter()
@@ -67,8 +31,6 @@ pub(super) fn script_from_external(
         parent: external.parent.clone(),
         definition: None,
         members,
-        variables,
-        callable_overloads,
         states,
     }
 }
@@ -120,12 +82,21 @@ fn member_from_external(
             })
             .collect(),
         global: member.is_global(),
-        property: PropertyForm {
-            auto: member.is_auto(),
-            read_only: member.is_read_only(),
+        native: member.is_native(),
+        property: if member.kind() != MemberKind::Property {
+            PropertyForm::NotProperty
+        } else if member.is_auto() {
+            if member.is_read_only() {
+                PropertyForm::AutoReadOnly
+            } else {
+                PropertyForm::Auto
+            }
+        } else {
+            PropertyForm::Manual {
+                readable: member.is_readable(),
+                writable: member.is_writable(),
+            }
         },
-        readable: member.kind() != MemberKind::Property || member.is_readable(),
-        writable: member.kind() != MemberKind::Property || member.is_writable(),
         definition: None,
     }
 }
@@ -214,14 +185,38 @@ pub(super) fn member_from_source(
         kind,
         parameters,
         global,
-        property: PropertyForm {
-            auto: matches!(declaration, Declaration::Property { flags, .. } if flags.iter().any(|flag| flag == "auto" || flag == "autoreadonly")),
-            read_only: matches!(declaration, Declaration::Property { flags, .. } if flags.iter().any(|flag| flag == "autoreadonly")),
-        },
-        readable: !matches!(declaration, Declaration::Property { flags, .. } if !flags.iter().any(|flag| flag == "auto" || flag == "autoreadonly") && !node.descendants().any(|child| super::file::callable_name(&child).is_some_and(|name| name.eq_ignore_ascii_case("get")))),
-        writable: !matches!(declaration, Declaration::Property { flags, .. } if flags.iter().any(|flag| flag == "autoreadonly") || (!flags.iter().any(|flag| flag == "auto") && !node.descendants().any(|child| super::file::callable_name(&child).is_some_and(|name| name.eq_ignore_ascii_case("set"))))),
+        native: matches!(declaration, Declaration::Function{modifiers,..} | Declaration::Event{modifiers,..}
+            if modifiers.iter().any(|flag|flag.eq_ignore_ascii_case("native"))),
+        property: source_property(node, declaration),
         definition,
     })
+}
+
+fn source_property(node: &SyntaxNode, declaration: &Declaration) -> PropertyForm {
+    match declaration {
+        Declaration::Property { flags, .. } if flags.iter().any(|flag| flag == "autoreadonly") => {
+            PropertyForm::AutoReadOnly
+        },
+        Declaration::Property { flags, .. } if flags.iter().any(|flag| flag == "auto") => {
+            PropertyForm::Auto
+        },
+        Declaration::Property { .. } => {
+            let mut readable = false;
+            let mut writable = false;
+            for name in node
+                .children()
+                .filter(|child| child.kind() == SyntaxKind::Block)
+                .flat_map(|block| block.children())
+                .filter(|child| child.kind() == SyntaxKind::FunctionDecl)
+                .filter_map(|child| super::file::callable_name(&child))
+            {
+                readable |= name.eq_ignore_ascii_case("get");
+                writable |= name.eq_ignore_ascii_case("set");
+            }
+            PropertyForm::Manual { readable, writable }
+        },
+        _ => PropertyForm::NotProperty,
+    }
 }
 
 pub(super) fn validate_world(
@@ -346,8 +341,6 @@ fn validate_external_api(world: &World, script: &ScriptInfo, diagnostics: &mut V
     for member in script
         .members
         .values()
-        .chain(script.variables.values())
-        .chain(script.callable_overloads.values())
         .chain(script.states.values().flat_map(|members| members.values()))
     {
         for ty in std::iter::once(&member.ty).chain(member.parameters.iter().map(|(_, ty, _)| ty)) {
@@ -370,8 +363,6 @@ pub(super) fn validate_external_defaults(script: &ScriptInfo, diagnostics: &mut 
     for member in script
         .members
         .values()
-        .chain(script.variables.values())
-        .chain(script.callable_overloads.values())
         .chain(script.states.values().flat_map(|members| members.values()))
     {
         for (name, ty, default) in &member.parameters {
@@ -395,12 +386,10 @@ fn validate_source_contracts(world: &World, script: &ScriptInfo, result: &mut Fi
         .values()
         .filter(|member| member.kind == MemberKind::Property)
     {
-        if script
-            .parent
-            .as_ref()
-            .and_then(|parent| lookup_member(world, parent, &member.name))
-            .is_some_and(|(_, inherited)| inherited.kind == MemberKind::Property)
-        {
+        if script.parent.as_ref().is_some_and(|parent| {
+            lineage(world, parent)
+                .any(|owner| owner.members.properties.contains_key(&key(&member.name)))
+        }) {
             result.diagnostics.push(diagnostic(
                 "semantic.property-override",
                 "inherited properties cannot be redefined",
@@ -534,10 +523,7 @@ pub(super) fn lookup_member<'a>(
 ) -> Option<(&'a ScriptInfo, &'a MemberInfo)> {
     let name = key(name);
     lineage(world, script).find_map(|owner| {
-        let member = owner
-            .variables
-            .get(&name)
-            .or_else(|| owner.members.get(&name))?;
+        let member = owner.members.get(&name)?;
         Some((owner, member))
     })
 }
@@ -558,15 +544,11 @@ fn callable_members<'a>(
 ) -> impl Iterator<Item = (&'a ScriptInfo, &'a MemberInfo)> {
     let member_key = key(name);
     lineage(world, script).filter_map(move |owner| {
-        let member = owner
-            .callable_overloads
+        owner
+            .members
+            .callables
             .get(&member_key)
-            .or_else(|| owner.members.get(&member_key))?;
-        matches!(
-            member.kind,
-            MemberKind::Function | MemberKind::Event | MemberKind::UnknownCallable
-        )
-        .then_some((owner, member))
+            .map(|member| (owner, member))
     })
 }
 

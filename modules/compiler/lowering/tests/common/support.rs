@@ -1,140 +1,30 @@
 //! Synthetic HIR inputs and an independent minimal MIR evaluator.
 use std::collections::BTreeMap;
 
-use folio_hir::{
-    Binding, Body, ExpressionFact, ExpressionKind, MemberFact, MemberKind, NameRef, ParameterFact,
-    Statement, Symbol, Type,
-};
+use folio_hir::{MemberFact, MemberKind, MemberNamespace, ParameterDefault, ParameterFact, Type};
 use folio_lowering::lower_script;
 use folio_mir::{BinaryOp, Op, Script, UnaryOp, Value};
 use folio_profiles::TargetProfile;
-use folio_source::{FileId, SourceSpan, TextRange};
 
-pub(super) fn at() -> SourceSpan {
-    SourceSpan {
-        file: FileId(4),
-        range: TextRange { start: 12, end: 18 },
-    }
-}
+use super::hir::{at, callable, symbol};
 
-pub(super) fn symbol(name: &str) -> Symbol {
-    Symbol::Member {
-        script: "Probe".into(),
-        name: name.into(),
-    }
-}
-
-pub(super) fn name(text: &str) -> NameRef {
-    NameRef {
-        text: text.into(),
-        span: at(),
-    }
-}
-
-pub(super) fn expression(ty: Type, kind: ExpressionKind) -> ExpressionFact {
-    ExpressionFact {
-        span: at(),
-        ty,
-        binding: None,
-        conversion: None,
-        kind,
-    }
-}
-
-pub(super) fn integer(value: i32) -> ExpressionFact {
-    expression(Type::Int, ExpressionKind::Literal(value.to_string()))
-}
-
-pub(super) fn boolean(value: bool) -> ExpressionFact {
-    expression(Type::Bool, ExpressionKind::Literal(value.to_string()))
-}
-
-pub(super) fn reference(text: &str, ty: Type) -> ExpressionFact {
-    let mut result = expression(ty, ExpressionKind::Reference(name(text)));
-    result.binding = Some(Binding {
-        name: name(text),
-        symbol: symbol(text),
-        definition: None,
-    });
-    result
-}
-
-pub(super) fn call(
-    text: &str,
-    ty: Type,
-    arguments: Vec<ExpressionFact>,
-    ordinals: Vec<usize>,
-    defaults: Vec<Option<(Type, String)>>,
-) -> ExpressionFact {
-    expression(
-        ty.clone(),
-        ExpressionKind::Call {
-            callee: Box::new(reference(text, ty)),
-            arguments,
-            argument_ordinals: ordinals,
-            parameter_defaults: defaults,
-            is_global: false,
-        },
-    )
-}
-
-pub(super) fn callable(text: &str, ty: Type, native: bool) -> MemberFact {
-    let parameters = if text == "Combine" {
-        vec![
-            ParameterFact {
-                name: "a".into(),
-                ty: Type::Int,
-                default_literal: None,
-                span: at(),
-            },
-            ParameterFact {
-                name: "b".into(),
-                ty: Type::Int,
-                default_literal: Some("2".into()),
-                span: at(),
-            },
-        ]
-    } else {
-        vec![]
-    };
-    MemberFact {
-        symbol: symbol(text),
-        kind: MemberKind::Function {
-            event: false,
-            global: false,
-            native,
-        },
-        ty,
-        parameters,
-        flags: vec![],
-        initial_literal: None,
-        span: at(),
-    }
-}
-
-pub(super) fn program(statements: Vec<Statement>, return_type: Type) -> folio_hir::Script {
-    folio_hir::Script {
-        name: Some(name("Probe")),
-        members: vec![callable("Use", return_type.clone(), false)],
-        bodies: vec![Body {
-            symbol: symbol("Use"),
-            return_type,
-            parameters: vec![],
-            statements,
-        }],
-        ..Default::default()
-    }
-}
-
-pub(super) fn returns(value: ExpressionFact) -> folio_hir::Script {
-    let ty = value.ty.clone();
-    program(
-        vec![Statement::Return {
+pub(super) fn combine() -> MemberFact {
+    let mut member = callable("Combine", Type::Int, true);
+    member.parameters = vec![
+        ParameterFact {
+            name: "a".into(),
+            ty: Type::Int,
+            default: ParameterDefault::Required,
             span: at(),
-            value: Some(value),
-        }],
-        ty,
-    )
+        },
+        ParameterFact {
+            name: "b".into(),
+            ty: Type::Int,
+            default: ParameterDefault::Literal("2".into()),
+            span: at(),
+        },
+    ];
+    member
 }
 
 pub(super) fn lower(source: &folio_hir::Script) -> Script {
@@ -143,7 +33,7 @@ pub(super) fn lower(source: &folio_hir::Script) -> Script {
 
 pub(super) fn with_field(source: &mut folio_hir::Script) {
     source.members.push(MemberFact {
-        symbol: symbol("x"),
+        symbol: symbol(MemberNamespace::Variable, "x"),
         kind: MemberKind::Variable,
         ty: Type::Int,
         parameters: vec![],

@@ -1,5 +1,7 @@
 use super::*;
 
+mod incremental;
+
 #[test]
 fn unchanged_external_inputs_preserve_generation_and_changes_invalidate_semantics() {
     let mut host = AnalysisHost::new();

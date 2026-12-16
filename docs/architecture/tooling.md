@@ -8,6 +8,8 @@ the same limits and source locations. Only a build retains the resulting MIR
 for PEX generation. Formatting and declaration extraction use the source
 dialect independently of target generation.
 
+Completion, declaration navigation, references and rename share the compiler's namespace-aware symbol keys. Signature help and parameter hints consume bound argument positions and labels from HIR. A recovered argument with no bound position does not consume another argument's parameter. An unavailable PEX default is displayed as `= ?`.
+
 ## CLI and machine output
 
 The CLI keeps command arguments and error classification in `main.rs`. Internal modules separate command coordination (`commands.rs`), text and JSON reports (`reporting.rs`), and project creation (`scaffold.rs`). They use the same shared project services and process logging boundary.

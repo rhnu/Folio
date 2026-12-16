@@ -49,7 +49,8 @@ fn nontrailing_defaults_bind_named_and_positional_calls_by_parameter_slot() {
             );
         }
         let script = view.hir(FileId(0)).unwrap();
-        let calls = &script.bodies[0].statements;
+        let body = &script.bodies[0];
+        let calls = &body.entry;
         assert_eq!(calls.len(), 4);
         for (statement, ordinals, defaults) in [
             (
@@ -61,18 +62,24 @@ fn nontrailing_defaults_bind_named_and_positional_calls_by_parameter_slot() {
             (&calls[2], vec![1, 0], vec![None, None]),
             (&calls[3], vec![0, 1], vec![None, None]),
         ] {
-            let Statement::Expression(call) = statement else {
+            let Statement::Expression(call) = &body[*statement] else {
                 panic!("expected call")
             };
             let ExpressionKind::Call {
-                argument_ordinals,
+                arguments,
                 parameter_defaults,
                 ..
-            } = &call.kind
+            } = &body[*call].kind
             else {
                 panic!("expected call")
             };
-            assert_eq!(argument_ordinals, &ordinals);
+            assert_eq!(
+                arguments
+                    .iter()
+                    .map(|arg| arg.parameter)
+                    .collect::<Option<Vec<_>>>(),
+                Some(ordinals)
+            );
             assert_eq!(parameter_defaults, &defaults);
         }
     }

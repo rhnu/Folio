@@ -127,13 +127,7 @@ pub enum MemberKind {
     UnknownCallable,
 }
 
-/// Members in different namespaces may share the same case-insensitive name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum MemberNamespace {
-    Callable,
-    Property,
-    Variable,
-}
+pub use folio_profiles::MemberNamespace;
 
 impl MemberKind {
     pub const fn namespace(self) -> MemberNamespace {

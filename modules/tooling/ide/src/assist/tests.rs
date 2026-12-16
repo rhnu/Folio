@@ -277,3 +277,64 @@ fn completion_suppresses_token_contents_and_accepts_their_end_boundaries() {
         );
     }
 }
+
+#[test]
+fn property_and_call_completion_select_distinct_declarations() {
+    let text = "ScriptName User\nFunction Use(Api owner)\n owner.Ready = True\n Int result = owner.Ready(2)\nEndFunction\n";
+    let bundle = folio_format_declarations::decode(br#"{
+        "format":"folio-declarations","schema":2,"profile":"papyrus-skyrim","origin":{"source":"test"},
+        "scripts":[{"name":"Api","members":[
+            {"name":"Ready","kind":"property","ty":"Bool","access":{"kind":"auto"}},
+            {"name":"Ready","kind":"function","return_type":"Int","parameters":[{"name":"count","ty":"Int"}]}
+        ]}]
+    }"#).unwrap();
+    let (view, file) = crate::tests::with_declarations(text, vec![bundle]);
+    let at = text.rfind("Ready(").unwrap();
+    let items = completion(&view, file, at + 2, &|| false).unwrap();
+    let matching = items
+        .iter()
+        .filter(|item| item.label == "Ready")
+        .collect::<Vec<_>>();
+    assert_eq!(matching.len(), 2);
+    for (kind, expected) in [(3, "Function Ready"), (10, "Property Ready")] {
+        let selected = matching.iter().find(|item| item.kind == kind).unwrap();
+        assert!(
+            completion_hover(&view, selected)
+                .unwrap()
+                .declaration
+                .contains(expected)
+        );
+    }
+    let help = crate::signature_help(&view, file, at + "Ready(".len()).unwrap();
+    assert_eq!(help.parameters, ["Int count"]);
+    for start in [text.find("Ready").unwrap(), at] {
+        let refs = crate::references(&view, file, start, false);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].range.start, start);
+    }
+}
+
+#[test]
+fn nested_and_reordered_arguments_use_their_own_bound_slots() {
+    let text = "ScriptName Example\nInt Function Inner(Int item) Native\nFunction Outer(Int left, Int right) Native\nFunction Use()\n Outer(right=Inner(1), left=2)\nEndFunction\n";
+    let view = project(&[("Example", text)]);
+    let file = file(&view, "Example");
+    let at = text.find("right=").unwrap();
+    assert_eq!(
+        crate::signature_help(&view, file, at)
+            .unwrap()
+            .active_parameter,
+        1
+    );
+    let hints = inlay_hints(
+        &view,
+        file,
+        TextRange {
+            start: at,
+            end: text.len(),
+        },
+    );
+    assert_eq!(hints.len(), 1);
+    assert_eq!(hints[0].label, "item:");
+    assert_eq!(hints[0].byte, text.find("1)").unwrap());
+}

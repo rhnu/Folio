@@ -239,7 +239,7 @@ impl Server {
                 overlays: self
                     .documents
                     .overlays()
-                    .map(|(path, text)| (path.clone(), Arc::from(text)))
+                    .map(|(path, text)| (path.clone(), Arc::clone(text)))
                     .collect(),
             };
             self.loader

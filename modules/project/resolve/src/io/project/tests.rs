@@ -186,3 +186,39 @@ fn root_edits_share_the_disk_selection_until_membership_changes() {
             .any(|script| script.script == "extra")
     );
 }
+
+#[test]
+fn replacing_buffers_restores_the_original_provider_and_drops_closed_roots() {
+    let mut loaded = project();
+    loaded.root_key = "D:/workspace/folio.toml".into();
+    let disk = loaded.resolve().unwrap();
+    let root = PathBuf::from("D:/workspace/Source/Scripts/Extra.psc");
+    let dependency = PathBuf::from("D:/synthetic/api/External.psc");
+    let edit = Arc::<str>::from("ScriptName External\nInt Function Run(Int n) Native\n");
+    let edited = disk
+        .with_overlays(BTreeMap::from([
+            (root.clone(), Arc::from("ScriptName Extra\n")),
+            (dependency, Arc::clone(&edit)),
+        ]))
+        .unwrap();
+    let root_only = edited
+        .with_overlays(BTreeMap::from([(
+            root,
+            Arc::from("ScriptName Extra Hidden\n"),
+        )]))
+        .unwrap();
+    let closed = root_only.with_overlays(BTreeMap::new()).unwrap();
+
+    assert_eq!(
+        edited.declaration_source("external").unwrap().unwrap().1,
+        edit
+    );
+    assert_eq!(
+        root_only.declaration_source("external").unwrap(),
+        disk.declaration_source("external").unwrap()
+    );
+    assert_eq!(root_only.loaded().dependencies, disk.loaded().dependencies);
+    assert_eq!(root_only.loaded().source_inputs.len(), 1);
+    assert_eq!(closed.metadata(), disk.metadata());
+    assert!(closed.loaded().source_inputs.is_empty());
+}

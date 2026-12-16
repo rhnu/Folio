@@ -1,21 +1,23 @@
 //! Expression facts, type checks, and implicit conversions.
+use folio_hir::{Argument, UnaryOperator};
+
 use super::{
-    Access, Binding, CallFact, CheckedCall, ExpressionFact, ExpressionKind, MemberKind, NameRef,
-    Scope, SourceSpan, Symbol, SyntaxKind, SyntaxNode, Type, assignable, castable,
-    direct_expression, direct_expressions, implicitly_convertible, is_expression, known_type,
-    lookup_callable_member, lookup_member, lookup_state_member, span, token_span, type_text,
+    Access, BinaryOperator, Binding, ExprId, ExpressionFact, ExpressionKind, MemberNamespace,
+    NameRef, Place, Scope, SourceSpan, Symbol, SyntaxKind, SyntaxNode, Type, assignable, castable,
+    direct_expression, direct_expressions, implicitly_convertible, is_expression, key, known_type,
+    span, token_span, type_text,
 };
 
 /// Type, resolved binding, and typed expression shape before fact publication.
 type ExpressionParts = (Type, Option<Binding>, ExpressionKind);
 
 impl Scope<'_> {
-    pub(super) fn expr(&mut self, node: &SyntaxNode) -> ExpressionFact {
+    pub(super) fn expr(&mut self, node: &SyntaxNode) -> ExprId {
         self.expr_with_access(node, Access::Read)
     }
 
     /// Assignment destinations may omit Get; their receiver/index expressions still read values.
-    pub(super) fn expr_with_access(&mut self, node: &SyntaxNode, access: Access) -> ExpressionFact {
+    pub(super) fn expr_with_access(&mut self, node: &SyntaxNode, access: Access) -> ExprId {
         let location = span(self.file, node);
         let parts = match node.kind() {
             SyntaxKind::LiteralExpr => Some(Self::literal_expression(node)),
@@ -29,33 +31,117 @@ impl Scope<'_> {
             SyntaxKind::CallExpr => self.call_expression(node, location),
             _ => None,
         };
-        let Some((ty, binding, kind)) = parts else {
+        let Some((ty, binding, mut kind)) = parts else {
             return self.error_expr(location);
         };
-        let fact = ExpressionFact {
+        if matches!(
+            kind,
+            ExpressionKind::Reference(_) | ExpressionKind::Member { .. }
+        ) {
+            let receiver = match kind {
+                ExpressionKind::Member { owner, .. } => Some(owner),
+                _ => None,
+            };
+            if let Some(binding) = &binding {
+                if let Some(place) = self.bound_place(binding, receiver, access) {
+                    kind = ExpressionKind::Place(place);
+                }
+            } else if let ExpressionKind::Member { owner, name } = &kind
+                && matches!(self.nodes[*owner].ty, Type::Array(_))
+                && ty == Type::Int
+                && name.text.eq_ignore_ascii_case("length")
+            {
+                kind = ExpressionKind::ArrayLength {
+                    array: *owner,
+                    name: name.clone(),
+                };
+            }
+        }
+        self.nodes.push_expr(ExpressionFact {
             span: location,
             ty,
             binding,
             conversion: None,
             kind,
-        };
-        if matches!(access, Access::Read | Access::Receiver)
-            && matches!(
-                fact.kind,
-                ExpressionKind::Reference(_) | ExpressionKind::Member { .. }
-            )
-        {
-            self.check_readable(&fact);
-            if access == Access::Read && fact.is_script_qualifier() {
+        })
+    }
+
+    /// Select a place and check accessor permissions exactly where a source name is bound.
+    fn bound_place(
+        &mut self,
+        binding: &Binding,
+        receiver: Option<ExprId>,
+        access: Access,
+    ) -> Option<Place> {
+        let at = binding.name.span;
+        match &binding.symbol {
+            Symbol::Parameter { .. } | Symbol::Local { .. } => Some(Place::Frame),
+            Symbol::Member {
+                namespace: MemberNamespace::Variable,
+                ..
+            } => Some(Place::Field),
+            Symbol::Member {
+                namespace: MemberNamespace::Property,
+                script,
+                name,
+            } => {
+                let property = self
+                    .world
+                    .scripts
+                    .get(&key(script))?
+                    .members
+                    .properties
+                    .get(&key(name))?;
+                if matches!(access, Access::Read | Access::Update | Access::Receiver)
+                    && !property.property.readable()
+                {
+                    self.issue(
+                        "semantic.write-only-property",
+                        "property has no readable accessor",
+                        at,
+                    );
+                }
+                if matches!(access, Access::Write | Access::Update) && property.property.read_only()
+                {
+                    self.issue(
+                        "semantic.read-only-property",
+                        "property has no writable accessor",
+                        at,
+                    );
+                }
+                if receiver.is_none() && property.property.auto() && script == &self.script.name {
+                    Some(Place::AutoProperty {
+                        read_only: property.property.read_only(),
+                    })
+                } else {
+                    Some(Place::Property { receiver })
+                }
+            },
+            Symbol::Intrinsic { .. }
+            | Symbol::StateMember { .. }
+            | Symbol::Member {
+                namespace: MemberNamespace::Callable,
+                ..
+            } if matches!(access, Access::Read | Access::Receiver) => {
+                self.issue(
+                    "semantic.function-value",
+                    "a callable must be invoked with parentheses",
+                    at,
+                );
+                None
+            },
+            Symbol::Script(_)
+                if access == Access::Read && !binding.name.text.eq_ignore_ascii_case("self") =>
+            {
                 self.issue(
                     "semantic.type-as-value",
                     "a script name cannot be used as a value",
-                    fact.span,
+                    at,
                 );
-            }
+                None
+            },
+            _ => None,
         }
-        self.result.script.expressions.push(fact.clone());
-        fact
     }
 
     /// Analyze the literal expression and retain its bindings and conversions.
@@ -101,7 +187,7 @@ impl Scope<'_> {
                     .is_some_and(|(member, call)| {
                         direct_expression(&call).as_ref() == Some(&member)
                     });
-                if !legal || self.script.parent.is_none() || self.member.global {
+                if !legal || self.script.parent.is_none() || self.global {
                     self.issue(
                         "semantic.parent-context",
                         "Parent requires an inherited instance function call",
@@ -126,9 +212,9 @@ impl Scope<'_> {
             let child = direct_expression(node)?;
             let inner = self.expr(&child);
             (
-                inner.ty.clone(),
-                inner.binding.clone(),
-                ExpressionKind::Parenthesized(Box::new(inner)),
+                self.nodes[inner].ty.clone(),
+                self.nodes[inner].binding.clone(),
+                ExpressionKind::Parenthesized(inner),
             )
         };
         Some(parts)
@@ -140,123 +226,107 @@ impl Scope<'_> {
         node: &SyntaxNode,
         location: SourceSpan,
     ) -> Option<ExpressionParts> {
-        let parts = {
-            let operator = node
-                .children_with_tokens()
-                .find_map(rowan::NodeOrToken::into_token)
-                .map_or_default(|token| token.text().to_string());
-            let child = direct_expression(node)?;
-            let mut operand = self.expr(&child);
-            let ty = match operator.as_str() {
-                "!" if operand.ty != Type::Error
-                    && implicitly_convertible(self.world, &operand.ty, &Type::Bool) =>
-                {
-                    if operand.ty != Type::Bool && operand.ty != Type::Error {
-                        operand.conversion = Some(Type::Bool);
-                    }
-                    Type::Bool
-                },
-                "+" | "-" if matches!(operand.ty, Type::Int | Type::Float) => operand.ty.clone(),
-                _ if operand.ty == Type::Error => Type::Error,
-                _ => {
-                    self.issue(
-                        "semantic.operator-type",
-                        format!("invalid operand for {operator}"),
-                        location,
-                    );
-                    Type::Error
-                },
-            };
-            (
-                ty,
-                None,
-                ExpressionKind::Unary {
-                    operator,
-                    operand: Box::new(operand),
-                },
-            )
+        let token = node
+            .children_with_tokens()
+            .filter_map(rowan::NodeOrToken::into_token)
+            .find(|token| !token.kind().is_trivia())?;
+        let operator = match token.kind() {
+            SyntaxKind::Bang => UnaryOperator::Not,
+            SyntaxKind::Plus => UnaryOperator::Positive,
+            SyntaxKind::Minus => UnaryOperator::Negative,
+            _ => return None,
         };
-        Some(parts)
+        let operand = self.expr(&direct_expression(node)?);
+        let ty = match (&self.nodes[operand].ty, operator) {
+            (Type::Error, _) => Type::Error,
+            (ty, UnaryOperator::Not) if implicitly_convertible(self.world, ty, &Type::Bool) => {
+                self.expect(operand, &Type::Bool, "semantic.operator-type");
+                Type::Bool
+            },
+            (ty @ (Type::Int | Type::Float), UnaryOperator::Positive | UnaryOperator::Negative) => {
+                ty.clone()
+            },
+            _ => {
+                self.issue(
+                    "semantic.operator-type",
+                    format!("invalid operand for {}", token.text()),
+                    location,
+                );
+                Type::Error
+            },
+        };
+        Some((ty, None, ExpressionKind::Unary { operator, operand }))
     }
 
-    /// Analyze the binary expression and retain its bindings and conversions.
     fn binary_expression(
         &mut self,
         node: &SyntaxNode,
         location: SourceSpan,
     ) -> Option<ExpressionParts> {
-        let parts = {
-            let mut children = direct_expressions(node);
-            let left = children.next()?;
-            let mut left = self.expr(&left);
-            let operator = node
-                .children_with_tokens()
-                .filter_map(rowan::NodeOrToken::into_token)
-                .find(|token| !token.kind().is_trivia())
-                .map_or_default(|token| token.text().to_string());
-            if operator.eq_ignore_ascii_case("as") {
-                let right = node
-                    .children()
-                    .find(|child| child.kind() == SyntaxKind::TypeRef)?;
-                let target = Type::from_spelling(&type_text(&right), self.script.dialect);
-                if !known_type(self.world, &target) {
-                    self.issue(
-                        "semantic.unknown-type",
-                        format!("unknown cast type {target:?}"),
-                        span(self.file, &right),
-                    );
-                }
-                let allowed = castable(self.world, &left.ty, &target);
-                if !allowed {
-                    self.issue(
-                        "semantic.invalid-cast",
-                        format!("cannot cast {:?} to {target:?}", left.ty),
-                        location,
-                    );
-                }
-                (
-                    if allowed { target.clone() } else { Type::Error },
-                    None,
-                    ExpressionKind::Cast {
-                        value: Box::new(left),
-                        target,
-                    },
-                )
+        let mut children = direct_expressions(node);
+        let left = self.expr(&children.next()?);
+        let token = node
+            .children_with_tokens()
+            .filter_map(rowan::NodeOrToken::into_token)
+            .find(|token| !token.kind().is_trivia())?;
+        if token.text().eq_ignore_ascii_case("as") {
+            let right = node
+                .children()
+                .find(|child| child.kind() == SyntaxKind::TypeRef)?;
+            let target = Type::from_spelling(&type_text(&right), self.script.dialect);
+            let ty = if !known_type(self.world, &target) {
+                self.issue(
+                    "semantic.unknown-type",
+                    format!("unknown cast type {target:?}"),
+                    span(self.file, &right),
+                );
+                Type::Error
+            } else if !castable(self.world, &self.nodes[left].ty, &target) {
+                self.issue(
+                    "semantic.invalid-cast",
+                    format!("cannot cast {:?} to {target:?}", self.nodes[left].ty),
+                    location,
+                );
+                Type::Error
             } else {
-                let right = children.next()?;
-                let mut right = self.expr(&right);
-                if matches!(operator.as_str(), "&&" | "||") {
-                    for operand in [&mut left, &mut right] {
-                        if implicitly_convertible(self.world, &operand.ty, &Type::Bool)
-                            && operand.ty != Type::Bool
-                            && operand.ty != Type::Error
-                        {
-                            operand.conversion = Some(Type::Bool);
-                        }
-                    }
-                }
-                let left_type = left.conversion.as_ref().unwrap_or(&left.ty);
-                let right_type = right.conversion.as_ref().unwrap_or(&right.ty);
-                let ty = self.binary_type(&operator, left_type, right_type, location);
-                if operator == "+" && ty == Type::String {
-                    for operand in [&mut left, &mut right] {
-                        if matches!(operand.ty, Type::Int | Type::Float) {
-                            operand.conversion = Some(Type::String);
-                        }
-                    }
-                }
-                (
-                    ty,
-                    None,
-                    ExpressionKind::Binary {
-                        operator,
-                        left: Box::new(left),
-                        right: Box::new(right),
-                    },
-                )
-            }
+                target.clone()
+            };
+            return Some((
+                ty,
+                None,
+                ExpressionKind::Cast {
+                    value: left,
+                    target,
+                },
+            ));
+        }
+        let right = self.expr(&children.next()?);
+        let operator = match token.kind() {
+            SyntaxKind::Plus => BinaryOperator::Add,
+            SyntaxKind::Minus => BinaryOperator::Subtract,
+            SyntaxKind::Star => BinaryOperator::Multiply,
+            SyntaxKind::Slash => BinaryOperator::Divide,
+            SyntaxKind::Percent => BinaryOperator::Remainder,
+            SyntaxKind::EqEq => BinaryOperator::Equal,
+            SyntaxKind::NotEq => BinaryOperator::NotEqual,
+            SyntaxKind::Less => BinaryOperator::Less,
+            SyntaxKind::LessEq => BinaryOperator::LessEqual,
+            SyntaxKind::Greater => BinaryOperator::Greater,
+            SyntaxKind::GreaterEq => BinaryOperator::GreaterEqual,
+            SyntaxKind::AndAnd => BinaryOperator::And,
+            SyntaxKind::OrOr => BinaryOperator::Or,
+            _ => return None,
         };
-        Some(parts)
+        let ty = self.binary_type(operator, left, right, location);
+        Some((
+            ty,
+            None,
+            ExpressionKind::Binary {
+                operator,
+                left,
+                right,
+            },
+        ))
     }
 
     /// Analyze the member expression and retain its bindings and conversions.
@@ -272,15 +342,8 @@ impl Scope<'_> {
                 text: token.text().to_string(),
                 span: token_span(self.file, &token),
             };
-            let (ty, binding) = self.resolve_member(&owner, &name, access);
-            (
-                ty,
-                binding,
-                ExpressionKind::Member {
-                    owner: Box::new(owner),
-                    name,
-                },
-            )
+            let (ty, binding) = self.resolve_member(owner, &name, access);
+            (ty, binding, ExpressionKind::Member { owner, name })
         };
         Some(parts)
     }
@@ -296,9 +359,9 @@ impl Scope<'_> {
             let owner_node = children.next()?;
             let index_node = children.next()?;
             let owner = self.expr(&owner_node);
-            let mut index = self.expr(&index_node);
-            self.expect(&mut index, &Type::Int, "semantic.index-type");
-            let ty = match &owner.ty {
+            let index = self.expr(&index_node);
+            self.expect(index, &Type::Int, "semantic.index-type");
+            let ty = match &self.nodes[owner].ty {
                 Type::Array(element) => *element.clone(),
                 Type::Error => Type::Error,
                 _ => {
@@ -313,10 +376,10 @@ impl Scope<'_> {
             (
                 ty,
                 None,
-                ExpressionKind::Index {
-                    owner: Box::new(owner),
-                    index: Box::new(index),
-                },
+                ExpressionKind::Place(Place::Element {
+                    array: owner,
+                    index,
+                }),
             )
         };
         Some(parts)
@@ -338,8 +401,8 @@ impl Scope<'_> {
                     Type::from_spelling(token.text(), self.script.dialect)
                 });
             let length_node = direct_expression(node)?;
-            let mut length = self.expr(&length_node);
-            self.expect(&mut length, &Type::Int, "semantic.array-size-type");
+            let length = self.expr(&length_node);
+            self.expect(length, &Type::Int, "semantic.array-size-type");
             if !known_type(self.world, &element_type) {
                 self.issue(
                     "semantic.unknown-type",
@@ -352,7 +415,7 @@ impl Scope<'_> {
                 None,
                 ExpressionKind::NewArray {
                     element_type,
-                    length: Box::new(length),
+                    length,
                 },
             )
         };
@@ -365,108 +428,58 @@ impl Scope<'_> {
         node: &SyntaxNode,
         location: SourceSpan,
     ) -> Option<ExpressionParts> {
-        let parts = {
-            let mut children = direct_expressions(node);
-            let callee_node = children.next()?;
-            let callee = self.expr_with_access(&callee_node, Access::Callee);
-            let mut names = Vec::new();
-            let mut arguments = Vec::new();
-            for child in node
-                .children()
-                .filter(|child| {
-                    is_expression(child.kind()) || child.kind() == SyntaxKind::NamedArgument
-                })
-                .skip(1)
-            {
-                if child.kind() == SyntaxKind::NamedArgument {
-                    let mut parts = child.children().filter(|part| is_expression(part.kind()));
-                    let name = parts.next().map(|part| part.text().to_string());
-                    let value = if let Some(part) = parts.next() {
-                        self.expr(&part)
-                    } else {
-                        self.error_expr(span(self.file, &child))
-                    };
-                    names.push(name);
-                    arguments.push(value);
+        let callee = self.expr_with_access(&direct_expression(node)?, Access::Callee);
+        let mut arguments = Vec::new();
+        for child in node
+            .children()
+            .filter(|child| {
+                is_expression(child.kind()) || child.kind() == SyntaxKind::NamedArgument
+            })
+            .skip(1)
+        {
+            let (label, value) = if child.kind() == SyntaxKind::NamedArgument {
+                let mut parts = direct_expressions(&child);
+                let label = parts.next().map(|part| NameRef {
+                    text: part.text().to_string(),
+                    span: span(self.file, &part),
+                });
+                let value = if let Some(part) = parts.next() {
+                    self.expr(&part)
                 } else {
-                    names.push(None);
-                    arguments.push(self.expr(&child));
-                }
-            }
-            let CheckedCall {
-                result: ty,
-                target,
-                ordinals: bound,
-                defaults,
-            } = self.check_call(&callee, &mut arguments, &names, location);
-            let is_global = target
-                .as_ref()
-                .and_then(|symbol| match symbol {
-                    Symbol::Member { script, name } => {
-                        lookup_callable_member(self.world, script, name).map(|(_, member)| member)
-                    },
-                    Symbol::StateMember {
-                        script,
-                        state,
-                        name,
-                    } => lookup_state_member(self.world, script, state, name)
-                        .map(|(_, member)| member),
-                    _ => None,
-                })
-                .is_some_and(|member| member.global);
-            self.result.script.calls.push(CallFact {
-                span: location,
-                target,
-                arguments: bound.clone(),
-                result: ty.clone(),
-            });
-            (
-                ty,
-                None,
-                ExpressionKind::Call {
-                    callee: Box::new(callee),
-                    arguments,
-                    argument_ordinals: bound,
-                    parameter_defaults: defaults,
-                    is_global,
-                },
-            )
-        };
-        Some(parts)
-    }
-
-    pub(super) fn check_readable(&mut self, fact: &ExpressionFact) {
-        let Some(binding) = &fact.binding else { return };
-        let callable = match &binding.symbol {
-            Symbol::Member { script, name } => {
-                let Some((_, member)) = lookup_member(self.world, script, name) else {
-                    return;
+                    self.error_expr(span(self.file, &child))
                 };
-                if member.kind == MemberKind::Property && !member.readable {
-                    self.issue(
-                        "semantic.write-only-property",
-                        "property has no readable accessor",
-                        fact.span,
-                    );
-                }
-                matches!(
-                    member.kind,
-                    MemberKind::Function | MemberKind::Event | MemberKind::UnknownCallable
-                )
-            },
-            Symbol::Intrinsic { .. } | Symbol::StateMember { .. } => true,
-            _ => false,
-        };
-        if callable {
-            self.issue(
-                "semantic.function-value",
-                "a callable must be invoked with parentheses",
-                fact.span,
-            );
+                (label, value)
+            } else {
+                (None, self.expr(&child))
+            };
+            arguments.push(Argument {
+                value,
+                label,
+                parameter: None,
+            });
         }
+        let (ty, target, parameter_defaults) =
+            match self.check_call(callee, &mut arguments, location) {
+                Some(call) => (
+                    self.nodes[callee].ty.clone(),
+                    Some(call.target),
+                    call.defaults,
+                ),
+                None => (Type::Error, None, Vec::new()),
+            };
+        Some((
+            ty,
+            None,
+            ExpressionKind::Call {
+                callee,
+                target,
+                arguments,
+                parameter_defaults,
+            },
+        ))
     }
 
-    fn error_expr(&mut self, span: SourceSpan) -> ExpressionFact {
+    fn error_expr(&mut self, span: SourceSpan) -> ExprId {
         let fact = ExpressionFact {
             span,
             ty: Type::Error,
@@ -474,51 +487,69 @@ impl Scope<'_> {
             conversion: None,
             kind: ExpressionKind::Missing,
         };
-        self.result.script.expressions.push(fact.clone());
-        fact
+        self.nodes.push_expr(fact)
     }
 
+    /// Both ordinary and compound operators use the same promotion rules.
     pub(super) fn binary_type(
         &mut self,
-        operator: &str,
-        left: &Type,
-        right: &Type,
+        operator: BinaryOperator,
+        left: ExprId,
+        right: ExprId,
         location: SourceSpan,
     ) -> Type {
-        if matches!(left, Type::Error) || matches!(right, Type::Error) {
+        use BinaryOperator::{
+            Add, And, Divide, Equal, Greater, GreaterEqual, Less, LessEqual, Multiply, NotEqual,
+            Or, Remainder, Subtract,
+        };
+        let lhs = &self.nodes[left].ty;
+        let rhs = &self.nodes[right].ty;
+        if matches!(lhs, Type::Error) || matches!(rhs, Type::Error) {
             return Type::Error;
         }
         let numeric =
-            matches!(left, Type::Int | Type::Float) && matches!(right, Type::Int | Type::Float);
-        match operator {
-            "+" if (left == &Type::String
-                && matches!(right, Type::String | Type::Int | Type::Float))
-                || (right == &Type::String && matches!(left, Type::Int | Type::Float)) =>
+            matches!(lhs, Type::Int | Type::Float) && matches!(rhs, Type::Int | Type::Float);
+        let wider = if lhs == &Type::Float || rhs == &Type::Float {
+            Type::Float
+        } else {
+            Type::Int
+        };
+        let (ty, coerce) = match operator {
+            Add if (lhs == &Type::String
+                && matches!(rhs, Type::String | Type::Int | Type::Float))
+                || (rhs == &Type::String && matches!(lhs, Type::Int | Type::Float)) =>
             {
-                Type::String
+                (Type::String, Some(Type::String))
             },
-            "+" | "-" | "*" | "/" | "%" if numeric => {
-                if left == &Type::Float || right == &Type::Float {
-                    Type::Float
-                } else {
-                    Type::Int
-                }
+            Add | Subtract | Multiply | Divide | Remainder if numeric => {
+                (wider.clone(), Some(wider))
             },
-            "<" | ">" | "<=" | ">=" if numeric => Type::Bool,
-            "==" | "!="
-                if assignable(self.world, left, right) || assignable(self.world, right, left) =>
+            Less | LessEqual | Greater | GreaterEqual if numeric => (Type::Bool, Some(wider)),
+            Equal | NotEqual
+                if assignable(self.world, lhs, rhs) || assignable(self.world, rhs, lhs) =>
             {
-                Type::Bool
+                (Type::Bool, numeric.then_some(wider))
             },
-            "&&" | "||" if left == &Type::Bool && right == &Type::Bool => Type::Bool,
+            And | Or
+                if implicitly_convertible(self.world, lhs, &Type::Bool)
+                    && implicitly_convertible(self.world, rhs, &Type::Bool) =>
+            {
+                (Type::Bool, Some(Type::Bool))
+            },
             _ => {
                 self.issue(
                     "semantic.operator-type",
-                    format!("invalid operands for {operator}"),
+                    format!("invalid operands {lhs:?} and {rhs:?} for {operator:?}"),
                     location,
                 );
-                Type::Error
+                return Type::Error;
             },
+        };
+        if let Some(expected) = coerce {
+            for id in [left, right] {
+                self.expect(id, &expected, "semantic.operator-type");
+            }
         }
+        ty
     }
 }

@@ -1,12 +1,21 @@
 //! Expression lowering with source-order captures and conversions.
+use folio_hir::{MemberNamespace, UnaryOperator};
+
 use super::{
-    Decision, ExpressionFact, ExpressionKind, FunctionLowerer, MemberKind, Op, Outcome, Symbol,
-    Type, UnaryOp, Value, binary_op, find_member, literal, type_name,
+    BinaryOperator, Decision, ExprId, ExpressionFact, ExpressionKind, FunctionLowerer, Op, Outcome,
+    Symbol, Type, UnaryOp, Value, binary_op, literal, type_name,
 };
 
 impl FunctionLowerer<'_> {
     /// Lower the expression and apply its contextual conversion.
-    pub(super) fn expr(&mut self, expr: &ExpressionFact) -> Option<Value> {
+    pub(super) fn captured_expr(&mut self, id: ExprId) -> Option<Value> {
+        let value = self.expr(id)?;
+        let expr = &self.body[id];
+        self.capture(value, expr.result_type(), expr.span)
+    }
+
+    pub(super) fn expr(&mut self, id: ExprId) -> Option<Value> {
+        let expr = &self.body[id];
         let value = match &expr.kind {
             ExpressionKind::Missing => {
                 self.issue(
@@ -28,25 +37,38 @@ impl FunctionLowerer<'_> {
                     return None;
                 }
             },
-            ExpressionKind::Reference(name) => self.reference_expression(expr, name)?,
-            ExpressionKind::Parenthesized(inner) => self.expr(inner)?,
+            ExpressionKind::Reference(_) | ExpressionKind::Member { .. } => {
+                self.reference_expression(expr)?
+            },
+            ExpressionKind::Place(_) => {
+                let Some(place) = self.evaluate_place(expr, false) else {
+                    self.issue(
+                        "lowering.invalid-place",
+                        "storage reference is incomplete",
+                        expr.span,
+                    );
+                    return None;
+                };
+                self.read_place(&place, &expr.ty, expr.span)?
+            },
+            ExpressionKind::Parenthesized(inner) => self.expr(*inner)?,
             ExpressionKind::Unary { operator, operand } => {
-                self.unary_expression(expr, operator, operand)?
+                self.unary_expression(expr, *operator, *operand)?
             },
             ExpressionKind::Binary {
                 operator,
                 left,
                 right,
-            } if operator == "&&" || operator == "||" => {
-                self.short_circuit_expression(expr, operator, left, right)?
+            } if matches!(operator, BinaryOperator::And | BinaryOperator::Or) => {
+                self.short_circuit_expression(expr, *operator, *left, *right)?
             },
             ExpressionKind::Binary {
                 operator,
                 left,
                 right,
-            } => self.binary_expression(expr, operator, left, right)?,
+            } => self.binary_expression(expr, *operator, *left, *right)?,
             ExpressionKind::Cast { value, target } => {
-                let value = self.expr(value)?;
+                let value = self.expr(*value)?;
                 if type_name(target).is_none() {
                     self.issue(
                         "target.cast-type",
@@ -59,17 +81,13 @@ impl FunctionLowerer<'_> {
                 self.emit(Op::Cast(dest.clone(), value), expr.span);
                 dest
             },
-            ExpressionKind::Member { owner, name } => self.member_expression(expr, owner, name)?,
-            ExpressionKind::Index { owner, index } => {
-                let array = self.expr(owner)?;
-                let array = self.capture(array, &owner.ty, owner.span)?;
-                let index = self.expr(index)?;
-                let dest = self.temp(&expr.ty, expr.span)?;
+            ExpressionKind::ArrayLength { array, .. } => {
+                let array = self.expr(*array)?;
+                let dest = self.temp(&Type::Int, expr.span)?;
                 self.emit(
-                    Op::ArrayGet {
+                    Op::ArrayLength {
                         dest: dest.clone(),
                         array,
-                        index,
                     },
                     expr.span,
                 );
@@ -78,21 +96,19 @@ impl FunctionLowerer<'_> {
             ExpressionKind::NewArray {
                 element_type,
                 length,
-            } => self.array_expression(expr, element_type, length)?,
+            } => self.array_expression(expr, element_type, &self.body[*length])?,
             ExpressionKind::Call {
-                callee,
+                target,
                 arguments,
-                argument_ordinals,
                 parameter_defaults,
-                is_global,
-            } => self.call(
-                expr,
-                callee,
-                arguments,
-                argument_ordinals,
-                parameter_defaults,
-                *is_global,
-            )?,
+                ..
+            } => {
+                let Some(target) = target else {
+                    self.issue("lowering.unbound-call", "call target is unbound", expr.span);
+                    return None;
+                };
+                self.call(expr, target, arguments, parameter_defaults)?
+            },
         };
         self.convert_expression(expr, value)
     }
@@ -127,19 +143,19 @@ impl FunctionLowerer<'_> {
     fn unary_expression(
         &mut self,
         expr: &ExpressionFact,
-        operator: &str,
-        operand: &ExpressionFact,
+        operator: UnaryOperator,
+        operand: ExprId,
     ) -> Option<Value> {
         Some({
-            if operator == "+" {
+            if operator == UnaryOperator::Positive {
                 self.decisions.push(Decision {
                     feature: "unary-plus",
                     outcome: Outcome::Lowered { rule: "identity" },
                     source: expr.span,
                 });
             }
-            let signed_literal = if operator == "-" && expr.ty == Type::Int {
-                match &operand.kind {
+            let signed_literal = if operator == UnaryOperator::Negative && expr.ty == Type::Int {
+                match &self.body[operand].kind {
                     ExpressionKind::Literal(text) => {
                         let Some(value) =
                             folio_hir::decode_integer_literal(&format!("-{}", text.trim()))
@@ -164,17 +180,17 @@ impl FunctionLowerer<'_> {
                 Value::Int(value)
             } else {
                 let value = self.expr(operand)?;
-                if operator == "+" {
+                if operator == UnaryOperator::Positive {
                     value
                 } else {
                     let op = match (operator, &expr.ty) {
-                        ("-", Type::Int) => UnaryOp::NegInt,
-                        ("-", Type::Float) => UnaryOp::NegFloat,
-                        ("!", Type::Bool) => UnaryOp::Not,
+                        (UnaryOperator::Negative, Type::Int) => UnaryOp::NegInt,
+                        (UnaryOperator::Negative, Type::Float) => UnaryOp::NegFloat,
+                        (UnaryOperator::Not, Type::Bool) => UnaryOp::Not,
                         _ => {
                             self.issue(
                                 "target.unary-operator",
-                                format!("unsupported unary operator {operator}"),
+                                format!("unsupported unary operator {operator:?}"),
                                 expr.span,
                             );
                             return None;
@@ -199,25 +215,25 @@ impl FunctionLowerer<'_> {
     fn short_circuit_expression(
         &mut self,
         expr: &ExpressionFact,
-        operator: &str,
-        left: &ExpressionFact,
-        right: &ExpressionFact,
+        operator: BinaryOperator,
+        left: ExprId,
+        right: ExprId,
     ) -> Option<Value> {
         Some({
             let dest = self.temp(&Type::Bool, expr.span)?;
             let left_value = self.expr(left)?;
-            self.emit(Op::Assign(dest.clone(), left_value), left.span);
+            self.emit(Op::Assign(dest.clone(), left_value), self.body[left].span);
             let end = self.label();
             self.emit(
                 Op::JumpIf {
-                    when_true: operator == "||",
+                    when_true: operator == BinaryOperator::Or,
                     condition: dest.clone(),
                     target: end,
                 },
                 expr.span,
             );
             let right_value = self.expr(right)?;
-            self.emit(Op::Assign(dest.clone(), right_value), right.span);
+            self.emit(Op::Assign(dest.clone(), right_value), self.body[right].span);
             self.emit(Op::Label(end), expr.span);
             self.decisions.push(Decision {
                 feature: "short-circuit-boolean",
@@ -234,41 +250,19 @@ impl FunctionLowerer<'_> {
     fn binary_expression(
         &mut self,
         expr: &ExpressionFact,
-        operator: &str,
-        left: &ExpressionFact,
-        right: &ExpressionFact,
+        operator: BinaryOperator,
+        left: ExprId,
+        right: ExprId,
     ) -> Option<Value> {
         Some({
             let left_value = self.expr(left)?;
-            let mut left_value = self.capture(
-                left_value,
-                left.conversion.as_ref().unwrap_or(&left.ty),
-                left.span,
-            )?;
+            let operand_ty = self.body[left].result_type();
+            let left_value = self.capture(left_value, operand_ty, self.body[left].span)?;
             let right_value = self.expr(right)?;
-            // The right operand is consumed immediately; no later expression can rewrite it.
-            let mut right_value = right_value;
-            let operand_ty = if operator == "+" && expr.ty == Type::String {
-                &Type::String
-            } else if matches!(left.ty, Type::Float) || matches!(right.ty, Type::Float) {
-                &Type::Float
-            } else {
-                &left.ty
-            };
-            if operand_ty == &Type::Float && left.ty == Type::Int {
-                let dest = self.temp(&Type::Float, expr.span)?;
-                self.emit(Op::Cast(dest.clone(), left_value), left.span);
-                left_value = dest;
-            }
-            if operand_ty == &Type::Float && right.ty == Type::Int {
-                let dest = self.temp(&Type::Float, expr.span)?;
-                self.emit(Op::Cast(dest.clone(), right_value), right.span);
-                right_value = dest;
-            }
             let Some(op) = binary_op(operator, operand_ty) else {
                 self.issue(
                     "target.binary-operator",
-                    format!("unsupported binary operator {operator}"),
+                    format!("unsupported binary operator {operator:?}"),
                     expr.span,
                 );
                 return None;
@@ -283,7 +277,7 @@ impl FunctionLowerer<'_> {
                 },
                 expr.span,
             );
-            if operator == "!=" {
+            if operator == BinaryOperator::NotEqual {
                 let inverted = self.temp(&Type::Bool, expr.span)?;
                 self.emit(
                     Op::Unary {
@@ -298,66 +292,6 @@ impl FunctionLowerer<'_> {
                 dest
             }
         })
-    }
-
-    /// Lower the member expression while retaining its source mapping.
-    fn member_expression(
-        &mut self,
-        expr: &ExpressionFact,
-        owner: &ExpressionFact,
-        name: &folio_hir::NameRef,
-    ) -> Option<Value> {
-        if !matches!(owner.ty, Type::Array(_))
-            && let Some(member) = expr
-                .binding
-                .as_ref()
-                .and_then(|binding| find_member(self.source, &binding.symbol))
-        {
-            match member.kind {
-                MemberKind::Function { .. } => {
-                    self.issue(
-                        "lowering.function-value",
-                        "function is not a first-class value",
-                        expr.span,
-                    );
-                    return None;
-                },
-                MemberKind::Variable => {
-                    let own_receiver = matches!(&owner.kind, ExpressionKind::Reference(reference) if reference.text.eq_ignore_ascii_case("self") || reference.text.eq_ignore_ascii_case("parent"));
-                    if own_receiver {
-                        return Some(Value::Identifier(name.text.clone()));
-                    }
-                    self.issue(
-                        "target.foreign-variable",
-                        "script variable cannot be read through another instance",
-                        expr.span,
-                    );
-                    return None;
-                },
-                MemberKind::Property { .. } => {},
-            }
-        }
-        let receiver = self.expr(owner)?;
-        let dest = self.temp(&expr.ty, expr.span)?;
-        if matches!(owner.ty, Type::Array(_)) && name.text.eq_ignore_ascii_case("length") {
-            self.emit(
-                Op::ArrayLength {
-                    dest: dest.clone(),
-                    array: receiver,
-                },
-                expr.span,
-            );
-        } else {
-            self.emit(
-                Op::PropertyGet {
-                    name: name.text.clone(),
-                    receiver,
-                    dest: dest.clone(),
-                },
-                expr.span,
-            );
-        }
-        Some(dest)
     }
 
     /// Lower the array expression while retaining its source mapping.
@@ -412,120 +346,32 @@ impl FunctionLowerer<'_> {
     }
 
     /// Lower the reference expression while retaining its source mapping.
-    fn reference_expression(
-        &mut self,
-        expr: &ExpressionFact,
-        name: &folio_hir::NameRef,
-    ) -> Option<Value> {
-        Some({
-            let Some(binding) = &expr.binding else {
-                self.issue(
-                    "lowering.unbound-reference",
-                    "reference is unbound",
-                    expr.span,
-                );
-                return None;
-            };
-            match &binding.symbol {
-                Symbol::ParentReceiver { .. } => {
-                    self.issue(
-                        "lowering.parent-value",
-                        "Parent is only a function call receiver",
-                        expr.span,
-                    );
-                    return None;
-                },
-                Symbol::Parameter { .. } | Symbol::Local { .. } => {
-                    Value::Identifier(self.slot(&binding.symbol, &expr.ty, expr.span)?)
-                },
-                Symbol::Script(_) if name.text.eq_ignore_ascii_case("self") => {
-                    Value::Identifier("self".into())
-                },
-                Symbol::Script(_) if name.text.eq_ignore_ascii_case("parent") => {
-                    Value::Identifier("self".into())
-                },
-                Symbol::Script(_) => Value::Identifier(name.text.clone()),
-                Symbol::Member { name, .. } | Symbol::StateMember { name, .. } => {
-                    self.member_reference(expr, &binding.symbol, name)?
-                },
-                _ => {
-                    self.issue(
-                        "lowering.unsupported-reference",
-                        "reference cannot be represented",
-                        expr.span,
-                    );
-                    return None;
-                },
-            }
-        })
-    }
-
-    /// Resolve already-bound property storage and getter operations.
-    fn member_reference(
-        &mut self,
-        expr: &ExpressionFact,
-        symbol: &Symbol,
-        name: &str,
-    ) -> Option<Value> {
-        Some({
-            match find_member(self.source, symbol).map(|member| &member.kind) {
-                Some(MemberKind::Property {
-                    auto: true,
-                    read_only: true,
-                }) if self
-                    .source
-                    .members
-                    .iter()
-                    .any(|item| item.symbol == *symbol) =>
-                {
-                    let member = find_member(self.source, symbol)?;
-                    let Some(value) = member
-                        .initial_literal
-                        .as_deref()
-                        .and_then(|text| literal(text, &member.ty))
-                    else {
-                        self.issue(
-                            "target.property-initializer",
-                            "AutoReadOnly requires a representable constant",
-                            member.span,
-                        );
-                        return None;
-                    };
-                    value
-                },
-                Some(MemberKind::Property {
-                    auto: true,
-                    read_only: false,
-                }) if self
-                    .source
-                    .members
-                    .iter()
-                    .any(|item| item.symbol == *symbol) =>
-                {
-                    Value::Identifier(format!("::{name}_var"))
-                },
-                Some(MemberKind::Property { .. }) => {
-                    let dest = self.temp(&expr.ty, expr.span)?;
-                    self.emit(
-                        Op::PropertyGet {
-                            name: name.to_owned(),
-                            receiver: Value::Identifier("self".into()),
-                            dest: dest.clone(),
-                        },
-                        expr.span,
-                    );
-                    dest
-                },
-                Some(MemberKind::Function { .. }) => {
-                    self.issue(
-                        "lowering.function-value",
-                        "function is not a first-class value",
-                        expr.span,
-                    );
-                    return None;
-                },
-                _ => Value::Identifier(name.to_owned()),
-            }
-        })
+    fn reference_expression(&mut self, expr: &ExpressionFact) -> Option<Value> {
+        let (code, message) = match expr.binding.as_ref().map(|binding| &binding.symbol) {
+            Some(Symbol::Script(_)) if !expr.is_script_qualifier() => {
+                return Some(Value::Identifier("self".into()));
+            },
+            Some(Symbol::ParentReceiver { .. }) => (
+                "lowering.parent-value",
+                "Parent is only a function call receiver",
+            ),
+            Some(
+                Symbol::Member {
+                    namespace: MemberNamespace::Callable,
+                    ..
+                }
+                | Symbol::StateMember { .. }
+                | Symbol::Intrinsic { .. },
+            ) => (
+                "lowering.function-value",
+                "function is not a first-class value",
+            ),
+            _ => (
+                "lowering.unbound-reference",
+                "reference must name a resolved value",
+            ),
+        };
+        self.issue(code, message, expr.span);
+        None
     }
 }

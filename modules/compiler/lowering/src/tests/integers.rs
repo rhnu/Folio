@@ -20,28 +20,15 @@ fn full_width_hex_uses_signed_values_in_constants_and_float_widening() {
 
 #[test]
 fn omitted_mask_default_becomes_signed_call_operand() {
-    let mut callee = expression(Type::Void, ExpressionKind::Reference(name("Take")));
-    callee.binding = Some(Binding {
-        name: name("Take"),
-        symbol: symbol("Take"),
-        definition: None,
-    });
-    let call = expression(
+    let mut body = TestBody::default();
+    let call = body.method(
+        "Take",
         Type::Void,
-        ExpressionKind::Call {
-            callee: Box::new(callee),
-            arguments: vec![],
-            argument_ordinals: vec![],
-            parameter_defaults: vec![Some((Type::Int, "0xFFFFFFFF".into()))],
-            is_global: false,
-        },
+        vec![],
+        &[(Type::Int, Some("0xFFFFFFFF"))],
     );
-    let output = lower_script(
-        &function_program(vec![Statement::Expression(call)]),
-        TargetProfile::skyrim_se(),
-        &[],
-    )
-    .unwrap();
+    let input = body.program(vec![Statement::Expression(call)], Type::Void);
+    let output = lower_script(&input, TargetProfile::skyrim_se(), &[]).unwrap();
     assert!(output.functions[0].instructions.iter().any(|instruction|
         matches!(&instruction.op, Op::CallMethod { args, .. } if args == &[Value::Int(-1)])
     ));
@@ -49,20 +36,21 @@ fn omitted_mask_default_becomes_signed_call_operand() {
 
 #[test]
 fn signed_literal_overflow_does_not_fall_back_to_runtime_negation() {
-    for text in ["0xFFFFFFFF", "0x80000001", "2147483649", "0x100000000"] {
-        let value = expression(
+    let negative = |body: &mut TestBody, text: &str| {
+        let operand = body.literal(Type::Int, text);
+        body.expr(
             Type::Int,
             ExpressionKind::Unary {
-                operator: "-".into(),
-                operand: Box::new(expression(Type::Int, ExpressionKind::Literal(text.into()))),
+                operator: UnaryOperator::Negative,
+                operand,
             },
-        );
-        let errors = lower_script(
-            &function_program(vec![Statement::Expression(value)]),
-            TargetProfile::skyrim_se(),
-            &[],
         )
-        .unwrap_err();
+    };
+    for text in ["0xFFFFFFFF", "0x80000001", "2147483649", "0x100000000"] {
+        let mut body = TestBody::default();
+        let value = negative(&mut body, text);
+        let input = body.program(vec![Statement::Expression(value)], Type::Void);
+        let errors = lower_script(&input, TargetProfile::skyrim_se(), &[]).unwrap_err();
         assert!(
             errors
                 .iter()
@@ -70,22 +58,9 @@ fn signed_literal_overflow_does_not_fall_back_to_runtime_negation() {
             "{text}: {errors:?}"
         );
     }
-    let value = expression(
-        Type::Int,
-        ExpressionKind::Unary {
-            operator: "-".into(),
-            operand: Box::new(expression(
-                Type::Int,
-                ExpressionKind::Literal("0x80000000".into()),
-            )),
-        },
-    );
-    let mut input = function_program(vec![Statement::Return {
-        value: Some(value),
-        span: span(),
-    }]);
-    input.members[0].ty = Type::Int;
-    input.bodies[0].return_type = Type::Int;
+    let mut body = TestBody::default();
+    let value = negative(&mut body, "0x80000000");
+    let input = body.returns(value);
     let output = lower_script(&input, TargetProfile::skyrim_se(), &[]).unwrap();
     assert_eq!(
         output.functions[0].instructions[0].op,
@@ -96,20 +71,18 @@ fn signed_literal_overflow_does_not_fall_back_to_runtime_negation() {
 #[test]
 fn high_bit_masks_remain_invalid_array_lengths() {
     for text in ["0x80000000", "0xFFFFFFFF"] {
-        let value = expression(
+        let mut body = TestBody::default();
+        let length = body.literal(Type::Int, text);
+        let value = body.expr(
             Type::Array(Box::new(Type::Int)),
             ExpressionKind::NewArray {
                 element_type: Type::Int,
-                length: Box::new(expression(Type::Int, ExpressionKind::Literal(text.into()))),
+                length,
             },
         );
+        let input = body.program(vec![Statement::Expression(value)], Type::Void);
         assert!(
-            lower_script(
-                &function_program(vec![Statement::Expression(value)]),
-                TargetProfile::skyrim_se(),
-                &[]
-            )
-            .is_err(),
+            lower_script(&input, TargetProfile::skyrim_se(), &[]).is_err(),
             "{text}"
         );
     }

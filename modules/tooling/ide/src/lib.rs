@@ -301,13 +301,11 @@ impl Documents {
 
     pub fn is_open(&self, path: &PathBuf) -> bool { self.version(path).is_some() }
 
-    pub fn overlays(&self) -> impl Iterator<Item = (&PathBuf, &str)> {
-        self.files.iter().filter_map(|(path, document)| {
-            document
-                .overlay
-                .as_ref()
-                .map(|(_, text)| (path, text.as_ref()))
-        })
+    /// Allow a worker to retain the open revision without copying the source text.
+    pub fn overlays(&self) -> impl Iterator<Item = (&PathBuf, &Arc<str>)> {
+        self.files
+            .iter()
+            .filter_map(|(path, document)| document.overlay.as_ref().map(|(_, text)| (path, text)))
     }
 }
 
@@ -352,7 +350,7 @@ pub fn hover(view: &IdeSnapshot, file: FileId, byte: usize) -> Option<Hover> {
             result.symbol = Some(occurrence.symbol);
         }
         if let Some(script) = view.analysis.hir(file)
-            && let Some(fact) = script.expression_at(byte)
+            && let Some((_, fact)) = script.expression_at(byte)
             && fact.ty != Type::Error
         {
             result.declaration = format!("{} {}", display_type(&fact.ty), result.declaration);
@@ -374,13 +372,13 @@ pub fn hover(view: &IdeSnapshot, file: FileId, byte: usize) -> Option<Hover> {
         return Some(result);
     }
     if let Some((mut result, range)) = language {
-        // Length is represented as an unbound member fact; keep its authoritative signature.
         if let Some(script) = view.analysis.hir(file)
-            && let Some(fact) = script.expression_at(byte)
-            && let folio_hir::ExpressionKind::Member { owner, name } = &fact.kind
+            && let Some((body, fact)) = script.expression_at(byte)
+            && let folio_hir::ExpressionKind::ArrayLength { array, name } = &fact.kind
             && name.span.range.start <= byte
             && byte < name.span.range.end
-            && let Some(mut intrinsic) = presentation::intrinsic_hover(&name.text, Some(&owner.ty))
+            && let Some(mut intrinsic) =
+                presentation::intrinsic_hover(&name.text, Some(&body[*array].ty))
         {
             intrinsic.documentation = result.documentation;
             intrinsic.language = result.language;
@@ -460,12 +458,13 @@ fn semantic_hover(view: &IdeSnapshot, file: FileId, byte: usize) -> Option<Hover
     if let Some(hover) = state_hover(view, file, byte, &script) {
         return Some(hover);
     }
-    let fact = script.expression_at(byte)?;
+    let (body, fact) = script.expression_at(byte)?;
     if fact.ty == Type::Error {
         return None;
     }
     if let folio_hir::ExpressionKind::Member { owner, name } = &fact.kind
-        && let Some(mut hover) = presentation::intrinsic_hover(&name.text, Some(&owner.ty))
+        && matches!(&fact.binding, Some(binding) if matches!(binding.symbol, folio_hir::Symbol::Intrinsic { .. }))
+        && let Some(mut hover) = presentation::intrinsic_hover(&name.text, Some(&body[*owner].ty))
     {
         hover.span = Some(name.span);
         return Some(hover);

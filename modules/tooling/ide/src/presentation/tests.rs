@@ -71,6 +71,7 @@ fn external_hover_never_claims_source_location_or_unknown_callable_kind() {
     let hover = hover_symbol(
         &view,
         &Symbol::Member {
+            namespace: folio_hir::MemberNamespace::Callable,
             script: "Api".into(),
             name: "Work".into(),
         },
@@ -111,6 +112,7 @@ fn external_manual_property_hover_includes_known_accessor_shapes() {
     let hover = hover_symbol(
         &view,
         &Symbol::Member {
+            namespace: folio_hir::MemberNamespace::Property,
             script: "Api".into(),
             name: "Count".into(),
         },
@@ -135,4 +137,60 @@ fn virtual_declarations_retain_exact_name_ranges_for_unknown_callable() {
     assert!(document.text.contains("; Int Callable Work"));
     assert!(document.text.contains("Default for amount is unknown"));
     assert!(!document.text.contains("EndFunction"));
+}
+
+#[test]
+fn external_signature_reports_unknown_kind_and_default_even_without_source() {
+    let text = "ScriptName User\nFunction Use()\n Int result = Api.Work(7)\nEndFunction\n";
+    let (view, file) =
+        crate::tests::with_declarations(text, external().analysis.external_declarations().to_vec());
+    let help = crate::signature_help(&view, file, text.find('7').unwrap()).unwrap();
+    assert!(help.label.contains("Callable Work"));
+    assert_eq!(help.parameters, ["Int amount = ?"]);
+    assert!(help.label.contains(&help.parameters[0]));
+    assert!(
+        help.documentation
+            .unwrap()
+            .contains("Defaults not recoverable")
+    );
+}
+
+#[test]
+fn external_hover_uses_folded_names_and_distinguishes_member_namespaces() {
+    let view = external();
+    let mut bundle = view.analysis.external_declarations()[0].clone();
+    bundle.scripts[0].members[0].name = "\u{212a}ept".into();
+    bundle.scripts[0].members.push(Member {
+        name: "Kept".into(),
+        documentation: None,
+        flags: Vec::new(),
+        data: MemberData::Property {
+            ty: "Bool".into(),
+            access: folio_format_declarations::PropertyAccess::Auto,
+            initial_literal: None,
+        },
+    });
+    let mut host = AnalysisHost::new();
+    host.set_external_declarations(vec![bundle]);
+    let view = IdeSnapshot::from(folio_build::ProjectAnalysisView {
+        analysis: host.view(),
+        sources: view.sources.clone(),
+        issues: Vec::new(),
+    });
+    for (namespace, expected) in [
+        (folio_hir::MemberNamespace::Callable, "Callable \u{212a}ept"),
+        (folio_hir::MemberNamespace::Property, "Property Kept"),
+    ] {
+        let symbol = Symbol::Member {
+            namespace,
+            script: "API".into(),
+            name: "kept".into(),
+        };
+        assert!(
+            hover_symbol(&view, &symbol)
+                .unwrap()
+                .declaration
+                .contains(expected)
+        );
+    }
 }

@@ -124,7 +124,7 @@ fn prefixed_imports_preserve_ambiguity_and_inherited_global_resolution() {
             .iter()
             .any(|item| symbol_name(&item.symbol) == "Utility")
     );
-    assert!(items.iter().any(|item| matches!(&item.symbol, Symbol::Member { script, name } if script == "Base" && name == "Unique")));
+    assert!(items.iter().any(|item| matches!(&item.symbol, Symbol::Member { script, name, .. } if script == "Base" && name == "Unique")));
 }
 
 #[test]

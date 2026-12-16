@@ -1,8 +1,8 @@
 //! Script declaration, storage, and body assembly for target legalization.
 use super::{
-    Decision, Diagnostic, FlagScope, Function, FunctionLowerer, Instruction, Local, MemberKind, Op,
-    Outcome, Property, Script, Symbol, TargetProfile, UserFlag, Variable, default_value,
-    find_member, flag_bits, literal, member_name, reject, type_name,
+    Decision, Diagnostic, FlagScope, Function, FunctionLowerer, Instruction, MemberKind, Op,
+    Outcome, Property, Script, Symbol, TargetProfile, UserFlag, Variable, default_value, flag_bits,
+    literal, member_name, reject, type_name,
 };
 
 /// Lower variable and property declarations before attaching executable bodies.
@@ -76,6 +76,11 @@ pub(super) fn lower_members(
                 errors,
             ),
             MemberKind::Function { .. } => {},
+            MemberKind::UnknownCallable { .. } => errors.push(reject(
+                "lowering.unknown-callable",
+                "source callable must be identified as an event or function",
+                member.span,
+            )),
         }
     }
 }
@@ -88,16 +93,48 @@ pub(super) fn lower_bodies(
     script: &mut Script,
     errors: &mut Vec<Diagnostic>,
 ) {
+    let mut bodies = vec![None; source.members.len()];
     for body in &source.bodies {
-        let Some(member) = find_member(source, &body.symbol) else {
+        let index = body.member.0;
+        if !source
+            .members
+            .get(index)
+            .is_some_and(|member| matches!(member.kind, MemberKind::Function { .. }))
+            || bodies[index].replace(body).is_some()
+        {
             errors.push(reject(
                 "lowering.missing-member",
-                "body lacks a declaration",
+                "body requires a unique callable declaration",
                 script.source,
             ));
+        }
+    }
+    let layout = super::function::Layout::new(source);
+    for (index, member) in source.members.iter().enumerate() {
+        let MemberKind::Function { native, .. } = member.kind else {
             continue;
         };
-        let mut function = match FunctionLowerer::new(source, member, body, target, user_flags) {
+        let empty;
+        let body = match bodies[index] {
+            Some(body) => body,
+            None if native => {
+                empty = folio_hir::Body {
+                    member: folio_hir::MemberId(index),
+                    nodes: folio_hir::BodyNodes::default(),
+                    entry: Vec::new(),
+                };
+                &empty
+            },
+            None => {
+                errors.push(reject(
+                    "lowering.missing-body",
+                    "non-native callable requires an analyzed body",
+                    member.span,
+                ));
+                continue;
+            },
+        };
+        let mut function = match FunctionLowerer::new(&layout, member, body, target, user_flags) {
             Ok(function) => function,
             Err(error) => {
                 errors.push(error);
@@ -109,7 +146,7 @@ pub(super) fn lower_bodies(
         errors.append(&mut function_errors);
         script.decisions.extend(decisions);
         if let Some(function) = function {
-            if let Symbol::PropertyAccessor { property, name, .. } = &body.symbol {
+            if let Symbol::PropertyAccessor { property, name, .. } = &member.symbol {
                 if let Some(item) = script
                     .properties
                     .iter_mut()
@@ -125,80 +162,6 @@ pub(super) fn lower_bodies(
                 script.functions.push(function);
             }
         }
-    }
-}
-
-/// Native declarations need an ABI entry even though they carry no body.
-pub(super) fn lower_native_members(
-    source: &folio_hir::Script,
-    user_flags: &[UserFlag],
-    script: &mut Script,
-    errors: &mut Vec<Diagnostic>,
-) {
-    // Native source declarations have no body but still need an ABI entry.
-    for member in &source.members {
-        let MemberKind::Function {
-            event,
-            global,
-            native,
-        } = &member.kind
-        else {
-            continue;
-        };
-        if !native
-            || source
-                .bodies
-                .iter()
-                .any(|body| body.symbol == member.symbol)
-        {
-            continue;
-        }
-        let Some(return_type) = type_name(&member.ty) else {
-            continue;
-        };
-        let Some(name) = member_name(&member.symbol) else {
-            continue;
-        };
-        let Some(parameters) = member
-            .parameters
-            .iter()
-            .map(|item| {
-                Some(Local {
-                    name: item.name.clone(),
-                    ty: type_name(&item.ty)?,
-                })
-            })
-            .collect::<Option<Vec<_>>>()
-        else {
-            errors.push(reject(
-                "target.invalid-type",
-                "invalid native parameter type",
-                member.span,
-            ));
-            continue;
-        };
-        script.functions.push(Function {
-            name: name.into(),
-            state: match &member.symbol {
-                Symbol::StateMember { state, .. } => state.clone(),
-                _ => String::new(),
-            },
-            return_type,
-            parameters,
-            locals: Vec::new(),
-            instructions: Vec::new(),
-            flags: flag_bits(
-                &member.flags,
-                user_flags,
-                FlagScope::Function,
-                member.span,
-                errors,
-            ),
-            is_global: *global,
-            is_native: true,
-            is_event: *event,
-            source: member.span,
-        });
     }
 }
 

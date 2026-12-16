@@ -100,9 +100,7 @@ pub(super) fn collect_source_scripts(
                                 name: name.clone(),
                                 parent: parent.clone(),
                                 definition: Some(name_span),
-                                members: BTreeMap::new(),
-                                variables: BTreeMap::new(),
-                                callable_overloads: BTreeMap::new(),
+                                members: super::MemberTable::default(),
                                 states: BTreeMap::new(),
                             }),
                         );
@@ -187,6 +185,14 @@ pub(super) fn collect_source_members(
             .files
             .get_mut(&file)
             .expect("file_scripts only contains initialized source files");
+        let info = world
+            .scripts
+            .get_mut(script_key)
+            .expect("selected source has a signature");
+        if super::reuse::reuse_declarations(view, file, script_key, file_analysis, info) {
+            continue;
+        }
+        let script = Arc::make_mut(info);
         for item in located.iter() {
             if cancelled() {
                 return Err(AnalysisCancelled);
@@ -210,11 +216,6 @@ pub(super) fn collect_source_members(
             let Some(node) = source_declaration_node(view, file, item.range) else {
                 continue;
             };
-            let script = world
-                .scripts
-                .get_mut(script_key)
-                .expect("source script exists");
-            let script = Arc::make_mut(script);
             if let Some(member) = member_from_source(file, &node, &item.declaration, script.dialect)
             {
                 if let Some(property) = enclosing_name(&node, SyntaxKind::PropertyDecl, "property")
@@ -245,12 +246,14 @@ fn register_source_member(
 ) {
     let member_key = key(&member.name);
     let state = enclosing_name(node, SyntaxKind::StateDecl, "state");
-    let table = if let Some(state) = &state {
-        script.states.entry(key(state)).or_default()
-    } else {
-        &mut script.members
+    let previous = match &state {
+        Some(state) => script
+            .states
+            .get(&key(state))
+            .and_then(|members| members.get(&member_key)),
+        None => script.members.get(&member_key),
     };
-    if let Some(previous) = table.get(&member_key) {
+    if let Some(previous) = previous {
         let mut error = diagnostic(
             "semantic.duplicate-member",
             format!("duplicate member {}", member.name),
@@ -268,14 +271,15 @@ fn register_source_member(
         return;
     }
     file_analysis.script.declarations.push(DeclarationFact {
-        symbol: if let Some(state) = state {
+        symbol: if let Some(state) = &state {
             Symbol::StateMember {
                 script: script.name.clone(),
-                state,
+                state: state.clone(),
                 name: member.name.clone(),
             }
         } else {
             Symbol::Member {
+                namespace: member.kind.namespace(),
                 script: script.name.clone(),
                 name: member.name.clone(),
             }
@@ -289,7 +293,15 @@ fn register_source_member(
         .script
         .members
         .push(source_member_fact(node, declaration, &script.name, &member));
-    table.insert(member_key, member);
+    if let Some(state) = state {
+        script
+            .states
+            .entry(key(&state))
+            .or_default()
+            .insert(member_key, member);
+    } else {
+        script.members.insert(member_key, member);
+    }
 }
 
 /// Preserve the source member shape and origin independently of signature indexing.
@@ -307,17 +319,35 @@ fn source_member_fact(
         }
     } else {
         Symbol::Member {
+            namespace: member.kind.namespace(),
             script: script_name.to_owned(),
             name: member.name.clone(),
         }
     };
     let (kind, flags) = source_member_shape(declaration);
-    let parameters = parameter_facts(
+    let mut parameters = parameter_facts(
         member,
         member
             .definition
             .expect("source members retain declaration spans"),
     );
+    if let Some(list) = node
+        .children()
+        .find(|child| child.kind() == SyntaxKind::ParameterList)
+    {
+        for (param, node) in parameters.iter_mut().zip(
+            list.children()
+                .filter(|node| node.kind() == SyntaxKind::Parameter),
+        ) {
+            if let Some(token) = node
+                .children_with_tokens()
+                .filter_map(rowan::NodeOrToken::into_token)
+                .find(|t| t.kind() == SyntaxKind::Ident)
+            {
+                param.span = token_span(param.span.file, &token);
+            }
+        }
+    }
     let initial_literal = folio_papyrus::declaration_initializer(node)
         .and_then(|expr| folio_papyrus::constant_literal_text(&expr));
     MemberFact {
@@ -339,6 +369,10 @@ pub(super) fn export_inherited_members(
     world: &World,
     file_scripts: &BTreeMap<FileId, String>,
 ) {
+    let by_script = file_scripts
+        .iter()
+        .map(|(&file, name)| (name, file))
+        .collect::<BTreeMap<_, _>>();
     // Export the resolved ancestor layout once, so lowering never reopens source or external declarations.
     for (&file, script_key) in file_scripts {
         let mut inherited = Vec::new();
@@ -362,13 +396,9 @@ pub(super) fn export_inherited_members(
                     continue;
                 }
                 let (identity, inherited_member) = match &member.symbol {
-                    Symbol::Member { name, .. } => (
-                        key(name),
-                        parent
-                            .callable_overloads
-                            .get(&key(name))
-                            .or_else(|| parent.members.get(&key(name))),
-                    ),
+                    Symbol::Member { name, .. } => {
+                        (key(name), parent.members.callables.get(&key(name)))
+                    },
                     Symbol::StateMember { state, name, .. } => (
                         format!("{}:{}", key(state), key(name)),
                         parent
@@ -391,9 +421,7 @@ pub(super) fn export_inherited_members(
                     );
                 }
             }
-            if let Some((&parent_file, _)) =
-                file_scripts.iter().find(|(_, key)| **key == parent_key)
-            {
+            if let Some(&parent_file) = by_script.get(&parent_key) {
                 inherited.extend(analysis.files[&parent_file].script.members.iter().cloned());
             } else {
                 let at = analysis.files[&file].script.parent.as_ref().map_or(
@@ -403,23 +431,17 @@ pub(super) fn export_inherited_members(
                     },
                     |name| name.span,
                 );
-                inherited.extend(
-                    parent
-                        .members
-                        .values()
-                        .chain(parent.variables.values())
-                        .chain(parent.callable_overloads.values())
-                        .map(|member| {
-                            external_member_fact(
-                                member,
-                                Symbol::Member {
-                                    script: parent.name.clone(),
-                                    name: member.name.clone(),
-                                },
-                                at,
-                            )
-                        }),
-                );
+                inherited.extend(parent.members.values().map(|member| {
+                    external_member_fact(
+                        member,
+                        Symbol::Member {
+                            namespace: member.kind.namespace(),
+                            script: parent.name.clone(),
+                            name: member.name.clone(),
+                        },
+                        at,
+                    )
+                }));
             }
             current.clone_from(&parent.parent);
         }
@@ -444,81 +466,88 @@ pub(super) fn export_referenced_members(
     world: &World,
     file_scripts: &BTreeMap<FileId, String>,
 ) {
-    // Preserve the declaration kind of cross-script uses for lowering. A typed
-    // member reference alone cannot distinguish a field from a property/function.
+    use folio_hir::{MemberNamespace, SymbolKey};
+    let source_members = analysis
+        .files
+        .values()
+        .flat_map(|file| file.script.members.iter())
+        .map(|member| (SymbolKey::new(&member.symbol), member))
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut exports = Vec::new();
     for &file in file_scripts.keys() {
-        let refs = analysis.files[&file]
-            .script
-            .expressions
+        let script = &analysis.files[&file].script;
+        let mut seen = script
+            .members
             .iter()
-            .filter_map(|expression| {
-                expression
-                    .binding
-                    .as_ref()
-                    .map(|binding| (binding.symbol.clone(), expression.span))
-            })
-            .collect::<Vec<_>>();
-        let mut seen = HashSet::new();
+            .chain(&script.external_members)
+            .map(|member| SymbolKey::new(&member.symbol))
+            .collect::<HashSet<_>>();
         let mut referenced = Vec::new();
-        for (symbol, at) in refs {
-            if !seen.insert(symbol.clone())
-                || analysis.files[&file]
-                    .script
-                    .members
-                    .iter()
-                    .chain(&analysis.files[&file].script.external_members)
-                    .any(|member| member.symbol == symbol)
-            {
+        for (_, fact) in script.expressions() {
+            let Some(binding) = &fact.binding else {
                 continue;
-            }
+            };
+            let symbol = &binding.symbol;
             let (Symbol::Member {
-                script: script_name,
-                name: member_name,
+                script: owner,
+                name,
+                ..
             }
             | Symbol::StateMember {
-                script: script_name,
-                name: member_name,
+                script: owner,
+                name,
                 ..
-            }) = &symbol
+            }) = symbol
             else {
                 continue;
             };
-            let fact = file_scripts
-                .iter()
-                .find(|(_, candidate)| *candidate == &key(script_name))
-                .and_then(|(owner_file, _)| {
-                    analysis.files[owner_file]
-                        .script
-                        .members
-                        .iter()
-                        .find(|member| member.symbol == symbol)
-                        .cloned()
-                })
-                .or_else(|| {
-                    world
-                        .scripts
-                        .get(&key(script_name))
-                        .and_then(|script| match &symbol {
-                            Symbol::StateMember { state, .. } => script
-                                .states
-                                .get(&key(state))
-                                .and_then(|members| members.get(&key(member_name))),
-                            _ => script
-                                .members
-                                .get(&key(member_name))
-                                .or_else(|| script.variables.get(&key(member_name)))
-                                .or_else(|| script.callable_overloads.get(&key(member_name))),
-                        })
-                        .map(|member| external_member_fact(member, symbol.clone(), at))
-                });
-            if let Some(fact) = fact {
-                referenced.push(fact);
+            let identity = SymbolKey::new(symbol);
+            if !seen.insert(identity.clone()) {
+                continue;
+            }
+            if let Some(source) = source_members.get(&identity) {
+                referenced.push((*source).clone());
+                continue;
+            }
+            let Some(owner) = world.scripts.get(&key(owner)) else {
+                continue;
+            };
+            let members = match symbol {
+                Symbol::Member {
+                    namespace: MemberNamespace::Property,
+                    ..
+                } => &owner.members.properties,
+                Symbol::Member {
+                    namespace: MemberNamespace::Variable,
+                    ..
+                } => &owner.members.fields,
+                Symbol::Member {
+                    namespace: MemberNamespace::Callable,
+                    ..
+                } => &owner.members.callables,
+                Symbol::StateMember { state, .. } => {
+                    let Some(members) = owner.states.get(&key(state)) else {
+                        continue;
+                    };
+                    members
+                },
+                _ => continue,
+            };
+            if let Some(member) = members.get(&key(name)) {
+                referenced.push(external_member_fact(
+                    member,
+                    symbol.clone(),
+                    binding.name.span,
+                ));
             }
         }
+        exports.push((file, referenced));
+    }
+    for (file, referenced) in exports {
         analysis
             .files
             .get_mut(&file)
-            .expect("file_scripts only contains initialized source files")
+            .expect("initialized script")
             .script
             .referenced_members = referenced;
     }
@@ -563,7 +592,17 @@ fn parameter_facts(member: &MemberInfo, at: SourceSpan) -> Vec<ParameterFact> {
         .map(|(name, ty, default)| ParameterFact {
             name: name.clone(),
             ty: ty.clone(),
-            default_literal: default.literal().map(str::to_owned),
+            default: match default {
+                folio_format_declarations::ParameterDefault::Required => {
+                    folio_hir::ParameterDefault::Required
+                },
+                folio_format_declarations::ParameterDefault::Unknown => {
+                    folio_hir::ParameterDefault::Unknown
+                },
+                folio_format_declarations::ParameterDefault::Literal(value) => {
+                    folio_hir::ParameterDefault::Literal(value.clone())
+                },
+            },
             span: at,
         })
         .collect()
@@ -576,15 +615,16 @@ fn external_member_fact(member: &super::MemberInfo, symbol: Symbol, at: SourceSp
         kind: match member.kind {
             MemberKind::Variable => HirMemberKind::Variable,
             MemberKind::Property => HirMemberKind::Property {
-                auto: member.property.auto,
-                read_only: member.property.read_only,
+                auto: member.property.auto(),
+                read_only: member.property.read_only(),
             },
-            MemberKind::Function | MemberKind::Event | MemberKind::UnknownCallable => {
-                HirMemberKind::Function {
-                    event: member.kind == MemberKind::Event,
-                    global: member.global,
-                    native: true,
-                }
+            MemberKind::UnknownCallable => HirMemberKind::UnknownCallable {
+                global: member.global,
+            },
+            MemberKind::Function | MemberKind::Event => HirMemberKind::Function {
+                event: member.kind == MemberKind::Event,
+                global: member.global,
+                native: member.native,
             },
         },
         ty: member.ty.clone(),

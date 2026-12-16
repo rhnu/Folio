@@ -1,10 +1,15 @@
 //! Editor symbol views derived from the parser and the shared typed HIR.
 
-use folio_hir::{ExpressionKind, MemberFact, MemberKind, Script, Symbol, Type};
+use std::{borrow::Cow, collections::HashMap};
+
+use folio_hir::{
+    Argument, Body, Dispatch, ExpressionFact, ExpressionKind, MemberFact, MemberKind,
+    ParameterDefault, ParameterFact, Script, Symbol, SymbolKey, Type,
+};
 use folio_papyrus::{SyntaxKind, SyntaxNode};
 use folio_source::{FileId, SourceSpan, TextRange};
 
-use crate::{IdeSnapshot, display_type};
+use crate::{IdeSnapshot, display_type, navigation::name as symbol_name};
 
 fn contains(span: SourceSpan, byte: usize) -> bool {
     span.range.start <= byte && byte < span.range.end
@@ -38,26 +43,83 @@ pub(crate) fn owner_script(symbol: &Symbol) -> Option<String> {
     }
 }
 
-fn symbol_name(symbol: &Symbol) -> &str {
-    match symbol {
-        Symbol::Script(name)
-        | Symbol::ParentReceiver { script: name }
-        | Symbol::Intrinsic { name }
-        | Symbol::Member { name, .. }
-        | Symbol::StateMember { name, .. }
-        | Symbol::PropertyAccessor { name, .. }
-        | Symbol::Parameter { name, .. }
-        | Symbol::Local { name, .. } => name,
-    }
-}
-
-pub(crate) fn find_member<'a>(script: &'a Script, symbol: &Symbol) -> Option<&'a MemberFact> {
+fn members(script: &Script) -> impl Iterator<Item = &MemberFact> {
     script
         .members
         .iter()
         .chain(&script.external_members)
         .chain(&script.referenced_members)
-        .find(|member| &member.symbol == symbol)
+}
+
+pub(crate) fn find_member<'a>(script: &'a Script, symbol: &Symbol) -> Option<&'a MemberFact> {
+    let key = SymbolKey::new(symbol);
+    members(script).find(|member| SymbolKey::new(&member.symbol) == key)
+}
+
+/// Batch queries reuse member identities without walking all SDK members per expression.
+pub(crate) struct MemberIndex<'a>(HashMap<SymbolKey, &'a MemberFact>);
+
+impl<'a> MemberIndex<'a> {
+    pub(crate) fn new(script: &'a Script) -> Self {
+        let mut index = HashMap::new();
+        for member in members(script) {
+            index
+                .entry(SymbolKey::new(&member.symbol))
+                .or_insert(member);
+        }
+        Self(index)
+    }
+
+    fn get(&self, symbol: &Symbol) -> Option<&'a MemberFact> {
+        self.0.get(&SymbolKey::new(symbol)).copied()
+    }
+
+    /// Only checked calls have a target and a usable parameter map.
+    pub(crate) fn call<'b>(
+        &self,
+        body: &Body,
+        expression: &'b ExpressionFact,
+    ) -> Option<(Cow<'a, MemberFact>, &'b [Argument])> {
+        let ExpressionKind::Call {
+            callee,
+            target: Some(target),
+            arguments,
+            ..
+        } = &expression.kind
+        else {
+            return None;
+        };
+        let callee = &body[*callee];
+        let binding = callee.binding.as_ref()?;
+        let member = if matches!(binding.symbol, Symbol::Intrinsic { .. }) {
+            let receiver = match target.dispatch {
+                Dispatch::ArrayFind { array, .. } => Some(&body[array].ty),
+                Dispatch::Method {
+                    receiver: Some(owner),
+                } => Some(&body[owner].ty),
+                _ => None,
+            };
+            Cow::Owned(crate::presentation::intrinsic_call_member(
+                callee, receiver,
+            )?)
+        } else {
+            Cow::Borrowed(self.get(&binding.symbol)?)
+        };
+        Some((member, arguments))
+    }
+}
+
+fn parameter_label(parameter: &ParameterFact) -> String {
+    let default = match &parameter.default {
+        ParameterDefault::Literal(value) => format!(" = {value}"),
+        ParameterDefault::Required => String::new(),
+        ParameterDefault::Unknown => " = ?".into(),
+    };
+    format!(
+        "{} {}{default}",
+        display_type(&parameter.ty),
+        parameter.name
+    )
 }
 
 pub(crate) fn signature(member: &MemberFact) -> String {
@@ -65,21 +127,17 @@ pub(crate) fn signature(member: &MemberFact) -> String {
     let args = member
         .parameters
         .iter()
-        .map(|parameter| {
-            let default = parameter
-                .default_literal
-                .as_ref()
-                .map_or(String::new(), |value| format!(" = {value}"));
-            format!(
-                "{} {}{default}",
-                display_type(&parameter.ty),
-                parameter.name
-            )
-        })
+        .map(parameter_label)
         .collect::<Vec<_>>()
         .join(", ");
     let base = match member.kind {
         MemberKind::Function { event: true, .. } => format!("Event {name}({args})"),
+        MemberKind::UnknownCallable { .. } if member.ty == Type::Void => {
+            format!("Callable {name}({args})")
+        },
+        MemberKind::UnknownCallable { .. } => {
+            format!("{} Callable {name}({args})", display_type(&member.ty))
+        },
         MemberKind::Function { .. } if member.ty == Type::Void => {
             format!("Function {name}({args})")
         },
@@ -89,7 +147,13 @@ pub(crate) fn signature(member: &MemberFact) -> String {
         MemberKind::Property { .. } => format!("{} Property {name}", display_type(&member.ty)),
         MemberKind::Variable => format!("{} {name}", display_type(&member.ty)),
     };
-    if member.flags.is_empty() {
+    let global = matches!(
+        member.kind,
+        MemberKind::Function { global: true, .. } | MemberKind::UnknownCallable { global: true }
+    );
+    if member.flags.is_empty() && global {
+        format!("{base} Global")
+    } else if member.flags.is_empty() {
         base
     } else {
         format!("{base} {}", member.flags.join(" "))
@@ -182,24 +246,7 @@ pub(crate) fn script_reference_token(
 
 /// Navigates only to selected PSC source spans; external declaration carriers have no `FileId`.
 pub fn source_declaration(view: &IdeSnapshot, file: FileId, byte: usize) -> Option<SourceSpan> {
-    if let Some(span) = view.analysis.definition(file, byte) {
-        return Some(span);
-    }
-    let script = view.analysis.hir(file)?;
-    if let Some(name) = &script.name
-        && contains(name.span, byte)
-    {
-        return Some(name.span);
-    }
-    if let Some(declaration) = script
-        .declarations
-        .iter()
-        .find(|item| contains(item.span, byte))
-    {
-        return Some(declaration.span);
-    }
-    let (target_name, _) = script_reference(view, file, byte)?;
-    view.script_definition(&target_name)
+    crate::symbol_at(view, file, byte)?.definition
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -223,26 +270,30 @@ pub struct SemanticToken {
     pub readonly: bool,
 }
 
-fn member_kind(script: &Script, symbol: &Symbol) -> SemanticTokenKind {
-    match find_member(script, symbol).map(|item| &item.kind) {
-        Some(MemberKind::Function { event: true, .. }) => SemanticTokenKind::Event,
-        Some(MemberKind::Function { global: true, .. }) => SemanticTokenKind::Function,
-        Some(MemberKind::Function { .. }) => SemanticTokenKind::Method,
-        Some(MemberKind::Property { .. }) => SemanticTokenKind::Property,
-        Some(MemberKind::Variable) | None => SemanticTokenKind::Variable,
-    }
-}
-
-fn classify(script: &Script, symbol: &Symbol) -> SemanticTokenKind {
-    match symbol {
+fn classify(index: &MemberIndex<'_>, symbol: &Symbol) -> (SemanticTokenKind, bool) {
+    let kind = match symbol {
         Symbol::Script(_) | Symbol::ParentReceiver { .. } => SemanticTokenKind::Class,
         Symbol::Intrinsic { .. } => SemanticTokenKind::Method,
         Symbol::Member { .. } | Symbol::StateMember { .. } | Symbol::PropertyAccessor { .. } => {
-            member_kind(script, symbol)
+            match index.get(symbol).map(|item| &item.kind) {
+                Some(MemberKind::Function { event: true, .. }) => SemanticTokenKind::Event,
+                Some(
+                    MemberKind::Function { global: true, .. }
+                    | MemberKind::UnknownCallable { global: true },
+                ) => SemanticTokenKind::Function,
+                Some(MemberKind::Function { .. } | MemberKind::UnknownCallable { .. }) => {
+                    SemanticTokenKind::Method
+                },
+                Some(MemberKind::Property { read_only, .. }) => {
+                    return (SemanticTokenKind::Property, *read_only);
+                },
+                Some(MemberKind::Variable) | None => SemanticTokenKind::Variable,
+            }
         },
         Symbol::Parameter { .. } => SemanticTokenKind::Parameter,
         Symbol::Local { .. } => SemanticTokenKind::Variable,
-    }
+    };
+    (kind, false)
 }
 
 /// Classifies identifiers using typed bindings, plus parser roles for type names.
@@ -293,56 +344,23 @@ pub fn semantic_tokens(view: &IdeSnapshot, file: FileId) -> Vec<SemanticToken> {
             }
         }
     }
-    if let Some(name) = &script.name {
-        add(name.span.range, SemanticTokenKind::Class, true, false);
-    }
     if let Some(parent) = &script.parent {
         add(parent.span.range, SemanticTokenKind::Class, false, false);
     }
-    for declaration in &script.declarations {
-        let kind = classify(&script, &declaration.symbol);
-        let readonly = find_member(&script, &declaration.symbol).is_some_and(|item| {
-            matches!(
-                item.kind,
-                MemberKind::Property {
-                    read_only: true,
-                    ..
-                }
-            )
-        });
-        add(declaration.span.range, kind, true, readonly);
-    }
-    for expression in &script.expressions {
-        if let ExpressionKind::Member { owner, name } = &expression.kind
-            && folio_analysis::intrinsic_signature(&name.text, Some(&owner.ty))
-                .is_some_and(|signature| !signature.callable)
-        {
-            add(name.span.range, SemanticTokenKind::Property, false, true);
-        }
-        if let Some(binding) = &expression.binding {
-            let kind = classify(&script, &binding.symbol);
-            let readonly = find_member(&script, &binding.symbol).is_some_and(|item| {
-                matches!(
-                    item.kind,
-                    MemberKind::Property {
-                        read_only: true,
-                        ..
-                    }
-                )
-            });
-            add(binding.name.span.range, kind, false, readonly);
-        }
-    }
-    for occurrence in crate::navigation::occurrences(view, file)
-        .iter()
-        .filter(|item| matches!(item.symbol, Symbol::Parameter { .. }))
-    {
+    let index = MemberIndex::new(&script);
+    for occurrence in crate::navigation::occurrences(view, file) {
+        let (kind, readonly) = classify(&index, &occurrence.symbol);
         add(
             occurrence.span.range,
-            SemanticTokenKind::Parameter,
+            kind,
             occurrence.definition == Some(occurrence.span),
-            false,
+            readonly,
         );
+    }
+    for (_, expression) in script.expressions() {
+        if let ExpressionKind::ArrayLength { name, .. } = &expression.kind {
+            add(name.span.range, SemanticTokenKind::Property, false, true);
+        }
     }
     tokens.into_values().collect()
 }
@@ -357,8 +375,8 @@ pub struct DocumentSymbol {
     pub children: Vec<Self>,
 }
 
-fn declaration_name(node: &SyntaxNode, keyword: &str) -> Option<(String, TextRange)> {
-    let mut after = false;
+pub(crate) fn declaration_name(node: &SyntaxNode, keyword: &str) -> Option<(String, TextRange)> {
+    let mut after = keyword.is_empty();
     for token in node
         .children_with_tokens()
         .filter_map(folio_papyrus::SyntaxElement::into_token)
@@ -367,14 +385,7 @@ fn declaration_name(node: &SyntaxNode, keyword: &str) -> Option<(String, TextRan
             continue;
         }
         if after {
-            let range = token.text_range();
-            return Some((
-                token.text().to_string(),
-                TextRange {
-                    start: usize::from(range.start()),
-                    end: usize::from(range.end()),
-                },
-            ));
+            return Some((token.text().into(), token_range(&token)));
         }
         after = token.text().eq_ignore_ascii_case(keyword);
     }
@@ -391,22 +402,7 @@ fn node_symbol(node: &SyntaxNode, script: &Script) -> Option<DocumentSymbol> {
         SyntaxKind::VariableDecl => (13, ""),
         _ => return None,
     };
-    let (name, selection_range) = if keyword.is_empty() {
-        let token = node
-            .children_with_tokens()
-            .filter_map(folio_papyrus::SyntaxElement::into_token)
-            .find(|token| token.kind() == SyntaxKind::Ident)?;
-        let range = token.text_range();
-        (
-            token.text().to_string(),
-            TextRange {
-                start: usize::from(range.start()),
-                end: usize::from(range.end()),
-            },
-        )
-    } else {
-        declaration_name(node, keyword)?
-    };
+    let (name, selection_range) = declaration_name(node, keyword)?;
     let member = script
         .members
         .iter()
@@ -478,66 +474,48 @@ pub struct SignatureInfo {
 /// Uses the innermost typed call and its declaration-order argument map.
 pub fn signature_help(view: &IdeSnapshot, file: FileId, byte: usize) -> Option<SignatureInfo> {
     let script = view.analysis.hir(file)?;
-    let call = script
-        .expressions
-        .iter()
-        .filter(|fact| {
+    let (body, call) = script
+        .expressions()
+        .filter(|(_, fact)| {
             fact.span.range.start <= byte
                 && byte <= fact.span.range.end
                 && matches!(fact.kind, ExpressionKind::Call { .. })
         })
-        .min_by_key(|fact| fact.span.range.end - fact.span.range.start)?;
-    let ExpressionKind::Call {
-        callee,
-        arguments,
-        argument_ordinals,
-        ..
-    } = &call.kind
-    else {
-        return None;
-    };
-    let binding = callee.binding.as_ref()?;
-    let intrinsic = crate::presentation::intrinsic_call_member(callee);
-    let member = find_member(&script, &binding.symbol).or(intrinsic.as_ref())?;
-    if !matches!(member.kind, MemberKind::Function { .. }) {
-        return None;
-    }
-    let source_index = arguments
+        .min_by_key(|(_, fact)| fact.span.range.end - fact.span.range.start)?;
+    let (member, arguments) = MemberIndex::new(&script).call(body, call)?;
+    let active_parameter = if let Some(current) = arguments
         .iter()
-        .take_while(|arg| arg.span.range.end < byte)
-        .count();
-    let active_parameter = argument_ordinals
-        .get(source_index)
-        .copied()
-        .unwrap_or(source_index)
-        .min(member.parameters.len().saturating_sub(1));
-    let presentation = crate::hover_symbol(view, &binding.symbol);
+        .find(|arg| body[arg.value].span.range.end >= byte)
+    {
+        current.parameter?
+    } else {
+        // An incomplete trailing comma has no argument node yet.
+        (0..member.parameters.len())
+            .find(|slot| !arguments.iter().any(|arg| arg.parameter == Some(*slot)))
+            .unwrap_or_else(|| member.parameters.len().saturating_sub(1))
+    };
+    let presentation = crate::hover_symbol(view, &member.symbol);
+    let unknown_default = member
+        .parameters
+        .iter()
+        .any(|parameter| parameter.default == ParameterDefault::Unknown);
     let documentation = presentation.as_ref().and_then(|hover| {
         let mut parts = hover.documentation.iter().cloned().collect::<Vec<_>>();
-        parts.extend(
-            hover
-                .details
-                .iter()
-                .filter(|detail| detail.contains("not recoverable"))
-                .cloned(),
-        );
+        if unknown_default || matches!(member.kind, MemberKind::UnknownCallable { .. }) {
+            parts.extend(hover.details.iter().cloned());
+        }
         (!parts.is_empty()).then(|| parts.join("\n\n"))
     });
+    // Keep parameter labels literal substrings of the displayed signature.
+    // Unknown defaults remain visible even with documentation disabled.
+    let label = presentation
+        .filter(|_| !unknown_default)
+        .map_or_else(|| signature(&member), |hover| hover.declaration);
     Some(SignatureInfo {
         documentation,
-        symbol: Some(binding.symbol.clone()),
-        label: presentation.map_or_else(|| signature(member), |hover| hover.declaration),
-        parameters: member
-            .parameters
-            .iter()
-            .map(|item| {
-                let default = item
-                    .default_literal
-                    .as_ref()
-                    .map_or(String::new(), |value| format!(" = {value}"));
-                format!("{} {}{default}", display_type(&item.ty), item.name)
-            })
-            .collect(),
+        symbol: Some(member.symbol.clone()),
+        label,
+        parameters: member.parameters.iter().map(parameter_label).collect(),
         active_parameter,
     })
 }

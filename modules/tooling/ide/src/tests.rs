@@ -15,6 +15,28 @@ pub(crate) fn project(texts: &[(&str, &str)]) -> IdeSnapshot {
         .into()
 }
 
+pub(crate) fn with_declarations(
+    text: &str,
+    declarations: Vec<folio_format_declarations::DeclarationBundle>,
+) -> (IdeSnapshot, FileId) {
+    let mut host = folio_analysis::AnalysisHost::new();
+    host.set_external_declarations(declarations);
+    let file = FileId(0);
+    host.upsert(
+        file,
+        folio_source::Revision(1),
+        text.into(),
+        folio_papyrus::PapyrusDialect::Skyrim,
+    )
+    .unwrap();
+    let view = IdeSnapshot::from(folio_build::ProjectAnalysisView {
+        analysis: host.view(),
+        sources: BTreeMap::default(),
+        issues: Vec::new(),
+    });
+    (view, file)
+}
+
 pub(crate) fn file(view: &IdeSnapshot, name: &str) -> FileId {
     *view
         .sources

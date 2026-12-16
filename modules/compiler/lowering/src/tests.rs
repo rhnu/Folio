@@ -1,7 +1,12 @@
-use folio_hir::{Binding, Body, NameRef, StateFact};
-use folio_source::{FileId, TextRange};
+use folio_hir::{
+    BinaryOperator, CallTarget, Dispatch, MemberNamespace, ParameterDefault, Place, StateFact,
+    UnaryOperator,
+};
 
 use super::*;
+#[path = "../tests/common/hir.rs"]
+mod hir;
+use hir::{TestBody, argument, at as span, callable, name, script, symbol};
 
 mod capacity;
 mod integers;
@@ -21,30 +26,9 @@ fn external_literal_trivia_is_normalized_before_target_values() {
     );
 }
 
-fn span() -> SourceSpan {
-    SourceSpan {
-        file: FileId(1),
-        range: TextRange { start: 0, end: 1 },
-    }
-}
-
-fn name(text: &str) -> NameRef {
-    NameRef {
-        text: text.into(),
-        span: span(),
-    }
-}
-
-fn symbol(name: &str) -> Symbol {
-    Symbol::Member {
-        script: "Example".into(),
-        name: name.into(),
-    }
-}
-
 fn property(read_only: bool) -> MemberFact {
     MemberFact {
-        symbol: symbol("Amount"),
+        symbol: symbol(MemberNamespace::Property, "Amount"),
         kind: MemberKind::Property {
             auto: true,
             read_only,
@@ -54,24 +38,6 @@ fn property(read_only: bool) -> MemberFact {
         flags: vec![if read_only { "autoreadonly" } else { "auto" }.into()],
         initial_literal: Some("0x10".into()),
         span: span(),
-    }
-}
-
-fn script(members: Vec<MemberFact>) -> folio_hir::Script {
-    folio_hir::Script {
-        name: Some(name("Example")),
-        members,
-        ..Default::default()
-    }
-}
-
-fn expression(ty: Type, kind: ExpressionKind) -> ExpressionFact {
-    ExpressionFact {
-        span: span(),
-        ty,
-        kind,
-        binding: None,
-        conversion: None,
     }
 }
 
@@ -106,36 +72,21 @@ fn conditional_and_custom_flags_route_to_declared_storage_and_property_scopes() 
 #[test]
 fn read_only_property_has_a_literal_getter_without_persistent_storage() {
     let mut source = script(vec![property(true)]);
-    let read = ExpressionFact {
-        binding: Some(Binding {
-            name: name("Amount"),
-            symbol: symbol("Amount"),
-            definition: None,
-        }),
-        ..expression(Type::Int, ExpressionKind::Reference(name("Amount")))
-    };
-    source.members.push(MemberFact {
-        symbol: symbol("Read"),
-        kind: MemberKind::Function {
-            event: false,
-            global: false,
-            native: false,
-        },
-        ty: Type::Int,
-        parameters: vec![],
-        flags: vec![],
-        initial_literal: None,
-        span: span(),
-    });
-    source.bodies.push(Body {
-        symbol: symbol("Read"),
-        return_type: Type::Int,
-        parameters: vec![],
-        statements: vec![Statement::Return {
+    let mut body = TestBody::default();
+    let read = body.bound(
+        "Amount",
+        Type::Int,
+        ExpressionKind::Place(Place::AutoProperty { read_only: true }),
+        symbol(MemberNamespace::Property, "Amount"),
+    );
+    body.define(
+        &mut source,
+        callable("Read", Type::Int, false),
+        vec![Statement::Return {
             span: span(),
             value: Some(read),
         }],
-    });
+    );
     let output = lower_script(&source, TargetProfile::skyrim_se(), &[]).unwrap();
     assert_eq!(output.variables, [] as [folio_mir::Variable; 0]);
     assert!(output.properties[0].auto_var.is_none());
@@ -181,13 +132,14 @@ fn read_only_property_rejects_flags_that_require_absent_storage() {
 #[test]
 fn private_fields_preserve_owners_without_conflicting_with_child_storage() {
     let mut own = property(false);
-    own.symbol = symbol("x");
+    own.symbol = symbol(MemberNamespace::Variable, "x");
     own.kind = MemberKind::Variable;
     own.flags.clear();
     let mut source = script(vec![own.clone()]);
     for owner in ["Parent", "Grandparent"] {
         let mut inherited = own.clone();
         inherited.symbol = Symbol::Member {
+            namespace: MemberNamespace::Variable,
             script: owner.into(),
             name: "x".into(),
         };
@@ -235,64 +187,51 @@ fn integer_decoder_is_used_for_literals_and_signed_decimal_minimum() {
     assert_eq!(literal("0x10", &Type::Float), Some(Value::Float(16.0)));
 }
 
-fn function_program(statements: Vec<Statement>) -> folio_hir::Script {
-    let mut input = script(vec![MemberFact {
-        symbol: symbol("Run"),
-        kind: MemberKind::Function {
-            event: false,
-            global: false,
-            native: false,
-        },
-        ty: Type::Void,
-        parameters: vec![],
-        flags: vec![],
-        initial_literal: None,
-        span: span(),
-    }]);
-    input.bodies.push(Body {
-        symbol: symbol("Run"),
-        return_type: Type::Void,
-        parameters: vec![],
-        statements,
-    });
-    input
-}
-
 #[test]
 fn sibling_local_identities_have_independent_slots_and_uninitialized_loop_locals_are_not_reset() {
     let declaration = |identity| folio_hir::DeclarationFact {
         symbol: Symbol::Local {
-            owner: Box::new(symbol("Run")),
+            owner: Box::new(symbol(MemberNamespace::Callable, "Use")),
             name: "x".into(),
             identity,
         },
         ty: Type::Int,
         span: span(),
     };
-    let condition = || expression(Type::Bool, ExpressionKind::Literal("false".into()));
-    let input = function_program(vec![
-        Statement::If {
-            span: span(),
-            condition: condition(),
-            then_branch: vec![Statement::Variable {
-                declaration: declaration(1),
-                value: Some(expression(Type::Int, ExpressionKind::Literal("1".into()))),
-            }],
-            else_if: vec![],
-            else_branch: vec![Statement::Variable {
-                declaration: declaration(2),
-                value: Some(expression(Type::Int, ExpressionKind::Literal("2".into()))),
-            }],
-        },
-        Statement::While {
-            span: span(),
-            condition: condition(),
-            body: vec![Statement::Variable {
-                declaration: declaration(3),
-                value: None,
-            }],
-        },
-    ]);
+    let mut body = TestBody::default();
+    let first = body.literal(Type::Int, 1);
+    let second = body.literal(Type::Int, 2);
+    let then_local = body.nodes.push_stmt(Statement::Variable {
+        declaration: declaration(1),
+        value: Some(first),
+    });
+    let else_local = body.nodes.push_stmt(Statement::Variable {
+        declaration: declaration(2),
+        value: Some(second),
+    });
+    let loop_local = body.nodes.push_stmt(Statement::Variable {
+        declaration: declaration(3),
+        value: None,
+    });
+    let branch = body.literal(Type::Bool, false);
+    let repeat = body.literal(Type::Bool, false);
+    let input = body.program(
+        vec![
+            Statement::If {
+                span: span(),
+                condition: branch,
+                then_branch: vec![then_local],
+                else_if: vec![],
+                else_branch: vec![else_local],
+            },
+            Statement::While {
+                span: span(),
+                condition: repeat,
+                body: vec![loop_local],
+            },
+        ],
+        Type::Void,
+    );
     let output = lower_script(&input, TargetProfile::skyrim_se(), &[]).unwrap();
     let function = &output.functions[0];
     assert_eq!(function.locals.len(), 3);
@@ -317,48 +256,52 @@ fn sibling_local_identities_have_independent_slots_and_uninitialized_loop_locals
 
 #[test]
 fn legal_parent_call_remains_callparent_and_parent_values_are_rejected() {
-    let mut owner = expression(
-        Type::Script("Base".into()),
-        ExpressionKind::Reference(name("Parent")),
-    );
-    owner.binding = Some(Binding {
-        name: name("Parent"),
-        symbol: Symbol::ParentReceiver {
-            script: "Base".into(),
-        },
-        definition: None,
-    });
-    let mut callee = expression(
+    let parent = |body: &mut TestBody| {
+        body.bound(
+            "Parent",
+            Type::Script("Base".into()),
+            ExpressionKind::Reference(name("Parent")),
+            Symbol::ParentReceiver {
+                script: "Base".into(),
+            },
+        )
+    };
+    let mut body = TestBody::default();
+    let owner = parent(&mut body);
+    let callee = body.bound(
+        "F",
         Type::Void,
         ExpressionKind::Member {
-            owner: Box::new(owner.clone()),
+            owner,
             name: name("F"),
         },
-    );
-    callee.binding = Some(Binding {
-        name: name("F"),
-        symbol: Symbol::Member {
+        Symbol::Member {
+            namespace: MemberNamespace::Callable,
             script: "Base".into(),
             name: "F".into(),
         },
-        definition: None,
-    });
-    let call = expression(
+    );
+    let call = body.expr(
         Type::Void,
         ExpressionKind::Call {
-            callee: Box::new(callee),
+            callee,
+            target: Some(CallTarget {
+                name: "F".into(),
+                dispatch: Dispatch::Parent,
+                parameters: vec![],
+            }),
             arguments: vec![],
-            argument_ordinals: vec![],
             parameter_defaults: vec![],
-            is_global: false,
         },
     );
-    let input = function_program(vec![Statement::Expression(call)]);
+    let input = body.program(vec![Statement::Expression(call)], Type::Void);
     let output = lower_script(&input, TargetProfile::skyrim_se(), &[]).unwrap();
     assert!(
         matches!(&output.functions[0].instructions[0].op, Op::CallParent { name, .. } if name == "F")
     );
-    let invalid = function_program(vec![Statement::Expression(owner)]);
+    let mut body = TestBody::default();
+    let owner = parent(&mut body);
+    let invalid = body.program(vec![Statement::Expression(owner)], Type::Void);
     assert!(
         lower_script(&invalid, TargetProfile::skyrim_se(), &[])
             .unwrap_err()
@@ -369,65 +312,45 @@ fn legal_parent_call_remains_callparent_and_parent_values_are_rejected() {
 
 #[test]
 fn hexadecimal_defaults_arrays_and_signed_minimum_share_the_literal_decoder() {
-    let constructor = expression(
+    let mut body = TestBody::default();
+    let length = body.literal(Type::Int, "0x10");
+    let constructor = body.expr(
         Type::Array(Box::new(Type::Int)),
         ExpressionKind::NewArray {
             element_type: Type::Int,
-            length: Box::new(expression(
-                Type::Int,
-                ExpressionKind::Literal("0x10".into()),
-            )),
+            length,
         },
     );
-    let minimum = expression(
+    let operand = body.literal(Type::Int, "2147483648");
+    let minimum = body.expr(
         Type::Int,
         ExpressionKind::Unary {
-            operator: "-".into(),
-            operand: Box::new(expression(
-                Type::Int,
-                ExpressionKind::Literal("2147483648".into()),
-            )),
+            operator: UnaryOperator::Negative,
+            operand,
         },
     );
-    let mut callee = expression(Type::Void, ExpressionKind::Reference(name("WithDefault")));
-    callee.binding = Some(Binding {
-        name: name("WithDefault"),
-        symbol: symbol("WithDefault"),
-        definition: None,
-    });
-    let call = expression(
+    let call = body.method(
+        "WithDefault",
         Type::Void,
-        ExpressionKind::Call {
-            callee: Box::new(callee),
-            arguments: vec![],
-            argument_ordinals: vec![],
-            parameter_defaults: vec![Some((Type::Int, "0x10".into()))],
-            is_global: false,
-        },
+        vec![],
+        &[(Type::Int, Some("0x10"))],
     );
-    let mut input = function_program(vec![
-        Statement::Expression(constructor),
-        Statement::Expression(minimum),
-        Statement::Expression(call),
-    ]);
-    input.members.push(MemberFact {
-        symbol: symbol("WithDefault"),
-        kind: MemberKind::Function {
-            event: false,
-            global: false,
-            native: true,
-        },
-        ty: Type::Void,
-        parameters: vec![folio_hir::ParameterFact {
-            name: "value".into(),
-            ty: Type::Int,
-            default_literal: Some("0x10".into()),
-            span: span(),
-        }],
-        flags: vec![],
-        initial_literal: None,
+    let mut input = body.program(
+        vec![
+            Statement::Expression(constructor),
+            Statement::Expression(minimum),
+            Statement::Expression(call),
+        ],
+        Type::Void,
+    );
+    let mut member = callable("WithDefault", Type::Void, true);
+    member.parameters.push(folio_hir::ParameterFact {
+        name: "value".into(),
+        ty: Type::Int,
+        default: ParameterDefault::Literal("0x10".into()),
         span: span(),
     });
+    input.members.push(member);
     let output = lower_script(&input, TargetProfile::skyrim_se(), &[]).unwrap();
     let instructions = &output.functions[0].instructions;
     assert!(instructions.iter().any(|instruction| matches!(
@@ -450,40 +373,32 @@ fn hexadecimal_defaults_arrays_and_signed_minimum_share_the_literal_decoder() {
 
 #[test]
 fn call_defaults_fill_earlier_slots_without_reordering_argument_evaluation() {
-    let call = |callee_name: &str, arguments, argument_ordinals, parameter_defaults| {
-        let mut callee = expression(Type::Int, ExpressionKind::Reference(name(callee_name)));
-        callee.binding = Some(Binding {
-            name: name(callee_name),
-            symbol: symbol(callee_name),
-            definition: None,
-        });
-        expression(
-            Type::Int,
-            ExpressionKind::Call {
-                callee: Box::new(callee),
-                arguments,
-                argument_ordinals,
-                parameter_defaults,
-                is_global: false,
-            },
-        )
-    };
-    let driver = || call("Driver", vec![], vec![], vec![]);
-    let destination = || call("Destination", vec![], vec![], vec![]);
-    let input = function_program(vec![
-        Statement::Expression(call(
-            "Travel",
-            vec![driver()],
-            vec![1],
-            vec![Some((Type::Int, "-1".into())), None],
-        )),
-        Statement::Expression(call(
-            "Travel",
-            vec![driver(), destination()],
-            vec![1, 0],
-            vec![None, None],
-        )),
-    ]);
+    let mut body = TestBody::default();
+    let driver = body.method("Driver", Type::Int, vec![], &[]);
+    let defaulted = body.method(
+        "Travel",
+        Type::Int,
+        vec![argument(driver, 1, Some("driver"))],
+        &[(Type::Int, Some("-1")), (Type::Int, None)],
+    );
+    let driver = body.method("Driver", Type::Int, vec![], &[]);
+    let destination = body.method("Destination", Type::Int, vec![], &[]);
+    let reordered = body.method(
+        "Travel",
+        Type::Int,
+        vec![
+            argument(driver, 1, Some("driver")),
+            argument(destination, 0, Some("destination")),
+        ],
+        &[(Type::Int, None), (Type::Int, None)],
+    );
+    let input = body.program(
+        vec![
+            Statement::Expression(defaulted),
+            Statement::Expression(reordered),
+        ],
+        Type::Void,
+    );
     let output = lower_script(&input, TargetProfile::skyrim_se(), &[]).unwrap();
     let calls: Vec<_> = output.functions[0]
         .instructions
@@ -511,6 +426,7 @@ fn call_defaults_fill_earlier_slots_without_reordering_argument_evaluation() {
 fn override_signatures_compare_script_and_array_types_case_insensitively() {
     let inherited = MemberFact {
         symbol: Symbol::Member {
+            namespace: MemberNamespace::Callable,
             script: "Base".into(),
             name: "Work".into(),
         },
@@ -523,7 +439,7 @@ fn override_signatures_compare_script_and_array_types_case_insensitively() {
         parameters: vec![folio_hir::ParameterFact {
             name: "values".into(),
             ty: Type::from_spelling("Example[]", folio_profiles::PapyrusDialect::Skyrim),
-            default_literal: None,
+            default: ParameterDefault::Required,
             span: span(),
         }],
         flags: vec![],
@@ -531,7 +447,7 @@ fn override_signatures_compare_script_and_array_types_case_insensitively() {
         span: span(),
     };
     let mut ordinary = inherited.clone();
-    ordinary.symbol = symbol("Work");
+    ordinary.symbol = symbol(MemberNamespace::Callable, "Work");
     ordinary.ty = Type::from_spelling("example", folio_profiles::PapyrusDialect::Skyrim);
     ordinary.parameters[0].ty =
         Type::from_spelling("EXAMPLE[]", folio_profiles::PapyrusDialect::Skyrim);
@@ -581,6 +497,7 @@ fn named_state_signature_ignores_ancestor_global_functions() {
     };
     let instance = MemberFact {
         symbol: Symbol::Member {
+            namespace: MemberNamespace::Callable,
             script: "Base".into(),
             name: "Work".into(),
         },
@@ -588,6 +505,7 @@ fn named_state_signature_ignores_ancestor_global_functions() {
     };
     let global = MemberFact {
         symbol: Symbol::Member {
+            namespace: MemberNamespace::Callable,
             script: "Middle".into(),
             name: "Work".into(),
         },

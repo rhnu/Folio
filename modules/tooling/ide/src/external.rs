@@ -1,10 +1,10 @@
 //! Pure navigation into a supplied PSC snapshot; never resolves filesystem paths.
 
-use folio_hir::Symbol;
+use folio_hir::{MemberNamespace, Symbol, SymbolKey};
 use folio_papyrus::{PapyrusDialect, SyntaxKind, SyntaxNode, parse};
 use folio_source::{FileId, TextRange};
 
-use crate::IdeSnapshot;
+use crate::{IdeSnapshot, symbols::declaration_name};
 
 /// Preserve the selected semantic owner when navigating inherited external members.
 pub fn referenced_symbol(view: &IdeSnapshot, file: FileId, byte: usize) -> Option<Symbol> {
@@ -43,32 +43,20 @@ pub fn external_declaration_symbol(
             // Metadata flags can also be legal script names. Only names in
             // ScriptName and Extends positions refer to script definitions.
             let declared = ["scriptname", "extends"].iter().any(|word| {
-                name_after(&parent, word).is_some_and(|(_, location)| location == range)
+                declaration_name(&parent, word).is_some_and(|(_, location)| location == range)
             });
             return declared.then(|| Symbol::Script(token.text().into()));
         },
         _ => {},
     }
-    let (name, declaration, state) = exported_member(&parent)?;
-    if declaration != range {
-        return None;
-    }
     let script = root
         .children()
         .find(|node| node.kind() == SyntaxKind::ScriptDecl)?;
-    let (owner, _) = name_after(&script, "scriptname")?;
-    let symbol = if let Some(state) = state {
-        Symbol::StateMember {
-            script: owner,
-            state,
-            name,
-        }
-    } else {
-        Symbol::Member {
-            script: owner,
-            name,
-        }
-    };
+    let (owner, _) = declaration_name(&script, "scriptname")?;
+    let (symbol, declaration) = exported_member(&parent, &owner)?;
+    if declaration != range {
+        return None;
+    }
     (declaration_range(&root, &symbol) == Some(range)).then_some(symbol)
 }
 
@@ -83,86 +71,57 @@ pub fn external_declaration_range(
 }
 
 fn declaration_range(root: &SyntaxNode, symbol: &Symbol) -> Option<TextRange> {
-    let owner = symbol_script(symbol)?;
     let script = root
         .children()
         .find(|node| node.kind() == SyntaxKind::ScriptDecl)?;
-    let (script_name, script_range) = name_after(&script, "scriptname")?;
-    if !script_name.eq_ignore_ascii_case(owner) {
-        return None;
-    }
-    let (wanted, wanted_state) = match symbol {
-        Symbol::Script(_) => return Some(script_range),
-        Symbol::Member { name, .. } => (name.as_str(), None),
-        Symbol::StateMember { name, state, .. } => (name.as_str(), Some(state.as_str())),
+    let (script_name, script_range) = declaration_name(&script, "scriptname")?;
+    let wanted = SymbolKey::new(symbol);
+    match symbol {
+        Symbol::Script(_) => {
+            return (wanted == SymbolKey::new(&Symbol::Script(script_name)))
+                .then_some(script_range);
+        },
+        Symbol::Member { .. } | Symbol::StateMember { .. } => {},
         _ => return None,
-    };
-    let mut found = None;
-    for node in root.descendants() {
-        let Some((name, range, state)) = exported_member(&node) else {
-            continue;
-        };
-        let state_matches = match (wanted_state, state.as_deref()) {
-            (None, None) => true,
-            (Some(expected), Some(actual)) => expected.eq_ignore_ascii_case(actual),
-            _ => false,
-        };
-        if state_matches && name.eq_ignore_ascii_case(wanted) {
-            if found.is_some() {
-                return None;
-            }
-            found = Some(range);
-        }
     }
-    found
+    let mut matches = root
+        .descendants()
+        .filter_map(|node| exported_member(&node, &script_name))
+        .filter(|(symbol, _)| SymbolKey::new(symbol) == wanted);
+    let (_, range) = matches.next()?;
+    matches.next().is_none().then_some(range)
 }
 
 /// Accessor functions and locals belong to the enclosing member.
-fn exported_member(node: &SyntaxNode) -> Option<(String, TextRange, Option<String>)> {
-    let keyword = match node.kind() {
-        SyntaxKind::FunctionDecl => "function",
-        SyntaxKind::EventDecl => "event",
-        SyntaxKind::PropertyDecl => "property",
-        SyntaxKind::VariableDecl => "",
+fn exported_member(node: &SyntaxNode, owner: &str) -> Option<(Symbol, TextRange)> {
+    let (keyword, namespace) = match node.kind() {
+        SyntaxKind::FunctionDecl => ("function", MemberNamespace::Callable),
+        SyntaxKind::EventDecl => ("event", MemberNamespace::Callable),
+        SyntaxKind::PropertyDecl => ("property", MemberNamespace::Property),
+        SyntaxKind::VariableDecl => ("", MemberNamespace::Variable),
         _ => return None,
     };
     let parent = node.parent()?;
-    let state = match parent.kind() {
-        SyntaxKind::Root => None,
-        SyntaxKind::Block => {
+    let (name, range) = declaration_name(node, keyword)?;
+    let symbol = match parent.kind() {
+        SyntaxKind::Root => Symbol::Member {
+            namespace,
+            script: owner.into(),
+            name,
+        },
+        SyntaxKind::Block if namespace == MemberNamespace::Callable => {
             let state = parent
                 .parent()
                 .filter(|owner| owner.kind() == SyntaxKind::StateDecl)?;
-            Some(name_after(&state, "state")?.0)
+            Symbol::StateMember {
+                script: owner.into(),
+                state: declaration_name(&state, "state")?.0,
+                name,
+            }
         },
         _ => return None,
     };
-    let (name, range) = name_after(node, keyword)?;
-    Some((name, range, state))
-}
-
-fn name_after(node: &SyntaxNode, keyword: &str) -> Option<(String, TextRange)> {
-    let mut eligible = keyword.is_empty();
-    for token in node
-        .children_with_tokens()
-        .filter_map(folio_papyrus::SyntaxElement::into_token)
-    {
-        if token.kind() != SyntaxKind::Ident {
-            continue;
-        }
-        if eligible {
-            let range = token.text_range();
-            return Some((
-                token.text().into(),
-                TextRange {
-                    start: usize::from(range.start()),
-                    end: usize::from(range.end()),
-                },
-            ));
-        }
-        eligible = token.text().eq_ignore_ascii_case(keyword);
-    }
-    None
+    Some((symbol, range))
 }
 
 #[cfg(test)]

@@ -1,28 +1,36 @@
 //! Lowering behavior observed through public HIR inputs and MIR outputs.
 #[path = "common/support.rs"]
 mod common;
+#[path = "common/hir.rs"]
+mod hir;
 use common::*;
 use folio_hir::{
-    Body, ExpressionKind, MemberFact, MemberKind, ParameterFact, Statement, Symbol, Type,
+    BinaryOperator, ExpressionKind, MemberFact, MemberKind, MemberNamespace, ParameterDefault,
+    ParameterFact, Place, Statement, Symbol, Type,
 };
 use folio_lowering::lower_script;
 use folio_mir::{BinaryOp, Local, Op, Value};
 use folio_profiles::TargetProfile;
+use hir::*;
 
 #[test]
 fn evaluates_named_arguments_in_source_order_then_places_them_in_parameter_order() {
-    let tick = || call("Tick", Type::Int, vec![], vec![], vec![]);
-    let mut source = returns(call(
+    let mut body = TestBody::default();
+    let first = body.method("Tick", Type::Int, vec![], &[]);
+    let second = body.method("Tick", Type::Int, vec![], &[]);
+    let result = body.method(
         "Combine",
         Type::Int,
-        vec![tick(), tick()],
-        vec![1, 0],
-        vec![None, None],
-    ));
-    source.members.extend([
-        callable("Tick", Type::Int, true),
-        callable("Combine", Type::Int, true),
-    ]);
+        vec![
+            argument(first, 1, Some("b")),
+            argument(second, 0, Some("a")),
+        ],
+        &[(Type::Int, None), (Type::Int, None)],
+    );
+    let mut source = body.returns(result);
+    source
+        .members
+        .extend([callable("Tick", Type::Int, true), combine()]);
     let (value, machine) = Machine::run(&lower(&source));
     assert_eq!(value, Value::Int(21));
     assert_eq!(machine.ticks, 2);
@@ -30,14 +38,17 @@ fn evaluates_named_arguments_in_source_order_then_places_them_in_parameter_order
 
 #[test]
 fn passes_stable_call_values_without_copy_instructions() {
-    let mut source = returns(call(
+    let mut body = TestBody::default();
+    let first = body.literal(Type::Int, 3);
+    let second = body.literal(Type::Int, 2);
+    let result = body.method(
         "Combine",
         Type::Int,
-        vec![integer(3), integer(2)],
-        vec![0, 1],
-        vec![None, None],
-    ));
-    source.members.push(callable("Combine", Type::Int, true));
+        vec![argument(first, 0, None), argument(second, 1, None)],
+        &[(Type::Int, None), (Type::Int, None)],
+    );
+    let mut source = body.returns(result);
+    source.members.push(combine());
     let lowered = lower(&source);
     let function = &lowered.functions[0];
     assert!(
@@ -51,14 +62,18 @@ fn passes_stable_call_values_without_copy_instructions() {
 
 #[test]
 fn consumes_generated_binary_operands_without_extra_copies() {
-    let mut source = returns(expression(
+    let mut body = TestBody::default();
+    let left = body.method("Tick", Type::Int, vec![], &[]);
+    let right = body.method("Tick", Type::Int, vec![], &[]);
+    let sum = body.expr(
         Type::Int,
         ExpressionKind::Binary {
-            operator: "+".into(),
-            left: Box::new(call("Tick", Type::Int, vec![], vec![], vec![])),
-            right: Box::new(call("Tick", Type::Int, vec![], vec![], vec![])),
+            operator: BinaryOperator::Add,
+            left,
+            right,
         },
-    ));
+    );
+    let mut source = body.returns(sum);
     source.members.push(callable("Tick", Type::Int, true));
     let lowered = lower(&source);
     assert_eq!(Machine::run(&lowered).0, Value::Int(3));
@@ -72,18 +87,18 @@ fn consumes_generated_binary_operands_without_extra_copies() {
 
 #[test]
 fn captures_a_field_before_a_later_argument_mutates_it() {
-    let mut source = returns(call(
+    let mut body = TestBody::default();
+    let first = body.field("x", Type::Int);
+    let second = body.method("SetX", Type::Int, vec![], &[]);
+    let result = body.method(
         "Combine",
         Type::Int,
-        vec![
-            reference("x", Type::Int),
-            call("SetX", Type::Int, vec![], vec![], vec![]),
-        ],
-        vec![0, 1],
-        vec![None, None],
-    ));
+        vec![argument(first, 0, None), argument(second, 1, None)],
+        &[(Type::Int, None), (Type::Int, None)],
+    );
+    let mut source = body.returns(result);
     with_field(&mut source);
-    source.members.push(callable("Combine", Type::Int, true));
+    source.members.push(combine());
     let lowered = lower(&source);
     assert_eq!(Machine::run(&lowered).0, Value::Int(35));
     assert!(
@@ -96,19 +111,25 @@ fn captures_a_field_before_a_later_argument_mutates_it() {
 
 #[test]
 fn omits_unreachable_return_after_both_branches_return() {
-    let source = program(
+    let mut body = TestBody::default();
+    let condition = body.literal(Type::Bool, true);
+    let first = body.literal(Type::Int, 1);
+    let second = body.literal(Type::Int, 2);
+    let then_return = body.nodes.push_stmt(Statement::Return {
+        span: at(),
+        value: Some(first),
+    });
+    let else_return = body.nodes.push_stmt(Statement::Return {
+        span: at(),
+        value: Some(second),
+    });
+    let source = body.program(
         vec![Statement::If {
             span: at(),
-            condition: boolean(true),
-            then_branch: vec![Statement::Return {
-                span: at(),
-                value: Some(integer(1)),
-            }],
+            condition,
+            then_branch: vec![then_return],
             else_if: vec![],
-            else_branch: vec![Statement::Return {
-                span: at(),
-                value: Some(integer(2)),
-            }],
+            else_branch: vec![else_return],
         }],
         Type::Int,
     );
@@ -126,14 +147,16 @@ fn omits_unreachable_return_after_both_branches_return() {
 
 #[test]
 fn supplies_declared_default_without_evaluating_another_expression() {
-    let mut source = returns(call(
+    let mut body = TestBody::default();
+    let first = body.literal(Type::Int, 3);
+    let result = body.method(
         "Combine",
         Type::Int,
-        vec![integer(3)],
-        vec![0],
-        vec![None, Some((Type::Int, "2".into()))],
-    ));
-    source.members.push(callable("Combine", Type::Int, true));
+        vec![argument(first, 0, None)],
+        &[(Type::Int, None), (Type::Int, Some("2"))],
+    );
+    let mut source = body.returns(result);
+    source.members.push(combine());
     let (value, machine) = Machine::run(&lower(&source));
     assert_eq!(value, Value::Int(32));
     assert_eq!(machine.ticks, 0);
@@ -141,14 +164,16 @@ fn supplies_declared_default_without_evaluating_another_expression() {
 
 #[test]
 fn supplies_compatibility_default_at_the_omitted_call_slot() {
-    let mut source = returns(call(
+    let mut body = TestBody::default();
+    let second = body.literal(Type::Int, 2);
+    let result = body.method(
         "Combine",
         Type::Int,
-        vec![integer(2)],
-        vec![1],
-        vec![Some((Type::Int, "0".into())), None],
-    ));
-    source.members.push(callable("Combine", Type::Int, true));
+        vec![argument(second, 1, Some("b"))],
+        &[(Type::Int, Some("0")), (Type::Int, None)],
+    );
+    let mut source = body.returns(result);
+    source.members.push(combine());
     let (value, machine) = Machine::run(&lower(&source));
     assert_eq!(value, Value::Int(2));
     assert_eq!(machine.ticks, 0);
@@ -156,31 +181,27 @@ fn supplies_compatibility_default_at_the_omitted_call_slot() {
 
 #[test]
 fn string_addition_casts_numeric_operand_before_concat() {
-    for (left, right) in [
-        (
-            expression(Type::String, ExpressionKind::Literal("\"n=\"".into())),
-            integer(7),
-        ),
-        (
-            expression(Type::Float, ExpressionKind::Literal("1.5".into())),
-            expression(Type::String, ExpressionKind::Literal("\"x\"".into())),
-        ),
+    for (left_type, left_text, right_type, right_text) in [
+        (Type::String, "\"n=\"", Type::Int, "7"),
+        (Type::Float, "1.5", Type::String, "\"x\""),
     ] {
-        let mut left = left;
-        let mut right = right;
-        for operand in [&mut left, &mut right] {
-            if matches!(operand.ty, Type::Int | Type::Float) {
-                operand.conversion = Some(Type::String);
+        let mut body = TestBody::default();
+        let left = body.literal(left_type, left_text);
+        let right = body.literal(right_type, right_text);
+        for operand in [left, right] {
+            if matches!(body.nodes[operand].ty, Type::Int | Type::Float) {
+                body.nodes[operand].conversion = Some(Type::String);
             }
         }
-        let source = returns(expression(
+        let concat = body.expr(
             Type::String,
             ExpressionKind::Binary {
-                operator: "+".into(),
-                left: Box::new(left),
-                right: Box::new(right),
+                operator: BinaryOperator::Add,
+                left,
+                right,
             },
-        ));
+        );
+        let source = body.returns(concat);
         let lowered = lower(&source);
         let instructions = &lowered
             .functions
@@ -211,18 +232,22 @@ fn string_addition_casts_numeric_operand_before_concat() {
 #[test]
 fn short_circuit_preserves_result_and_skips_only_the_unselected_rhs() {
     for (operator, left, expected, calls) in [
-        ("&&", false, false, 0),
-        ("||", true, true, 0),
-        ("||", false, true, 1),
+        (BinaryOperator::And, false, false, 0),
+        (BinaryOperator::Or, true, true, 0),
+        (BinaryOperator::Or, false, true, 1),
     ] {
-        let mut source = returns(expression(
+        let mut body = TestBody::default();
+        let left = body.literal(Type::Bool, left);
+        let right = body.method("Mark", Type::Bool, vec![], &[]);
+        let result = body.expr(
             Type::Bool,
             ExpressionKind::Binary {
-                operator: operator.into(),
-                left: Box::new(boolean(left)),
-                right: Box::new(call("Mark", Type::Bool, vec![], vec![], vec![])),
+                operator,
+                left,
+                right,
             },
-        ));
+        );
+        let mut source = body.returns(result);
         source.members.push(callable("Mark", Type::Bool, true));
         let (value, machine) = Machine::run(&lower(&source));
         assert_eq!(value, Value::Bool(expected));
@@ -232,23 +257,27 @@ fn short_circuit_preserves_result_and_skips_only_the_unselected_rhs() {
 
 #[test]
 fn truthy_condition_casts_before_branching() {
-    let mut condition = integer(1);
-    condition.conversion = Some(Type::Bool);
-    let source = program(
+    let mut body = TestBody::default();
+    let condition = body.literal(Type::Int, 1);
+    body.nodes[condition].conversion = Some(Type::Bool);
+    let yes = body.literal(Type::Bool, true);
+    let no = body.literal(Type::Bool, false);
+    let then_return = body.nodes.push_stmt(Statement::Return {
+        span: at(),
+        value: Some(yes),
+    });
+    let source = body.program(
         vec![
             Statement::If {
                 span: at(),
                 condition,
-                then_branch: vec![Statement::Return {
-                    span: at(),
-                    value: Some(boolean(true)),
-                }],
+                then_branch: vec![then_return],
                 else_if: vec![],
                 else_branch: vec![],
             },
             Statement::Return {
                 span: at(),
-                value: Some(boolean(false)),
+                value: Some(no),
             },
         ],
         Type::Bool,
@@ -270,14 +299,18 @@ fn truthy_condition_casts_before_branching() {
 
 #[test]
 fn preserves_left_value_before_a_rhs_call_changes_its_storage() {
-    let mut source = returns(expression(
+    let mut body = TestBody::default();
+    let left = body.field("x", Type::Int);
+    let right = body.method("SetX", Type::Int, vec![], &[]);
+    let sum = body.expr(
         Type::Int,
         ExpressionKind::Binary {
-            operator: "+".into(),
-            left: Box::new(reference("x", Type::Int)),
-            right: Box::new(call("SetX", Type::Int, vec![], vec![], vec![])),
+            operator: BinaryOperator::Add,
+            left,
+            right,
         },
-    ));
+    );
+    let mut source = body.returns(sum);
     with_field(&mut source);
     let (value, machine) = Machine::run(&lower(&source));
     assert_eq!(value, Value::Int(8));
@@ -286,17 +319,21 @@ fn preserves_left_value_before_a_rhs_call_changes_its_storage() {
 
 #[test]
 fn compound_assignment_uses_old_value_before_rhs_side_effect() {
-    let mut source = program(
+    let mut body = TestBody::default();
+    let target = body.field("x", Type::Int);
+    let value = body.method("SetX", Type::Int, vec![], &[]);
+    let result = body.field("x", Type::Int);
+    let mut source = body.program(
         vec![
             Statement::Assignment {
                 span: at(),
-                target: Box::new(reference("x", Type::Int)),
-                value: Box::new(call("SetX", Type::Int, vec![], vec![], vec![])),
-                operator: "+=".into(),
+                target,
+                value,
+                compound: Some(BinaryOperator::Add),
             },
             Statement::Return {
                 span: at(),
-                value: Some(reference("x", Type::Int)),
+                value: Some(result),
             },
         ],
         Type::Int,
@@ -308,25 +345,28 @@ fn compound_assignment_uses_old_value_before_rhs_side_effect() {
 
 #[test]
 fn string_compound_assignment_casts_numeric_rhs() {
-    let mut numeric = integer(7);
-    numeric.conversion = Some(Type::String);
-    let mut source = program(
+    let mut body = TestBody::default();
+    let target = body.field("label", Type::String);
+    let value = body.literal(Type::Int, 7);
+    body.nodes[value].conversion = Some(Type::String);
+    let result = body.field("label", Type::String);
+    let mut source = body.program(
         vec![
             Statement::Assignment {
                 span: at(),
-                target: Box::new(reference("label", Type::String)),
-                value: Box::new(numeric),
-                operator: "+=".into(),
+                target,
+                value,
+                compound: Some(BinaryOperator::Add),
             },
             Statement::Return {
                 span: at(),
-                value: Some(reference("label", Type::String)),
+                value: Some(result),
             },
         ],
         Type::String,
     );
     source.members.push(MemberFact {
-        symbol: symbol("label"),
+        symbol: symbol(MemberNamespace::Variable, "label"),
         kind: MemberKind::Variable,
         ty: Type::String,
         parameters: vec![],
@@ -363,14 +403,18 @@ fn string_compound_assignment_casts_numeric_rhs() {
 #[test]
 fn inequality_inverts_comparison() {
     for (right, expected) in [(4, false), (5, true)] {
-        let source = returns(expression(
+        let mut body = TestBody::default();
+        let left = body.literal(Type::Int, 4);
+        let right = body.literal(Type::Int, right);
+        let comparison = body.expr(
             Type::Bool,
             ExpressionKind::Binary {
-                operator: "!=".into(),
-                left: Box::new(integer(4)),
-                right: Box::new(integer(right)),
+                operator: BinaryOperator::NotEqual,
+                left,
+                right,
             },
-        ));
+        );
+        let source = body.returns(comparison);
         assert_eq!(Machine::run(&lower(&source)).0, Value::Bool(expected));
     }
 }
@@ -378,13 +422,16 @@ fn inequality_inverts_comparison() {
 #[test]
 fn rejects_array_allocation_outside_skyrim_contract_at_original_use() {
     for size in [0, 129] {
-        let source = returns(expression(
+        let mut body = TestBody::default();
+        let length = body.literal(Type::Int, size);
+        let array = body.expr(
             Type::Array(Box::new(Type::Int)),
             ExpressionKind::NewArray {
                 element_type: Type::Int,
-                length: Box::new(integer(size)),
+                length,
             },
-        ));
+        );
+        let source = body.returns(array);
         assert!(
             lower_script(&source, TargetProfile::skyrim_se(), &[])
                 .unwrap_err()
@@ -392,25 +439,30 @@ fn rejects_array_allocation_outside_skyrim_contract_at_original_use() {
                 .any(|issue| issue.code == "target.array-size" && issue.primary == Some(at()))
         );
     }
-    let mut length = reference("size", Type::Int);
-    length.binding.as_mut().unwrap().symbol = Symbol::Parameter {
-        owner: Box::new(symbol("Use")),
-        name: "size".into(),
-    };
-    let mut source = returns(expression(
+    let mut body = TestBody::default();
+    let length = body.bound(
+        "size",
+        Type::Int,
+        ExpressionKind::Place(Place::Frame),
+        Symbol::Parameter {
+            owner: Box::new(symbol(MemberNamespace::Callable, "Use")),
+            name: "size".into(),
+        },
+    );
+    let array = body.expr(
         Type::Array(Box::new(Type::Int)),
         ExpressionKind::NewArray {
             element_type: Type::Int,
-            length: Box::new(length),
+            length,
         },
-    ));
+    );
+    let mut source = body.returns(array);
     source.members[0].parameters.push(ParameterFact {
         name: "size".into(),
         ty: Type::Int,
-        default_literal: None,
+        default: ParameterDefault::Required,
         span: at(),
     });
-    source.bodies[0].parameters = source.members[0].parameters.clone();
     assert!(
         lower_script(&source, TargetProfile::skyrim_se(), &[])
             .unwrap_err()
@@ -421,7 +473,7 @@ fn rejects_array_allocation_outside_skyrim_contract_at_original_use() {
 
 #[test]
 fn rejects_nonvoid_fallthrough_and_incompatible_state_abi() {
-    let source = program(vec![], Type::Int);
+    let source = TestBody::default().program(vec![], Type::Int);
     assert!(
         lower_script(&source, TargetProfile::skyrim_se(), &[])
             .unwrap_err()
@@ -429,7 +481,9 @@ fn rejects_nonvoid_fallthrough_and_incompatible_state_abi() {
             .any(|issue| issue.code == "target.missing-return")
     );
 
-    let mut source = returns(integer(1));
+    let mut body = TestBody::default();
+    let one = body.literal(Type::Int, 1);
+    let mut source = body.returns(one);
     source.states.push(folio_hir::StateFact {
         name: "Ready".into(),
         auto: false,
@@ -437,7 +491,7 @@ fn rejects_nonvoid_fallthrough_and_incompatible_state_abi() {
     });
     let mut event = callable("OnBeginState", Type::Void, false);
     event.symbol = Symbol::StateMember {
-        script: "Probe".into(),
+        script: SCRIPT.into(),
         state: "Ready".into(),
         name: "OnBeginState".into(),
     };
@@ -449,16 +503,10 @@ fn rejects_nonvoid_fallthrough_and_incompatible_state_abi() {
     event.parameters.push(ParameterFact {
         name: "oldState".into(),
         ty: Type::String,
-        default_literal: None,
+        default: ParameterDefault::Required,
         span: at(),
     });
-    source.bodies.push(Body {
-        symbol: event.symbol.clone(),
-        return_type: Type::Void,
-        parameters: vec![],
-        statements: vec![],
-    });
-    source.members.push(event);
+    TestBody::default().define(&mut source, event, vec![]);
     assert!(
         lower_script(&source, TargetProfile::skyrim_se(), &[])
             .unwrap_err()
@@ -466,7 +514,9 @@ fn rejects_nonvoid_fallthrough_and_incompatible_state_abi() {
             .any(|issue| issue.code == "target.state-event-signature")
     );
 
-    let mut source = returns(integer(1));
+    let mut body = TestBody::default();
+    let one = body.literal(Type::Int, 1);
+    let mut source = body.returns(one);
     source.states.push(folio_hir::StateFact {
         name: "Ready".into(),
         auto: false,
@@ -474,20 +524,20 @@ fn rejects_nonvoid_fallthrough_and_incompatible_state_abi() {
     });
     let mut variant = callable("Use", Type::Bool, false);
     variant.symbol = Symbol::StateMember {
-        script: "Probe".into(),
+        script: SCRIPT.into(),
         state: "Ready".into(),
         name: "Use".into(),
     };
-    source.bodies.push(Body {
-        symbol: variant.symbol.clone(),
-        return_type: Type::Bool,
-        parameters: vec![],
-        statements: vec![Statement::Return {
+    let mut body = TestBody::default();
+    let yes = body.literal(Type::Bool, true);
+    body.define(
+        &mut source,
+        variant,
+        vec![Statement::Return {
             span: at(),
-            value: Some(boolean(true)),
+            value: Some(yes),
         }],
-    });
-    source.members.push(variant);
+    );
     assert!(
         lower_script(&source, TargetProfile::skyrim_se(), &[])
             .unwrap_err()
@@ -498,13 +548,13 @@ fn rejects_nonvoid_fallthrough_and_incompatible_state_abi() {
 
 #[test]
 fn accessor_parameters_belong_to_their_property_only() {
-    let mut source = program(vec![], Type::Void);
+    let mut source = TestBody::default().program(vec![], Type::Void);
     for (property, ty, parameter_name) in [
         ("First", Type::Int, "firstValue"),
         ("Second", Type::String, "secondValue"),
     ] {
         source.members.push(MemberFact {
-            symbol: symbol(property),
+            symbol: symbol(MemberNamespace::Property, property),
             kind: MemberKind::Property {
                 auto: false,
                 read_only: false,
@@ -516,14 +566,14 @@ fn accessor_parameters_belong_to_their_property_only() {
             span: at(),
         });
         let accessor = Symbol::PropertyAccessor {
-            script: "Probe".into(),
+            script: SCRIPT.into(),
             property: property.into(),
             name: "Set".into(),
         };
         let parameter = ParameterFact {
             name: parameter_name.into(),
             ty: ty.clone(),
-            default_literal: None,
+            default: ParameterDefault::Required,
             span: at(),
         };
         source.declarations.push(folio_hir::DeclarationFact {
@@ -534,25 +584,10 @@ fn accessor_parameters_belong_to_their_property_only() {
             ty,
             span: at(),
         });
-        source.members.push(MemberFact {
-            symbol: accessor.clone(),
-            kind: MemberKind::Function {
-                event: false,
-                global: false,
-                native: false,
-            },
-            ty: Type::Void,
-            parameters: vec![parameter.clone()],
-            flags: vec![],
-            initial_literal: None,
-            span: at(),
-        });
-        source.bodies.push(Body {
-            symbol: accessor,
-            return_type: Type::Void,
-            parameters: vec![parameter],
-            statements: vec![],
-        });
+        let mut setter = callable("Set", Type::Void, false);
+        setter.symbol = accessor;
+        setter.parameters.push(parameter);
+        TestBody::default().define(&mut source, setter, vec![]);
     }
     let mir = lower_script(&source, TargetProfile::skyrim_se(), &[]).unwrap();
     let first = mir

@@ -1,20 +1,13 @@
 //! Owned, source mapped semantic input and typed facts shared by analysis clients.
 
 pub use folio_papyrus::{
-    decode_integer_literal, decode_string_literal, normalize_constant_literal_text,
+    MemberNamespace, decode_integer_literal, decode_string_literal, normalize_constant_literal_text,
 };
 use folio_source::SourceSpan;
 
 /// A name and its original source range, before name binding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NameRef {
-    pub text: String,
-    pub span: SourceSpan,
-}
-
-/// An unresolved type spelling. Resolution never changes the spelling.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TypeRef {
     pub text: String,
     pub span: SourceSpan,
 }
@@ -76,6 +69,7 @@ pub enum Symbol {
         name: String,
     },
     Member {
+        namespace: MemberNamespace,
         script: String,
         name: String,
     },
@@ -101,6 +95,51 @@ pub enum Symbol {
     },
 }
 
+/// A case-insensitive semantic key. Local declaration offsets remain part of identity.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct SymbolKey(Symbol);
+
+impl SymbolKey {
+    pub fn new(symbol: &Symbol) -> Self {
+        fn normalize(symbol: &mut Symbol) {
+            match symbol {
+                Symbol::Script(name)
+                | Symbol::ParentReceiver { script: name }
+                | Symbol::Intrinsic { name } => *name = name.to_lowercase(),
+                Symbol::Member { script, name, .. } => {
+                    *script = script.to_lowercase();
+                    *name = name.to_lowercase();
+                },
+                Symbol::StateMember {
+                    script,
+                    state,
+                    name,
+                } => {
+                    *script = script.to_lowercase();
+                    *state = state.to_lowercase();
+                    *name = name.to_lowercase();
+                },
+                Symbol::PropertyAccessor {
+                    script,
+                    property,
+                    name,
+                } => {
+                    *script = script.to_lowercase();
+                    *property = property.to_lowercase();
+                    *name = name.to_lowercase();
+                },
+                Symbol::Parameter { owner, name } | Symbol::Local { owner, name, .. } => {
+                    normalize(owner);
+                    *name = name.to_lowercase();
+                },
+            }
+        }
+        let mut symbol = symbol.clone();
+        normalize(&mut symbol);
+        Self(symbol)
+    }
+}
+
 /// A resolved use, including the original spelling and its defining location.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Binding {
@@ -109,110 +148,8 @@ pub struct Binding {
     pub definition: Option<SourceSpan>,
 }
 
-/// A typed expression fact. Conversion records an inserted implicit conversion.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExpressionFact {
-    pub span: SourceSpan,
-    pub ty: Type,
-    pub binding: Option<Binding>,
-    pub conversion: Option<Type>,
-    pub kind: ExpressionKind,
-}
-
-impl ExpressionFact {
-    /// A script qualifier names a type. Self and Parent are instance receivers.
-    pub fn is_script_qualifier(&self) -> bool {
-        self.binding.as_ref().is_some_and(|binding| {
-            matches!(binding.symbol, Symbol::Script(_))
-                && !binding.name.text.eq_ignore_ascii_case("self")
-        })
-    }
-}
-
-/// Typed expression shape retained for later target lowering.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ExpressionKind {
-    Missing,
-    Literal(String),
-    Reference(NameRef),
-    Unary {
-        operator: String,
-        operand: Box<ExpressionFact>,
-    },
-    Binary {
-        operator: String,
-        left: Box<ExpressionFact>,
-        right: Box<ExpressionFact>,
-    },
-    Cast {
-        value: Box<ExpressionFact>,
-        target: Type,
-    },
-    Member {
-        owner: Box<ExpressionFact>,
-        name: NameRef,
-    },
-    Index {
-        owner: Box<ExpressionFact>,
-        index: Box<ExpressionFact>,
-    },
-    NewArray {
-        element_type: Type,
-        length: Box<ExpressionFact>,
-    },
-    Call {
-        callee: Box<ExpressionFact>,
-        arguments: Vec<ExpressionFact>,
-        /// Source-order arguments mapped to declaration-order parameters.
-        argument_ordinals: Vec<usize>,
-        /// Each declaration-order omitted parameter needs its literal default.
-        parameter_defaults: Vec<Option<(Type, String)>>,
-        is_global: bool,
-    },
-    Parenthesized(Box<ExpressionFact>),
-}
-
-/// A source statement with typed child expressions.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Statement {
-    Return {
-        span: SourceSpan,
-        value: Option<ExpressionFact>,
-    },
-    Variable {
-        declaration: DeclarationFact,
-        value: Option<ExpressionFact>,
-    },
-    Assignment {
-        span: SourceSpan,
-        target: Box<ExpressionFact>,
-        value: Box<ExpressionFact>,
-        operator: String,
-    },
-    Expression(ExpressionFact),
-    If {
-        span: SourceSpan,
-        condition: ExpressionFact,
-        then_branch: Vec<Self>,
-        else_if: Vec<(ExpressionFact, Vec<Self>)>,
-        else_branch: Vec<Self>,
-    },
-    While {
-        span: SourceSpan,
-        condition: ExpressionFact,
-        body: Vec<Self>,
-    },
-    Error(SourceSpan),
-}
-
-/// Typed body of a callable member.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Body {
-    pub symbol: Symbol,
-    pub return_type: Type,
-    pub parameters: Vec<ParameterFact>,
-    pub statements: Vec<Statement>,
-}
+mod body;
+pub use body::*;
 
 /// Source declaration information required for target layout and ABI lowering.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -222,6 +159,10 @@ pub enum MemberKind {
         auto: bool,
         read_only: bool,
     },
+    /// Imported PEX signatures can lack enough information to classify a callable.
+    UnknownCallable {
+        global: bool,
+    },
     Function {
         event: bool,
         global: bool,
@@ -229,12 +170,39 @@ pub enum MemberKind {
     },
 }
 
+impl MemberKind {
+    pub const fn namespace(&self) -> MemberNamespace {
+        match self {
+            Self::Variable => MemberNamespace::Variable,
+            Self::Property { .. } => MemberNamespace::Property,
+            Self::Function { .. } | Self::UnknownCallable { .. } => MemberNamespace::Callable,
+        }
+    }
+}
+
+/// A missing default and a default lost during PEX extraction have different semantics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParameterDefault {
+    Required,
+    Literal(String),
+    Unknown,
+}
+
+impl ParameterDefault {
+    pub fn literal(&self) -> Option<&str> {
+        match self {
+            Self::Literal(value) => Some(value),
+            Self::Required | Self::Unknown => None,
+        }
+    }
+}
+
 /// A named parameter in declaration order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParameterFact {
     pub name: String,
     pub ty: Type,
-    pub default_literal: Option<String>,
+    pub default: ParameterDefault,
     pub span: SourceSpan,
 }
 
@@ -256,15 +224,6 @@ pub struct StateFact {
     pub name: String,
     pub auto: bool,
     pub span: SourceSpan,
-}
-
-/// Arguments are bound to parameter ordinals for consumers of typed calls.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CallFact {
-    pub span: SourceSpan,
-    pub target: Option<Symbol>,
-    pub arguments: Vec<usize>,
-    pub result: Type,
 }
 
 /// Source declaration with a resolved type and original location.
@@ -290,16 +249,20 @@ pub struct Script {
     pub states: Vec<StateFact>,
     pub declarations: Vec<DeclarationFact>,
     pub bodies: Vec<Body>,
-    pub expressions: Vec<ExpressionFact>,
-    pub calls: Vec<CallFact>,
 }
 
 impl Script {
-    /// Finds the innermost typed expression covering a source byte offset.
-    pub fn expression_at(&self, offset: usize) -> Option<&ExpressionFact> {
-        self.expressions
+    /// Walk the authoritative facts in their owning body without copying subtrees.
+    pub fn expressions(&self) -> impl Iterator<Item = (&Body, &ExpressionFact)> {
+        self.bodies
             .iter()
-            .filter(|fact| fact.span.range.start <= offset && offset < fact.span.range.end)
-            .min_by_key(|fact| fact.span.range.end - fact.span.range.start)
+            .flat_map(|body| body.nodes.expressions().map(move |expr| (body, expr)))
+    }
+
+    /// Finds the innermost typed expression covering a source byte offset.
+    pub fn expression_at(&self, offset: usize) -> Option<(&Body, &ExpressionFact)> {
+        self.expressions()
+            .filter(|(_, fact)| fact.span.range.start <= offset && offset < fact.span.range.end)
+            .min_by_key(|(_, fact)| fact.span.range.end - fact.span.range.start)
     }
 }

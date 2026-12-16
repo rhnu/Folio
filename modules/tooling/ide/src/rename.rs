@@ -1,6 +1,6 @@
 //! Project rename is accepted only after rechecking the complete edited semantic input.
 use folio_analysis::AnalysisHost;
-use folio_hir::{MemberKind, Symbol};
+use folio_hir::{MemberKind, MemberNamespace, Symbol};
 use folio_source::{FileId, Revision, SourceSpan};
 
 use crate::{
@@ -94,6 +94,7 @@ pub fn prepare_rename(
             }
         },
         Symbol::Member {
+            namespace,
             script: owner,
             name,
         } => {
@@ -110,10 +111,11 @@ pub fn prepare_rename(
             {
                 return Err(RenameError::UnsupportedSymbol);
             }
+            let name = name.to_lowercase();
             if script
                 .external_members
                 .iter()
-                .any(|item| navigation::name(&item.symbol).eq_ignore_ascii_case(name))
+                .any(|item| member_matches(&item.symbol, *namespace, &name))
             {
                 return Err(RenameError::UnsupportedSymbol);
             }
@@ -125,10 +127,10 @@ pub fn prepare_rename(
                 .any(|script| {
                     (navigation::derives(view, owner, &script.name)
                         || navigation::derives(view, &script.name, owner))
-                        && script
-                            .members
-                            .iter()
-                            .any(|member| member.name.eq_ignore_ascii_case(name))
+                        && script.members.iter().any(|member| {
+                            member.kind().namespace() == *namespace
+                                && member.name.to_lowercase() == name
+                        })
                 })
             {
                 return Err(RenameError::UnsupportedSymbol);
@@ -170,7 +172,13 @@ pub fn rename(
     };
     // Local collisions depend on lexical scope. The edited-project analysis and
     // occurrence checks below reject overlapping declarations and captured uses.
-    if let Symbol::Member { script: owner, .. } = &target.symbol {
+    if let Symbol::Member {
+        script: owner,
+        namespace,
+        ..
+    } = &target.symbol
+    {
+        let new_key = new_name.to_lowercase();
         for file in view.analysis.file_ids() {
             let script = view
                 .analysis
@@ -188,7 +196,7 @@ pub fn rename(
                     .chain(&script.external_members)
                     .any(|item| {
                         !same(&item.symbol, &target.symbol)
-                            && name(&item.symbol).eq_ignore_ascii_case(new_name)
+                            && member_matches(&item.symbol, *namespace, &new_key)
                     })
             {
                 return Err(RenameError::Collision);
@@ -312,61 +320,49 @@ fn map_offset(file: FileId, byte: usize, edits: &[RenameEdit]) -> usize {
     mapped
 }
 
+/// A callable and a property with the same spelling can both be visible.
+fn member_matches(symbol: &Symbol, namespace: MemberNamespace, lower_name: &str) -> bool {
+    let kind = match symbol {
+        Symbol::Member { namespace, .. } => *namespace,
+        Symbol::StateMember { .. } => MemberNamespace::Callable,
+        _ => return false,
+    };
+    kind == namespace && name(symbol).to_lowercase() == lower_name
+}
+
 fn renamed_symbol(symbol: &Symbol, target: &Symbol, new_name: &str) -> Symbol {
-    if same(symbol, target) {
-        match symbol {
-            Symbol::Local {
-                owner, identity, ..
-            } => Symbol::Local {
-                owner: owner.clone(),
-                name: new_name.into(),
-                identity: *identity,
-            },
-            Symbol::Parameter { owner, .. } => Symbol::Parameter {
-                owner: owner.clone(),
-                name: new_name.into(),
-            },
-            Symbol::Member { script, .. } => Symbol::Member {
-                script: script.clone(),
-                name: new_name.into(),
-            },
-            _ => symbol.clone(),
+    fn update(symbol: &mut Symbol, target: &Symbol, new_name: &str) {
+        if same(symbol, target) {
+            if let Symbol::Local { name, .. }
+            | Symbol::Parameter { name, .. }
+            | Symbol::Member { name, .. } = symbol
+            {
+                new_name.clone_into(name);
+            }
+            return;
         }
-    } else {
         match symbol {
             Symbol::PropertyAccessor {
-                script,
-                property,
-                name,
+                script, property, ..
             } => {
-                let property = if matches!(target,Symbol::Member{script:owner,name:target_name} if owner.eq_ignore_ascii_case(script)&&target_name.eq_ignore_ascii_case(property))
-                {
-                    new_name.into()
-                } else {
-                    property.clone()
-                };
-                Symbol::PropertyAccessor {
+                let owner = Symbol::Member {
+                    namespace: MemberNamespace::Property,
                     script: script.clone(),
-                    property,
-                    name: name.clone(),
+                    name: property.clone(),
+                };
+                if same(&owner, target) {
+                    new_name.clone_into(property);
                 }
             },
-            Symbol::Local {
-                owner,
-                name,
-                identity,
-            } => Symbol::Local {
-                owner: Box::new(renamed_symbol(owner, target, new_name)),
-                name: name.clone(),
-                identity: *identity,
+            Symbol::Local { owner, .. } | Symbol::Parameter { owner, .. } => {
+                update(owner, target, new_name);
             },
-            Symbol::Parameter { owner, name } => Symbol::Parameter {
-                owner: Box::new(renamed_symbol(owner, target, new_name)),
-                name: name.clone(),
-            },
-            _ => symbol.clone(),
+            _ => {},
         }
     }
+    let mut result = symbol.clone();
+    update(&mut result, target, new_name);
+    result
 }
 
 #[cfg(test)]

@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use folio_analysis::AnalysisHost;
 use folio_diagnostics::Severity;
-use folio_hir::{ExpressionKind, MemberKind as HirMemberKind, Statement, Symbol, Type};
+use folio_hir::{
+    ExpressionKind, MemberKind as HirMemberKind, MemberNamespace, Script, Statement, Symbol, Type,
+};
 use folio_papyrus::PapyrusDialect;
 use folio_source::{FileId, Revision};
 
@@ -15,6 +17,17 @@ fn source(host: &mut AnalysisHost, id: u32, text: &str) {
         PapyrusDialect::Skyrim,
     )
     .expect("synthetic test input is valid");
+}
+
+/// Pair each call's semantic target with the result type in its owning body.
+fn calls(script: &Script) -> impl Iterator<Item = (&Symbol, &Type)> {
+    script.expressions().filter_map(|(body, fact)| {
+        let ExpressionKind::Call { callee, .. } = fact.kind else {
+            return None;
+        };
+        let binding = body[callee].binding.as_ref().expect("bound call target");
+        Some((&binding.symbol, &fact.ty))
+    })
 }
 
 #[path = "semantics/external.rs"]
@@ -67,31 +80,34 @@ fn string_addition_accepts_numeric_operands_and_records_conversions() {
         [] as [folio_diagnostics::Diagnostic; 0]
     );
     let script = view.hir(FileId(20)).expect("synthetic test input is valid");
+    let mix = &script.bodies[0];
     let Statement::Return {
         value: Some(value), ..
-    } = &script.bodies[0].statements[0]
+    } = mix[mix.entry[0]]
     else {
         panic!("expected return");
     };
-    let ExpressionKind::Binary { right, .. } = &value.kind else {
+    let ExpressionKind::Binary { right, .. } = mix[value].kind else {
         panic!("expected addition");
     };
-    assert_eq!(value.ty, Type::String);
-    assert_eq!(right.conversion, Some(Type::String));
+    assert_eq!(mix[value].ty, Type::String);
+    assert_eq!(mix[right].conversion, Some(Type::String));
+    let reverse = &script.bodies[1];
     let Statement::Return {
         value: Some(value), ..
-    } = &script.bodies[1].statements[0]
+    } = reverse[reverse.entry[0]]
     else {
         panic!("expected return");
     };
-    let ExpressionKind::Binary { left, .. } = &value.kind else {
+    let ExpressionKind::Binary { left, .. } = reverse[value].kind else {
         panic!("expected addition");
     };
-    assert_eq!(left.conversion, Some(Type::String));
-    let Statement::Assignment { value, .. } = &script.bodies[2].statements[1] else {
+    assert_eq!(reverse[left].conversion, Some(Type::String));
+    let compound = &script.bodies[2];
+    let Statement::Assignment { value, .. } = compound[compound.entry[1]] else {
         panic!("expected compound assignment");
     };
-    assert_eq!(value.conversion, Some(Type::String));
+    assert_eq!(compound[value].conversion, Some(Type::String));
     source(
         &mut host,
         22,
@@ -136,18 +152,20 @@ fn required_call_padding_is_opt_in_and_preserves_named_binding() {
     let script = compatible
         .hir(FileId(21))
         .expect("synthetic test input is valid");
-    let Statement::Expression(call) = &script.bodies[1].statements[0] else {
+    let body = &script.bodies[1];
+    let Statement::Expression(call) = body[body.entry[0]] else {
         panic!("expected call");
     };
     let ExpressionKind::Call {
-        argument_ordinals,
+        arguments,
         parameter_defaults,
         ..
-    } = &call.kind
+    } = &body[call].kind
     else {
         panic!("expected call");
     };
-    assert_eq!(argument_ordinals, &[2]);
+    assert_eq!(arguments.len(), 1);
+    assert_eq!(arguments[0].parameter, Some(2));
     assert_eq!(
         parameter_defaults,
         &[
@@ -224,15 +242,18 @@ fn preserves_compiler_intrinsics_and_elseif_structure() {
         view.diagnostics(FileId(9))
     );
     let script = view.hir(FileId(9)).expect("synthetic test input is valid");
-    assert!(script.calls.iter().any(|call| matches!(&call.target, Some(Symbol::Intrinsic { name }) if name.eq_ignore_ascii_case("Find"))));
-    assert!(script.calls.iter().any(|call| matches!(&call.target, Some(Symbol::Intrinsic { name }) if name.eq_ignore_ascii_case("GotoState"))));
+    for intrinsic in ["Find", "GotoState"] {
+        assert!(calls(&script).any(|(target, _)| {
+            matches!(target, Symbol::Intrinsic { name } if name.eq_ignore_ascii_case(intrinsic))
+        }));
+    }
     let go = script
         .bodies
         .iter()
-        .find(|body| matches!(&body.symbol, Symbol::Member { name, .. } if name == "Go"))
+        .find(|body| matches!(&script.members[body.member.0].symbol, Symbol::Member { name, .. } if name == "Go"))
         .expect("synthetic test input is valid");
     assert!(
-        go.statements.iter().any(
+        go.statements().any(
             |statement| matches!(statement, Statement::If { else_if, .. } if else_if.len() == 1)
         )
     );
@@ -255,50 +276,50 @@ fn coerces_skyrim_truthy_values_at_boolean_uses() {
     let body = &script.bodies[0];
     let Statement::If {
         condition, else_if, ..
-    } = &body.statements[0]
+    } = &body[body.entry[0]]
     else {
         panic!("expected If");
     };
-    assert_eq!(condition.ty, Type::Int);
-    assert_eq!(condition.conversion, Some(Type::Bool));
-    assert_eq!(else_if[0].0.ty, Type::Float);
-    assert_eq!(else_if[0].0.conversion, Some(Type::Bool));
-    let Statement::While { condition, .. } = &body.statements[1] else {
+    assert_eq!(body[*condition].ty, Type::Int);
+    assert_eq!(body[*condition].conversion, Some(Type::Bool));
+    assert_eq!(body[else_if[0].0].ty, Type::Float);
+    assert_eq!(body[else_if[0].0].conversion, Some(Type::Bool));
+    let Statement::While { condition, .. } = body[body.entry[1]] else {
         panic!("expected While");
     };
-    assert_eq!(condition.ty, Type::String);
-    assert_eq!(condition.conversion, Some(Type::Bool));
+    assert_eq!(body[condition].ty, Type::String);
+    assert_eq!(body[condition].conversion, Some(Type::Bool));
     let Statement::If {
         condition,
         then_branch,
         ..
-    } = &body.statements[2]
+    } = &body[body.entry[2]]
     else {
         panic!("expected If");
     };
-    let ExpressionKind::Binary { left, right, .. } = &condition.kind else {
+    let ExpressionKind::Binary { left, right, .. } = body[*condition].kind else {
         panic!("expected logical expression");
     };
-    assert_eq!(left.conversion, Some(Type::Bool));
-    assert_eq!(right.conversion, Some(Type::Bool));
+    assert_eq!(body[left].conversion, Some(Type::Bool));
+    assert_eq!(body[right].conversion, Some(Type::Bool));
     let Statement::Return {
         value: Some(value), ..
-    } = &then_branch[0]
+    } = body[then_branch[0]]
     else {
         panic!("expected Return");
     };
-    let ExpressionKind::Unary { operand, .. } = &value.kind else {
+    let ExpressionKind::Unary { operand, .. } = body[value].kind else {
         panic!("expected unary expression");
     };
-    assert_eq!(operand.conversion, Some(Type::Bool));
+    assert_eq!(body[operand].conversion, Some(Type::Bool));
     let Statement::Variable {
         value: Some(value), ..
-    } = &body.statements[3]
+    } = body[body.entry[3]]
     else {
         panic!("expected variable");
     };
-    assert_eq!(value.ty, Type::None);
-    assert_eq!(value.conversion, Some(Type::Bool));
+    assert_eq!(body[value].ty, Type::None);
+    assert_eq!(body[value].conversion, Some(Type::Bool));
 }
 
 #[test]
@@ -333,7 +354,7 @@ fn preserves_cross_script_member_kind_for_codegen() {
     source(
         &mut host,
         11,
-        "Scriptname Consumer\nProvider Property Ref Auto\nInt Function Use()\nReturn Ref.Value\nEndFunction\n",
+        "Scriptname Consumer\nProvider Property Ref Auto\nInt Function Use()\nReturn Ref.Value()\nEndFunction\n",
     );
     let view = host.view();
     assert_eq!(
@@ -343,7 +364,7 @@ fn preserves_cross_script_member_kind_for_codegen() {
     );
     let script = view.hir(FileId(11)).expect("synthetic test input is valid");
     assert!(script.referenced_members.iter().any(|member| {
-            matches!(&member.symbol, Symbol::Member { script, name } if script == "Provider" && name == "Value")
+            matches!(&member.symbol, Symbol::Member { script, name, namespace: MemberNamespace::Callable } if script == "Provider" && name == "Value")
                 && matches!(member.kind, HirMemberKind::Function { .. })
         }));
 }
@@ -368,8 +389,9 @@ fn callable_local_identities_distinguish_accessors_and_states() {
     let setters = script
         .bodies
         .iter()
+        .map(|body| &script.members[body.member.0])
         .filter(
-            |body| matches!(&body.symbol, Symbol::PropertyAccessor { name, .. } if name == "Set"),
+            |member| matches!(&member.symbol, Symbol::PropertyAccessor { name, .. } if name == "Set"),
         )
         .collect::<Vec<_>>();
     assert_eq!(setters.len(), 2);
@@ -401,13 +423,13 @@ fn analyzes_state_accessors_named_arguments_arrays_and_casts() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
     let script = view.hir(FileId(8)).expect("synthetic test input is valid");
     assert_eq!(script.bodies.len(), 5);
-    assert!(script.calls.iter().any(|call| call.arguments == [1, 0]));
-    assert!(
-        script
-            .expressions
-            .iter()
-            .any(|fact| matches!(fact.kind, ExpressionKind::Cast { .. }) && fact.ty == Type::Int)
-    );
+    assert!(script.expressions().any(|(_, fact)| {
+        matches!(&fact.kind, ExpressionKind::Call { arguments, .. }
+            if arguments.iter().map(|argument| argument.parameter).eq([Some(1), Some(0)]))
+    }));
+    assert!(script.expressions().any(|(_, fact)| {
+        matches!(fact.kind, ExpressionKind::Cast { .. }) && fact.ty == Type::Int
+    }));
 }
 
 #[test]

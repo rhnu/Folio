@@ -3,36 +3,18 @@ use super::*;
 #[test]
 fn qualified_field_returns_apply_the_contextual_conversion() {
     for return_type in [Type::Bool, Type::String] {
-        let mut owner = expression(
-            Type::Script("Example".into()),
-            ExpressionKind::Reference(name("Self")),
+        let mut body = TestBody::default();
+        let field = body.field("amount", Type::Float);
+        body.nodes[field].conversion = Some(return_type.clone());
+        let mut input = body.program(
+            vec![Statement::Return {
+                span: span(),
+                value: Some(field),
+            }],
+            return_type,
         );
-        owner.binding = Some(Binding {
-            name: name("Self"),
-            symbol: Symbol::Script("Example".into()),
-            definition: None,
-        });
-        let mut field = expression(
-            Type::Float,
-            ExpressionKind::Member {
-                owner: Box::new(owner),
-                name: name("amount"),
-            },
-        );
-        field.binding = Some(Binding {
-            name: name("amount"),
-            symbol: symbol("amount"),
-            definition: None,
-        });
-        field.conversion = Some(return_type.clone());
-        let mut input = function_program(vec![Statement::Return {
-            value: Some(field),
-            span: span(),
-        }]);
-        input.members[0].ty = return_type.clone();
-        input.bodies[0].return_type = return_type;
         input.members.push(MemberFact {
-            symbol: symbol("amount"),
+            symbol: symbol(MemberNamespace::Variable, "amount"),
             kind: MemberKind::Variable,
             ty: Type::Float,
             parameters: vec![],
@@ -63,52 +45,34 @@ fn qualified_field_returns_apply_the_contextual_conversion() {
 
 #[test]
 fn explicit_self_and_a_parameter_with_the_same_name_have_distinct_storage() {
-    let mut owner = expression(
-        Type::Script("Example".into()),
-        ExpressionKind::Reference(name("Self")),
-    );
-    owner.binding = Some(Binding {
-        name: name("Self"),
-        symbol: Symbol::Script("Example".into()),
-        definition: None,
-    });
-    let mut field = expression(
+    let mut body = TestBody::default();
+    let field = body.field("counter", Type::Int);
+    let value = body.bound(
+        "Counter",
         Type::Int,
-        ExpressionKind::Member {
-            owner: Box::new(owner),
-            name: name("counter"),
-        },
-    );
-    field.binding = Some(Binding {
-        name: name("counter"),
-        symbol: symbol("counter"),
-        definition: None,
-    });
-    let mut value = expression(Type::Int, ExpressionKind::Reference(name("Counter")));
-    value.binding = Some(Binding {
-        name: name("Counter"),
-        symbol: Symbol::Parameter {
-            owner: Box::new(symbol("Run")),
+        ExpressionKind::Place(Place::Frame),
+        Symbol::Parameter {
+            owner: Box::new(symbol(MemberNamespace::Callable, "Use")),
             name: "Counter".into(),
         },
-        definition: None,
-    });
-    let mut input = function_program(vec![Statement::Assignment {
-        span: span(),
-        target: Box::new(field),
-        value: Box::new(value),
-        operator: "=".into(),
-    }]);
-    let parameter = folio_hir::ParameterFact {
+    );
+    let mut input = body.program(
+        vec![Statement::Assignment {
+            span: span(),
+            target: field,
+            value,
+            compound: None,
+        }],
+        Type::Void,
+    );
+    input.members[0].parameters.push(folio_hir::ParameterFact {
         name: "Counter".into(),
         ty: Type::Int,
-        default_literal: None,
+        default: ParameterDefault::Required,
         span: span(),
-    };
-    input.bodies[0].parameters.push(parameter.clone());
-    input.members[0].parameters.push(parameter);
+    });
     input.members.push(MemberFact {
-        symbol: symbol("counter"),
+        symbol: symbol(MemberNamespace::Variable, "counter"),
         kind: MemberKind::Variable,
         ty: Type::Int,
         parameters: vec![],
@@ -130,23 +94,14 @@ fn explicit_self_and_a_parameter_with_the_same_name_have_distinct_storage() {
 
 #[test]
 fn invalid_expression_type_cannot_become_a_void_temporary() {
-    let mut callee = expression(Type::Error, ExpressionKind::Reference(name("F")));
-    callee.binding = Some(Binding {
-        name: name("F"),
-        symbol: symbol("F"),
-        definition: None,
-    });
-    let call = expression(
+    let mut body = TestBody::default();
+    let call = body.method(
+        "F",
         Type::Array(Box::new(Type::Array(Box::new(Type::Int)))),
-        ExpressionKind::Call {
-            callee: Box::new(callee),
-            arguments: vec![],
-            argument_ordinals: vec![],
-            parameter_defaults: vec![],
-            is_global: false,
-        },
+        vec![],
+        &[],
     );
-    let script = function_program(vec![Statement::Expression(call)]);
+    let script = body.program(vec![Statement::Expression(call)], Type::Void);
     let errors = lower_script(&script, TargetProfile::skyrim_se(), &[]).unwrap_err();
     assert!(
         errors
@@ -157,27 +112,33 @@ fn invalid_expression_type_cannot_become_a_void_temporary() {
 
 #[test]
 fn array_length_cannot_be_lowered_as_a_property_assignment() {
-    let length = || expression(Type::Int, ExpressionKind::Literal("1".into()));
-    let target = expression(
-        Type::Int,
-        ExpressionKind::Member {
-            owner: Box::new(expression(
-                Type::Array(Box::new(Type::Int)),
-                ExpressionKind::NewArray {
-                    element_type: Type::Int,
-                    length: Box::new(length()),
-                },
-            )),
-            name: name("Length"),
-        },
-    );
-    for operator in ["=", "+="] {
-        let input = function_program(vec![Statement::Assignment {
-            target: Box::new(target.clone()),
-            value: Box::new(length()),
-            operator: operator.into(),
-            span: span(),
-        }]);
+    for compound in [None, Some(BinaryOperator::Add)] {
+        let mut body = TestBody::default();
+        let length = body.literal(Type::Int, 1);
+        let array = body.expr(
+            Type::Array(Box::new(Type::Int)),
+            ExpressionKind::NewArray {
+                element_type: Type::Int,
+                length,
+            },
+        );
+        let target = body.expr(
+            Type::Int,
+            ExpressionKind::ArrayLength {
+                array,
+                name: name("Length"),
+            },
+        );
+        let value = body.literal(Type::Int, 1);
+        let input = body.program(
+            vec![Statement::Assignment {
+                target,
+                value,
+                compound,
+                span: span(),
+            }],
+            Type::Void,
+        );
         let errors = lower_script(&input, TargetProfile::skyrim_se(), &[]).unwrap_err();
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!(errors[0].code, "lowering.invalid-target");
