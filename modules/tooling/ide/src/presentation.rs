@@ -1,10 +1,10 @@
 //! Source and portable declarations share one presentation and virtual source format.
-use std::fmt::Write;
+use std::{collections::HashMap, fmt::Write, sync::Arc};
 
 use folio_format_declarations::{Member, MemberData, PropertyAccess};
-use folio_hir::Symbol;
+use folio_hir::{Symbol, SymbolKey};
 use folio_papyrus::SyntaxKind;
-use folio_source::TextRange;
+use folio_source::{LineIndex, TextRange};
 
 use crate::{Hover, IdeSnapshot, navigation::same, symbols};
 
@@ -173,11 +173,12 @@ fn source_hover(
     let found = script
         .declarations
         .iter()
-        .find(|item| same(&item.symbol, symbol) && at == item.span);
+        .find(|item| at == item.span && same(&item.symbol, symbol));
     let parse = view.analysis.parse(file)?;
-    let node = parse
-        .syntax()
-        .descendants()
+    let token = crate::language_help::token_at(&parse.syntax(), at.range.start)?;
+    let node = token
+        .parent()?
+        .ancestors()
         .filter(|node| {
             matches!(
                 node.kind(),
@@ -189,11 +190,7 @@ fn source_hover(
                     | SyntaxKind::Parameter
             )
         })
-        .filter(|node| {
-            usize::from(node.text_range().start()) <= at.range.start
-                && at.range.end <= usize::from(node.text_range().end())
-        })
-        .min_by_key(|node| u32::from(node.text_range().len()))?;
+        .find(|node| at.range.end <= usize::from(node.text_range().end()))?;
     let declaration = folio_papyrus::declaration_header(&node);
     let documentation = folio_papyrus::declaration_documentation(&node);
     let details = match symbol {
@@ -372,13 +369,26 @@ fn member_declaration(member: &Member) -> String {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeclarationDocument {
-    pub text: String,
+    pub text: Arc<str>,
     pub declarations: Vec<(Symbol, TextRange)>,
+    ranges: HashMap<SymbolKey, TextRange>,
+    lines: Arc<LineIndex>,
+}
+
+impl DeclarationDocument {
+    pub fn declaration_range(&self, symbol: &Symbol, encoding: crate::PositionEncoding) -> Option<crate::Range> {
+        let range = *self.ranges.get(&SymbolKey::new(symbol))?;
+        crate::PositionIndex { text: &self.text, lines: Arc::clone(&self.lines) }.range(range, encoding)
+    }
+}
+
+/// Virtual documents are shared by requests against the same selected declarations.
+pub fn declaration_document(view: &IdeSnapshot, script_name: &str) -> Option<Arc<DeclarationDocument>> {
+    view.api_document(script_name)
 }
 
 /// Render only recovered API facts; the virtual document contains no invented bodies.
-pub fn declaration_document(view: &IdeSnapshot, script_name: &str) -> Option<DeclarationDocument> {
-    let script = view.analysis.external_script(script_name)?;
+pub(crate) fn render_document(script: &folio_format_declarations::Script) -> DeclarationDocument {
     let mut declarations = vec![(
         Symbol::Script(script.name.clone()),
         TextRange {
@@ -429,7 +439,13 @@ pub fn declaration_document(view: &IdeSnapshot, script_name: &str) -> Option<Dec
         }
         text.push_str("EndState\n\n");
     }
-    Some(DeclarationDocument { text, declarations })
+    let mut ranges = HashMap::with_capacity(declarations.len());
+    for (symbol, range) in &declarations {
+        ranges.entry(SymbolKey::new(symbol)).or_insert(*range);
+    }
+    let text: Arc<str> = text.into();
+    let lines = Arc::new(LineIndex::from_arc(Arc::clone(&text)));
+    DeclarationDocument { text, declarations, ranges, lines }
 }
 
 fn append_documentation(text: &mut String, documentation: Option<&str>) {

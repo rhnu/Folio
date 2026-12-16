@@ -4,6 +4,22 @@ use super::*;
 use crate::tests::{file, project};
 
 #[test]
+fn new_project_with_reused_file_numbers_cannot_inherit_foreign_outline_or_positions() {
+    let old = project(&[("First", "ScriptName First\n")]);
+    let file = file(&old, "First");
+    assert_eq!(old.outline(file).unwrap().search(file, "first").len(), 1);
+    old.positions(file).unwrap();
+    let new = project(&[("Second", "ScriptName Second\nFunction Run() Native\n")]);
+    let current = IdeSnapshot::with_previous(new.project, Some(&old));
+    let outline = current.outline(file).unwrap();
+    assert_eq!(outline.search(file, "first"), [] as [crate::WorkspaceSymbol; 0]);
+    let result = outline.search(file, "run");
+    let positions = current.positions(result[0].span.file).unwrap();
+    let range = positions.range(result[0].span.range, crate::PositionEncoding::Utf16).unwrap();
+    assert_eq!(range.start, crate::Position { line: 1, character: 9 });
+}
+
+#[test]
 fn cancellation_during_cold_reference_build_does_not_publish_partial_counts() {
     let first =
         "Scriptname First\nInt Property Count Auto\nFunction Use()\n Count = 1\nEndFunction\n";

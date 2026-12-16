@@ -13,4 +13,5 @@ folio-hir = { path = "../../compiler/hir" }
 folio-papyrus = { path = "../../languages/papyrus" }
 folio-source = { path = "../../foundation/source" }
 folio-profiles = { path = "../../foundation/profiles" }
+serde.workspace = true
 tracing.workspace = true

@@ -1,7 +1,7 @@
 //! Semantic occurrences and hierarchy facts for every editor navigation request.
 use folio_hir::{ExpressionKind, Symbol, SymbolKey};
 use folio_papyrus::SyntaxKind;
-use folio_source::{FileId, SourceSpan};
+use folio_source::{FileId, SourceSpan, TextRange};
 
 use crate::IdeSnapshot;
 
@@ -144,11 +144,12 @@ pub(crate) fn occurrences(view: &IdeSnapshot, file: FileId) -> &[SymbolOccurrenc
 }
 
 pub fn symbol_at(view: &IdeSnapshot, file: FileId, byte: usize) -> Option<SymbolOccurrence> {
-    occurrences(view, file)
-        .iter()
-        .filter(|item| item.span.range.start <= byte && byte < item.span.range.end)
-        .min_by_key(|item| item.span.range.end - item.span.range.start)
-        .cloned()
+    // Occurrences cover identifier tokens, never their enclosing expression.
+    // Equal spans keep the declaration-first ordering of collect_occurrences.
+    let items = occurrences(view, file);
+    let index = items.partition_point(|item| item.span.range.end <= byte);
+    let item = items.get(index)?;
+    (item.span.range.start <= byte).then(|| item.clone())
 }
 
 pub fn references(
@@ -271,41 +272,54 @@ pub struct WorkspaceSymbol {
     pub container: Option<String>,
 }
 
-pub fn workspace_symbols(view: &IdeSnapshot, query: &str) -> Vec<WorkspaceSymbol> {
-    fn flatten(
-        file: FileId,
-        items: Vec<super::DocumentSymbol>,
-        container: Option<&str>,
-        query: &str,
-        result: &mut Vec<WorkspaceSymbol>,
-    ) {
-        for item in items {
-            if item.name.to_lowercase().contains(query) {
-                result.push(WorkspaceSymbol {
+/// The outline is independent of the current project, provider set and file IDs.
+/// Only source names and positions enter the search index, in declaration order.
+#[derive(Debug)]
+pub struct Outline {
+    pub symbols: Vec<crate::DocumentSymbol>,
+    names: Vec<OutlineName>,
+}
+
+#[derive(Debug)]
+struct OutlineName {
+    name: String,
+    folded: String,
+    kind: u32,
+    range: TextRange,
+    parent: Option<usize>,
+}
+
+impl Outline {
+    pub fn new(symbols: Vec<crate::DocumentSymbol>) -> Self {
+        fn index(items: &[crate::DocumentSymbol], parent: Option<usize>, names: &mut Vec<OutlineName>) {
+            for item in items {
+                let id = names.len();
+                names.push(OutlineName {
                     name: item.name.clone(),
+                    folded: item.name.to_lowercase(),
                     kind: item.kind,
-                    span: SourceSpan {
-                        file,
-                        range: item.selection_range,
-                    },
-                    container: container.map(str::to_owned),
+                    range: item.selection_range,
+                    parent,
                 });
+                index(&item.children, Some(id), names);
             }
-            flatten(file, item.children, Some(&item.name), query, result);
         }
+        let mut names = Vec::new();
+        index(&symbols, None, &mut names);
+        Self { symbols, names }
     }
-    let mut result = Vec::new();
-    let query = query.to_lowercase();
-    for file in view.analysis.file_ids() {
-        flatten(
-            file,
-            super::document_symbols(view, file),
-            None,
-            &query,
-            &mut result,
-        );
+
+    pub fn search(&self, file: FileId, lowercase_query: &str) -> Vec<WorkspaceSymbol> {
+        self.names.iter()
+            .filter(|item| item.folded.contains(lowercase_query))
+            .map(|item| WorkspaceSymbol {
+                name: item.name.clone(),
+                kind: item.kind,
+                span: SourceSpan { file, range: item.range },
+                container: item.parent.map(|id| self.names[id].name.clone()),
+            })
+            .collect()
     }
-    result
 }
 
 #[cfg(test)]

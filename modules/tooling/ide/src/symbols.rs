@@ -6,7 +6,7 @@ use folio_hir::{
     Argument, Body, Dispatch, ExpressionFact, ExpressionKind, MemberFact, MemberKind,
     ParameterDefault, ParameterFact, Script, Symbol, SymbolKey, Type,
 };
-use folio_papyrus::{SyntaxKind, SyntaxNode};
+use folio_papyrus::{FunctionAst, PapyrusDialect, SyntaxKind, SyntaxNode, declaration_header};
 use folio_source::{FileId, SourceSpan, TextRange};
 
 use crate::{IdeSnapshot, display_type, navigation::name as symbol_name};
@@ -365,12 +365,21 @@ pub fn semantic_tokens(view: &IdeSnapshot, file: FileId) -> Vec<SemanticToken> {
     tokens.into_values().collect()
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(remote = "TextRange")]
+struct OutlineRange {
+    start: usize,
+    end: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DocumentSymbol {
     pub name: String,
     pub detail: String,
     pub kind: u32,
+    #[serde(with = "OutlineRange")]
     pub range: TextRange,
+    #[serde(with = "OutlineRange")]
     pub selection_range: TextRange,
     pub children: Vec<Self>,
 }
@@ -392,7 +401,7 @@ pub(crate) fn declaration_name(node: &SyntaxNode, keyword: &str) -> Option<(Stri
     None
 }
 
-fn node_symbol(node: &SyntaxNode, script: &Script) -> Option<DocumentSymbol> {
+fn node_symbol(node: &SyntaxNode) -> Option<DocumentSymbol> {
     let (mut kind, keyword) = match node.kind() {
         SyntaxKind::ScriptDecl => (5, "scriptname"),
         SyntaxKind::StateDecl => (3, "state"),
@@ -403,25 +412,23 @@ fn node_symbol(node: &SyntaxNode, script: &Script) -> Option<DocumentSymbol> {
         _ => return None,
     };
     let (name, selection_range) = declaration_name(node, keyword)?;
-    let member = script
-        .members
-        .iter()
-        .find(|member| member.span.range == selection_range);
-    if member.is_some_and(|item| matches!(item.kind, MemberKind::Function { global: true, .. })) {
+    if let Some(function) = FunctionAst::cast(node.clone())
+        && function.modifiers().iter().any(|flag| flag == "global")
+    {
         kind = 12;
     }
-    let detail = member.map_or_default(signature);
+    let detail = match node.kind() {
+        SyntaxKind::StateDecl | SyntaxKind::ScriptDecl => String::new(),
+        _ => declaration_header(node),
+    };
+    // Only direct block children are declarations. Traversing descendant blocks
+    // would also add local variables from methods and accessors to the outline.
     let children =
         if node.kind() == SyntaxKind::StateDecl || node.kind() == SyntaxKind::PropertyDecl {
-            node.descendants()
-                .skip(1)
-                .filter_map(|child| {
-                    (child.parent().is_some_and(|parent| {
-                        parent.kind() == node.kind() || parent.kind() == SyntaxKind::Block
-                    }))
-                    .then(|| node_symbol(&child, script))
-                    .flatten()
-                })
+            node.children()
+                .filter(|child| child.kind() == SyntaxKind::Block)
+                .flat_map(|block| block.children())
+                .filter_map(|child| node_symbol(&child))
                 .collect()
         } else {
             Vec::new()
@@ -436,25 +443,24 @@ fn node_symbol(node: &SyntaxNode, script: &Script) -> Option<DocumentSymbol> {
     })
 }
 
-/// Builds a source-order outline from declarations in the parsed document.
-pub fn document_symbols(view: &IdeSnapshot, file: FileId) -> Vec<DocumentSymbol> {
-    let Some(parse) = view.analysis.parse(file) else {
-        return Vec::new();
-    };
-    let Some(script) = view.analysis.hir(file) else {
-        return Vec::new();
-    };
-    let mut symbols = parse
-        .syntax()
+/// Returns an outline for an open buffer while the project is still loading.
+pub fn syntax_outline(text: &str, dialect: PapyrusDialect) -> Vec<DocumentSymbol> {
+    outline(&folio_papyrus::parse(text, dialect).syntax())
+}
+
+/// A ready project uses the same syntax-only outline, backed by its existing parse.
+pub fn document_symbols(view: &IdeSnapshot, file: FileId) -> &[DocumentSymbol] {
+    view.outline_ref(file).map_or(&[], |outline| outline.symbols.as_slice())
+}
+
+pub(crate) fn outline(syntax: &SyntaxNode) -> Vec<DocumentSymbol> {
+    let mut symbols = syntax
         .children()
-        .filter_map(|node| node_symbol(&node, &script))
+        .filter_map(|node| node_symbol(&node))
         .collect::<Vec<_>>();
     if let Some(index) = symbols.iter().position(|item| item.kind == 5) {
         let mut root = symbols.remove(index);
-        root.range = TextRange {
-            start: 0,
-            end: view.analysis.text(file).map_or(root.range.end, str::len),
-        };
+        root.range = node_range(syntax);
         root.children = symbols;
         vec![root]
     } else {

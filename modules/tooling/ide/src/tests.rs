@@ -50,6 +50,21 @@ pub(crate) fn file(view: &IdeSnapshot, name: &str) -> FileId {
 fn indexed_positions_preserve_unicode_crlf_eof_and_invalid_boundaries() {
     let text = "🦊雪\r\nA\n";
     let index = PositionIndex::new(text);
+    for (line, character, expected) in [
+        (0, 1, None),
+        (0, 2, Some(4)),
+        (0, 4, Some(8)),
+        (1, 0, Some(9)),
+        (2, 0, Some(11)),
+        (3, 0, None),
+    ] {
+        assert_eq!(
+            index.offset(Position { line, character }, PositionEncoding::Utf16),
+            expected
+        );
+    }
+    assert_eq!(index.offset(Position { line: 0, character: 9 }, PositionEncoding::Utf8), None);
+    assert_eq!(index.offset(Position { line: 1, character: 1 }, PositionEncoding::Utf8), Some(10));
     assert_eq!(
         index.position(4, PositionEncoding::Utf16),
         Some(Position {

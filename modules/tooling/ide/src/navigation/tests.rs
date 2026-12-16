@@ -2,6 +2,30 @@ use super::*;
 use crate::tests::{file, project};
 
 #[test]
+fn outline_search_preserves_containers_and_excludes_body_locals() {
+    let text = "ScriptName Sample\nInt Function GetValue(Int amount = 1) Global Native\nState On\n Event OnInit()\n  Int localValue = 0\n EndEvent\nEndState\nInt Property Value\n Int Function Get()\n  Return 2\n EndFunction\nEndProperty\n";
+    let view = project(&[("Sample", text)]);
+    let file = file(&view, "Sample");
+    let outline = crate::syntax_outline(text, folio_papyrus::PapyrusDialect::Skyrim);
+    let members = &outline[0].children;
+    assert_eq!(members[0].kind, 12);
+    assert!(members[0].detail.contains("GetValue(Int amount = 1)"));
+    assert_eq!(members[1].children[0].name, "OnInit");
+    assert_eq!(members[1].children[0].children, [] as [crate::DocumentSymbol; 0]);
+    assert_eq!(members[2].children[0].name, "Get");
+    view.seed_outline(file, std::sync::Arc::new(Outline::new(outline)));
+    let outline = view.outline(file).unwrap();
+    let results = outline.search(file, "get");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].container.as_deref(), Some("Sample"));
+    assert_eq!(results[1].container.as_deref(), Some("Value"));
+    let selection = results[1].span.range;
+    assert_eq!(&text[selection.start..selection.end], "Get");
+    assert_eq!(outline.search(file, "localvalue"), [] as [WorkspaceSymbol; 0]);
+}
+
+
+#[test]
 fn declaration_and_case_insensitive_uses_share_identity() {
     let text = "Scriptname Example\nInt Property Count Auto\nFunction Use()\n Count = count + 1\nEndFunction\n";
     let view = project(&[("Example", text)]);

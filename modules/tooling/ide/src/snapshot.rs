@@ -2,21 +2,30 @@
 use std::{
     collections::{BTreeMap, HashMap},
     ops::Deref,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use folio_build::ProjectAnalysisView;
 use folio_hir::{Symbol, SymbolKey};
-use folio_source::{FileId, SourceSpan};
+use folio_source::{FileId, LineIndex, SourceSpan};
 
-use crate::navigation::SymbolOccurrence;
+use crate::{DeclarationDocument, Outline, PositionIndex, navigation::SymbolOccurrence};
 
 mod hierarchy;
 pub(crate) use hierarchy::HierarchyIndex;
 
 type DeclarationIndex = HashMap<SymbolKey, Vec<SourceSpan>>;
+type ApiDocuments = Mutex<HashMap<String, Arc<DeclarationDocument>>>;
+
+#[derive(Default)]
+struct SyntaxCache {
+    lines: OnceLock<Arc<LineIndex>>,
+    outline: OnceLock<Arc<Outline>>,
+}
 
 struct QueryCache {
+    syntax: BTreeMap<FileId, Arc<SyntaxCache>>,
+    api: Arc<ApiDocuments>,
     occurrences: BTreeMap<FileId, OnceLock<Vec<SymbolOccurrence>>>,
     declarations: OnceLock<DeclarationIndex>,
     references: OnceLock<HashMap<SymbolKey, Vec<SymbolOccurrence>>>,
@@ -34,6 +43,27 @@ pub struct IdeSnapshot {
 
 impl IdeSnapshot {
     pub fn new(project: Arc<ProjectAnalysisView>) -> Self {
+        Self::with_previous(project, None)
+    }
+
+    /// Share only indices whose immutable inputs survived the update. File IDs
+    /// and revision numbers alone can repeat across different projects.
+    pub fn with_previous(project: Arc<ProjectAnalysisView>, previous: Option<&Self>) -> Self {
+        let syntax = project
+            .analysis
+            .file_ids()
+            .map(|file| {
+                let cache = previous.and_then(|old| {
+                    let before = old.analysis.parse(file)?;
+                    let after = project.analysis.parse(file)?;
+                    Arc::ptr_eq(&before, &after).then(|| Arc::clone(&old.cache.syntax[&file]))
+                });
+                (file, cache.unwrap_or_default())
+            })
+            .collect();
+        let api = previous.filter(|old| {
+            std::ptr::eq(old.analysis.external_declarations(), project.analysis.external_declarations())
+        }).map_or_default(|old| Arc::clone(&old.cache.api));
         let occurrences = project
             .analysis
             .file_ids()
@@ -42,6 +72,8 @@ impl IdeSnapshot {
         Self {
             project,
             cache: Arc::new(QueryCache {
+                syntax,
+                api,
                 occurrences,
                 declarations: OnceLock::new(),
                 references: OnceLock::new(),
@@ -61,6 +93,47 @@ impl IdeSnapshot {
     }
 
     pub fn is_cancelled(&self) -> bool { (self.cancelled)() }
+
+    pub fn positions(&self, file: FileId) -> Option<PositionIndex<'_>> {
+        let text = self.analysis.text(file)?;
+        let lines = self.cache.syntax.get(&file)?.lines.get_or_init(|| {
+            Arc::new(self.sources.get(&file).map_or_else(
+                || LineIndex::new(text),
+                |source| LineIndex::from_arc(Arc::clone(&source.text)),
+            ))
+        });
+        Some(PositionIndex { text, lines: Arc::clone(lines) })
+    }
+
+    /// The caller has checked that the outline describes this exact text and dialect.
+    pub fn seed_outline(&self, file: FileId, outline: Arc<Outline>) {
+        if let Some(cache) = self.cache.syntax.get(&file) {
+            drop(cache.outline.set(outline));
+        }
+    }
+
+    pub fn outline(&self, file: FileId) -> Option<Arc<Outline>> {
+        self.outline_ref(file).cloned()
+    }
+
+    pub(crate) fn outline_ref(&self, file: FileId) -> Option<&Arc<Outline>> {
+        let cell = &self.cache.syntax.get(&file)?.outline;
+        cached(self, cell, || {
+            let parse = self.analysis.parse(file)?;
+            Some(Arc::new(Outline::new(crate::symbols::outline(&parse.syntax()))))
+        })
+    }
+
+    pub(crate) fn api_document(&self, name: &str) -> Option<Arc<DeclarationDocument>> {
+        let script = self.analysis.external_script(name)?;
+        let api = &self.cache.api;
+        if let Some(document) = api.lock().expect("API cache lock").get(&script.name) {
+            return Some(Arc::clone(document));
+        }
+        let document = Arc::new(crate::presentation::render_document(script));
+        let mut documents = api.lock().expect("API cache lock");
+        Some(Arc::clone(documents.entry(script.name.clone()).or_insert(document)))
+    }
 
     fn declarations(&self) -> Option<&DeclarationIndex> {
         cached(self, &self.cache.declarations, || {

@@ -24,14 +24,14 @@ pub use external::{
 };
 pub use language_help::{LanguageHelp, language_hover};
 pub use navigation::{
-    SymbolOccurrence, WorkspaceSymbol, definition_of, document_highlights, implementation_symbols,
-    implementations, implementations_of, references, references_of, symbol_at, workspace_symbols,
+    Outline, SymbolOccurrence, WorkspaceSymbol, definition_of, document_highlights, implementation_symbols,
+    implementations, implementations_of, references, references_of, symbol_at,
 };
 pub use presentation::{DeclarationDocument, declaration_document, hover_symbol};
 pub use rename::{RenameEdit, RenameError, RenameTarget, prepare_rename, rename};
 pub use symbols::{
     DocumentSymbol, SemanticToken, SemanticTokenKind, SignatureInfo, document_symbols,
-    semantic_tokens, signature_help, source_declaration,
+    semantic_tokens, signature_help, source_declaration, syntax_outline,
 };
 
 /// The character unit used in editor positions; LSP defaults to UTF-16.
@@ -57,14 +57,14 @@ pub struct Range {
 /// Indexes one immutable text for repeated protocol conversions without prefix scans.
 pub struct PositionIndex<'a> {
     text: &'a str,
-    lines: LineIndex,
+    lines: Arc<LineIndex>,
 }
 
 impl<'a> PositionIndex<'a> {
     pub fn new(text: &'a str) -> Self {
         Self {
             text,
-            lines: LineIndex::new(text),
+            lines: Arc::new(LineIndex::new(text)),
         }
     }
 
@@ -79,6 +79,17 @@ impl<'a> PositionIndex<'a> {
             line: u32::try_from(line).ok()?,
             character: u32::try_from(character).ok()?,
         })
+    }
+
+    pub fn offset(&self, position: Position, encoding: PositionEncoding) -> Option<usize> {
+        let line = position.line as usize;
+        match encoding {
+            PositionEncoding::Utf8 => self.lines.offset(line, position.character as usize),
+            PositionEncoding::Utf16 => {
+                let start = self.lines.offset(line, 0)?;
+                line_offset(self.text, start, position.character, encoding)
+            },
+        }
     }
 
     pub fn range(&self, bytes: TextRange, encoding: PositionEncoding) -> Option<Range> {
@@ -103,27 +114,36 @@ pub fn offset(text: &str, position: Position, encoding: PositionEncoding) -> Opt
             .nth(position.line as usize - 1)
             .map(|(index, _)| index + 1)?
     };
+    line_offset(text, line_start, position.character, encoding)
+}
+
+fn line_offset(
+    text: &str,
+    line_start: usize,
+    character: u32,
+    encoding: PositionEncoding,
+) -> Option<usize> {
     let line_end = text[line_start..]
         .find('\n')
         .map_or(text.len(), |relative| line_start + relative);
     let line = &text[line_start..line_end];
     match encoding {
         PositionEncoding::Utf8 => {
-            let result = line_start.checked_add(position.character as usize)?;
+            let result = line_start.checked_add(character as usize)?;
             (result <= line_end && text.is_char_boundary(result)).then_some(result)
         },
         PositionEncoding::Utf16 => {
             let mut units = 0usize;
             for (index, ch) in line.char_indices() {
-                if units == position.character as usize {
+                if units == character as usize {
                     return Some(line_start + index);
                 }
                 units += ch.len_utf16();
-                if units > position.character as usize {
+                if units > character as usize {
                     return None;
                 }
             }
-            (units == position.character as usize).then_some(line_end)
+            (units == character as usize).then_some(line_end)
         },
     }
 }
@@ -289,6 +309,11 @@ impl Documents {
                 .as_ref()
                 .map_or(document.disk.as_ref(), |(_, text)| text.as_ref())
         })
+    }
+
+    /// Clone the live text handle for each project consuming this buffer.
+    pub fn buffer(&self, path: &PathBuf) -> Option<(i32, Arc<str>)> {
+        self.files.get(path)?.overlay.clone()
     }
 
     pub fn version(&self, path: &PathBuf) -> Option<i32> {
