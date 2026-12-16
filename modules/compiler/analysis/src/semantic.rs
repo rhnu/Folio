@@ -238,9 +238,10 @@ fn source_declaration_node(
         rowan::NodeOrToken::Node(node) => node,
         rowan::NodeOrToken::Token(token) => token.parent()?,
     };
-    // Equal-range wrappers must retain the outermost match used by the tree walk.
+    // A script-only file has the same extent as its declaration. The file
+    // wrapper owns no name token and must never win the declaration lookup.
     node.ancestors()
-        .filter(|node| node.text_range() == range)
+        .take_while(|candidate| candidate != &root && candidate.text_range() == range)
         .last()
 }
 

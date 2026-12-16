@@ -211,3 +211,47 @@ fn hierarchy_uses_the_selected_whole_script_and_root_source_precedence() {
         }]
     );
 }
+
+#[test]
+fn sibling_body_edits_keep_bindings_but_moved_definitions_change_navigation() {
+    let mut host = folio_build::ProjectAnalysis::new();
+    let mut revision = |body: &str, previous: Option<&IdeSnapshot>| {
+        let view = host
+            .sync_sources(
+                [
+                    ("Other", body),
+                    ("Caller", "ScriptName Caller\nOther Property Target Auto\n"),
+                ]
+                .map(|(name, text)| folio_build::ProjectSource {
+                    package_key: "root".into(),
+                    canonical_path: format!("{name}.psc").into(),
+                    display_path: format!("{name}.psc"),
+                    script_candidate: name.into(),
+                    dialect: folio_papyrus::PapyrusDialect::Skyrim,
+                    text: Arc::from(text),
+                }),
+            )
+            .unwrap();
+        view.analysis.try_warm_semantics(|| false).unwrap();
+        IdeSnapshot::with_previous(Arc::new(view), previous)
+    };
+    let first = revision("ScriptName Other\n", None);
+    let caller = file(&first, "Caller");
+    let target = |view: &IdeSnapshot| {
+        crate::symbol_at(view, caller, "ScriptName Caller\n".len())
+            .unwrap()
+            .definition
+            .unwrap()
+    };
+    let original = target(&first);
+    assert_eq!(original.range.start, "ScriptName ".len());
+    assert_eq!(original.range.end, "ScriptName Other".len());
+    let second = revision("ScriptName Other\n; comment\n", Some(&first));
+    assert_eq!(target(&second), original);
+    let moved = revision("; moved\nScriptName Other\n", Some(&second));
+    assert_eq!(
+        target(&moved).range.start,
+        original.range.start + "; moved\n".len()
+    );
+    assert_eq!(target(&first), original);
+}
