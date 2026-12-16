@@ -1,5 +1,5 @@
 //! Immutable provider selections and source buffers for one project revision.
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Mutex};
 
 use folio_declaration_tools::{GenerationOptions, SourceInput, generate};
 use folio_format_declarations::semantic_digest;
@@ -11,6 +11,8 @@ use super::{
     dependencies::declared_scripts, graph, relative_portable,
 };
 
+mod refresh;
+
 /// The project, declaration environment and source buffers which produced these selections.
 /// A text-only root edit shares the disk load and the entire provider graph.
 #[derive(Clone)]
@@ -18,18 +20,28 @@ pub struct ResolvedProject {
     disk: Arc<Selection>,
     current: Arc<Selection>,
     overlays: Arc<BTreeMap<PathBuf, Arc<str>>>,
+    dependency_texts: Arc<DependencyTexts>,
+}
+
+/// One physical file may be included multiple times with different encodings.
+#[derive(Default)]
+struct DependencyTexts {
+    by_occurrence: Mutex<BTreeMap<usize, BTreeMap<PathBuf, Arc<str>>>>,
 }
 
 struct Selection {
     loaded: LoadedProject,
-    metadata: Metadata,
+    metadata: Arc<Metadata>,
 }
 
 impl Selection {
     fn new(loaded: LoadedProject) -> Result<Self, LoadError> {
         let metadata = graph::resolve(&loaded.root, &loaded.dependencies)
             .map_err(|cause| LoadError::Resolve(Box::new(cause)))?;
-        Ok(Self { loaded, metadata })
+        Ok(Self {
+            loaded,
+            metadata: Arc::new(metadata),
+        })
     }
 }
 
@@ -44,6 +56,7 @@ impl LoadedProject {
             current: Arc::clone(&disk),
             disk,
             overlays: Arc::default(),
+            dependency_texts: Arc::default(),
         })
     }
 }
@@ -75,7 +88,7 @@ impl ResolvedProject {
         let mut loaded = Cow::Borrowed(&self.disk.loaded);
         if !buffers.is_empty() {
             add_unsaved_sources(&mut loaded, &buffers)?;
-            apply_dependency_overlays(&mut loaded, &buffers)?;
+            apply_dependency_overlays(&mut loaded, &buffers, &self.dependency_texts)?;
         }
         let current = match loaded {
             Cow::Borrowed(_) => Arc::clone(&self.disk),
@@ -85,6 +98,7 @@ impl ResolvedProject {
             disk: Arc::clone(&self.disk),
             current,
             overlays: Arc::new(buffers),
+            dependency_texts: Arc::clone(&self.dependency_texts),
         })
     }
 
@@ -125,7 +139,10 @@ impl ResolvedProject {
         let SourceId::Dependency { index, .. } = provider.package.source else {
             return Ok(None);
         };
-        let text = dependency_text(self.loaded(), index, &path, &self.overlays)?;
+        let text = match self.overlays.get(&path) {
+            Some(text) => Arc::clone(text),
+            None => self.dependency_texts.get(&self.disk.loaded, index, &path)?,
+        };
         Ok(Some((path, text)))
     }
 }
@@ -199,40 +216,47 @@ fn add_unsaved_sources(
     Ok(())
 }
 
-/// Decode the exact physical snapshot selected for this occurrence, including its encoding.
-fn dependency_text(
-    loaded: &LoadedProject,
-    index: usize,
-    path: &Path,
-    buffers: &BTreeMap<PathBuf, Arc<str>>,
-) -> Result<Arc<str>, LoadError> {
-    if let Some(text) = buffers.get(path) {
-        return Ok(Arc::clone(text));
+impl DependencyTexts {
+    /// Buffers are handled by the caller and never enter the disk cache.
+    fn get(
+        &self,
+        loaded: &LoadedProject,
+        index: usize,
+        path: &Path,
+    ) -> Result<Arc<str>, LoadError> {
+        let mut cache = self.by_occurrence.lock().expect("PSC text cache poisoned");
+        let texts = cache.entry(index).or_default();
+        if let Some(text) = texts.get(path) {
+            return Ok(Arc::clone(text));
+        }
+        let bytes = loaded
+            .input_snapshots
+            .iter()
+            .find_map(|snapshot| match snapshot {
+                InputSnapshot::File {
+                    path: candidate,
+                    bytes,
+                } if candidate == path => Some(bytes),
+                _ => None,
+            })
+            .ok_or_else(|| LoadError::InputChanged(path.to_owned()))?;
+        let encoding = loaded.root.manifest.dependencies[index].encoding;
+        let text = decode_source(bytes, encoding)
+            .map(Arc::from)
+            .map_err(|reason| LoadError::SourceDeclarations {
+                path: path.to_owned(),
+                reason,
+            })?;
+        texts.insert(path.to_owned(), Arc::clone(&text));
+        Ok(text)
     }
-    let bytes = loaded
-        .input_snapshots
-        .iter()
-        .find_map(|snapshot| match snapshot {
-            InputSnapshot::File {
-                path: candidate,
-                bytes,
-            } if candidate == path => Some(bytes),
-            _ => None,
-        })
-        .ok_or_else(|| LoadError::InputChanged(path.to_owned()))?;
-    let encoding = loaded.root.manifest.dependencies[index].encoding;
-    decode_source(bytes, encoding)
-        .map(Arc::from)
-        .map_err(|reason| LoadError::SourceDeclarations {
-            path: path.to_owned(),
-            reason,
-        })
 }
 
 /// Regenerate only changed PSC providers. A documentation-only edit still updates navigation.
 fn apply_dependency_overlays(
     loaded: &mut Cow<'_, LoadedProject>,
     buffers: &BTreeMap<PathBuf, Arc<str>>,
+    texts: &DependencyTexts,
 ) -> Result<(), LoadError> {
     for index in 0..loaded.dependencies.len() {
         let dependency = &loaded.dependencies[index];
@@ -243,32 +267,34 @@ fn apply_dependency_overlays(
             .declaration_bundles
             .get(&dependency.source_key)
             .ok_or_else(|| LoadError::InputChanged(dependency.canonical_path.clone()))?;
-        if !original
-            .scripts
-            .iter()
-            .filter_map(|script| script.source.as_ref())
-            .any(|source| buffers.contains_key(&dependency.canonical_path.join(&source.path)))
+        if !buffers
+            .keys()
+            .any(|path| path.starts_with(&dependency.canonical_path))
         {
             continue;
         }
-        let mut sources = Vec::with_capacity(original.scripts.len());
+        let mut inputs = Vec::new();
         for script in &original.scripts {
-            let source = script
-                .source
-                .as_ref()
-                .ok_or_else(|| LoadError::InvalidPath {
+            let Some(source) = script.source.as_ref() else {
+                return Err(LoadError::InvalidPath {
                     path: dependency.canonical_path.clone(),
                     reason: "PSC dependency has no source mapping",
-                })?;
+                });
+            };
             let path = dependency.canonical_path.join(&source.path);
-            let text = dependency_text(loaded, index, &path, buffers)?;
-            sources.push((source.path.as_str(), text));
+            if let Some(text) = buffers.get(&path)
+                && *text != texts.get(loaded, index, &path)?
+            {
+                inputs.push(SourceInput {
+                    path: &source.path,
+                    text,
+                });
+            }
         }
-        let inputs = sources
-            .iter()
-            .map(|(path, text)| SourceInput { path, text })
-            .collect::<Vec<_>>();
-        let bundle = generate(
+        if inputs.is_empty() {
+            continue;
+        }
+        let edits = generate(
             GenerationOptions {
                 source: &original.origin.source,
                 dialect: loaded.root.manifest.compilation.dialect,
@@ -279,9 +305,28 @@ fn apply_dependency_overlays(
             path: dependency.canonical_path.clone(),
             cause,
         })?;
-        if &bundle == original.as_ref() {
-            continue;
+        // Extraction enforces the filename and sorts scripts by case-insensitive name.
+        // An edit can replace only an existing script, never introduce a second provider.
+        let mut bundle = Cow::Borrowed(original.as_ref());
+        for script in edits.scripts {
+            let name = script.name.to_ascii_lowercase();
+            let position = original
+                .scripts
+                .binary_search_by_key(&name, |entry| entry.name.to_ascii_lowercase())
+                .map_err(|_| LoadError::InputChanged(dependency.canonical_path.clone()))?;
+            if script != original.scripts[position] {
+                bundle.to_mut().scripts[position] = script;
+            }
         }
+        let Cow::Owned(mut bundle) = bundle else {
+            continue;
+        };
+        // The disk directory digest does not describe this transient mixture of disk and buffers.
+        bundle.origin.input_digest = None;
+        folio_format_declarations::validate(&bundle).map_err(|cause| LoadError::Declaration {
+            path: dependency.canonical_path.clone(),
+            cause,
+        })?;
         let loaded = loaded.to_mut();
         let dependency = &mut loaded.dependencies[index];
         if let SourceId::Dependency { digest, .. } = &mut dependency.source_id {

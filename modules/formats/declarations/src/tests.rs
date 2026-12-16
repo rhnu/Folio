@@ -1,6 +1,19 @@
 use super::*;
 
 #[test]
+fn local_payload_keeps_source_and_documentation_and_rejects_truncation() {
+    let bundle = decode(br#"{
+        "format":"folio-declarations","schema":2,"profile":"papyrus-skyrim",
+        "origin":{"source":"api"},
+        "scripts":[{"name":"Demo","documentation":"Read me","source":{"path":"Demo.psc","line":1,"column":1}}]
+    }"#).unwrap();
+    let mut bytes = encode_cache_payload(&bundle).unwrap();
+    assert_eq!(decode_cache_payload(&bytes).unwrap(), bundle);
+    bytes.pop();
+    assert!(decode_cache_payload(&bytes).is_err());
+}
+
+#[test]
 fn selected_api_identity_tracks_only_visible_signatures() {
     let mut bundle = decode(
         br#"{

@@ -17,11 +17,12 @@ use tracing::{info, instrument};
 use crate::{graph, manifest};
 
 mod dependencies;
+mod editor_cache;
 mod project;
 mod repo;
 mod scan;
 mod watch;
-pub use dependencies::{LoadCache, generate_psc_directory};
+pub use dependencies::{LoadCache, SharedDeclarations, generate_psc_directory};
 use dependencies::{LoadedDependencies, load_dependencies};
 pub use project::ResolvedProject;
 pub use repo::{FolioHome, RepoEntry, publish_declaration};
@@ -80,8 +81,16 @@ fn read_manifest(
 /// # Errors
 /// Reports an invalid manifest or a missing explicit project.
 pub fn manifest_dialect(path: &Path) -> Result<PapyrusDialect, LoadError> {
+    Ok(editor_manifest(path)?.compilation.dialect)
+}
+
+/// Read a candidate's source root, extensions and dialect without loading its inputs.
+///
+/// # Errors
+/// Reports a missing, unreadable or invalid explicit manifest.
+pub fn editor_manifest(path: &Path) -> Result<folio_project_model::Manifest, LoadError> {
     let path = discover(Path::new("."), Some(path))?;
-    Ok(read_manifest(&path, &mut Vec::new())?.compilation.dialect)
+    read_manifest(&path, &mut Vec::new())
 }
 
 /// Load only editable sources for tools that do not require dependency APIs.
@@ -400,6 +409,20 @@ pub fn load_cached_with_home(
     })
 }
 
+/// Windows junctions are reparse points even when their file type is not a symlink.
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
 /// Root source and output directories never traverse links or non-directory components.
 fn validate_workspace_directory(
     base: &Path,
@@ -414,7 +437,7 @@ fn validate_workspace_directory(
             continue;
         }
         match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            Ok(metadata) if is_link(&metadata) || !metadata.is_dir() => {
                 return Err(LoadError::InvalidPath {
                     path,
                     reason: "workspace path is not a plain directory",

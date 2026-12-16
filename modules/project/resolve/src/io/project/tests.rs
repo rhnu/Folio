@@ -5,7 +5,7 @@ use super::{
     *,
 };
 
-fn project() -> LoadedProject {
+pub(super) fn project() -> LoadedProject {
     let manifest=crate::manifest::parse("folio.toml",
         "[package]\nname='demo'\nversion='0.1.0'\n[languages.papyrus]\ndialect='skyrim'\nextensions=['psc']\n[build]\ntarget='skyrim-se'\nprofile='dev'\nemit=['pex']\n[[dependencies]]\nname='api'\nkind='psc'\npath='../api'\nencoding='windows1252'\n").unwrap();
     let source = "ScriptName External\nString Function Run() Native\n{Original documentation.}\n";
@@ -69,6 +69,23 @@ fn project() -> LoadedProject {
         folio_home: FolioHome {
             path: PathBuf::from("D:/synthetic/home"),
         },
+    }
+}
+
+#[test]
+fn opening_a_dependency_or_editing_only_its_body_keeps_the_selected_graph() {
+    let disk = project().resolve().unwrap();
+    let (path, source) = disk.declaration_source("External").unwrap().unwrap();
+    let amended: Arc<str> = format!("{source}; editor-only comment\n").into();
+    for text in [source, amended] {
+        let revision = disk
+            .with_overlays(BTreeMap::from([(path.clone(), Arc::clone(&text))]))
+            .unwrap();
+        assert!(std::ptr::eq(revision.metadata(), disk.metadata()));
+        assert_eq!(
+            revision.declaration_source("External").unwrap().unwrap().1,
+            text
+        );
     }
 }
 

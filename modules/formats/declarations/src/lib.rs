@@ -12,6 +12,32 @@ pub use validation::validate;
 pub const FORMAT: &str = "folio-declarations";
 pub const SCHEMA_VERSION: u32 = 2;
 
+/// Encode the declaration tuples without DEFLATE for a local, integrity-checked cache.
+/// This internal payload is not a portable declaration carrier.
+///
+/// # Errors
+/// Rejects invalid declarations and unrepresentable payloads.
+pub fn encode_cache_payload(bundle: &DeclarationBundle) -> Result<Vec<u8>, DecodeError> {
+    validate(bundle)?;
+    wire::encode(bundle)
+}
+
+/// Decode a cached tuple stream using the same size, shape and semantic limits as carriers.
+///
+/// # Errors
+/// Rejects oversized, malformed, or unsupported declaration tuples.
+pub fn decode_cache_payload(bytes: &[u8]) -> Result<DeclarationBundle, DecodeError> {
+    if bytes.len() > validation::MAX_BYTES {
+        return Err(validation::invalid(
+            "payload",
+            "cached declarations exceed capacity limit",
+        ));
+    }
+    let bundle = wire::decode(bytes)?;
+    validate(&bundle)?;
+    Ok(bundle)
+}
+
 /// API identity excludes provenance and ordering of unordered declarations.
 /// Callers validate inputs before using this identity; parameter order is retained.
 ///

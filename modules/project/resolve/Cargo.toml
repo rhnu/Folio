@@ -13,3 +13,4 @@ serde = { workspace = true, features = ["derive"] }
 toml.workspace = true
 tracing.workspace = true
 encoding_rs.workspace = true
+blake3.workspace = true
